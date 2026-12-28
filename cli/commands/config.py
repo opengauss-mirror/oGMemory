@@ -1,13 +1,3 @@
-# Copyright (c) 2026 Huawei Technologies Co., Ltd.
-# oGMemory is licensed under Mulan PSL v2.
-# You can use this software according to the terms and conditions of the Mulan PSL v2.
-# You may obtain a copy of Mulan PSL v2 at:
-#          http://license.coscl.org.cn/MulanPSL2
-# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
-# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
-# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
-# See the Mulan PSL v2 for more details.
-
 """ogmem config command - manage configuration."""
 
 from __future__ import annotations
@@ -42,7 +32,6 @@ def run(args) -> int:
         try:
             from cli.lib.config_loader import get_reference_yaml, load_template
             tmpl = load_template(get_reference_yaml())
-            cfg_path.parent.mkdir(parents=True, exist_ok=True)
             cfg_path.write_text(tmpl)
             print(ok(f"Created: {CYAN}{cfg_path}{NC}\n  {YELLOW}Edit API keys and settings as needed{NC}\n"))
             return 0

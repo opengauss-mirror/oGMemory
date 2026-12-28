@@ -5,6 +5,7 @@ from fs.agfs_adapter.agfs_context_fs import AGFSContextFS
 from fs.agfs_adapter.agfs_trace_store import AGFSTraceEventStore
 from tests.unit.server.test_agent_memory import _MemoryAGFS
 from tests.unit.server.test_http_auth_v1 import _make_service, app_module
+from core.tenant_scope import DBTenantScope, tenant_scope
 
 
 @pytest.fixture
@@ -18,7 +19,8 @@ def trace_client(monkeypatch, tmp_path):
     service._trace_event_store = store
     service._get_context_fs = lambda: None
     service._get_archive_store = lambda: None
-    manager = service.get_session_manager()
+    with tenant_scope(DBTenantScope("acct-1")):
+        manager = service.get_session_manager()
     manager.load_session_state = lambda *args, **kwargs: True
     manager.save_session_state = lambda *args, **kwargs: True
     monkeypatch.setattr(app_module, "_service", service)

@@ -58,6 +58,7 @@ def test_moved_projection_terminates_original_receipt(monkeypatch, phase):
 
     def rows():
         with psycopg2.connect(os.environ["OGMEM_IDENTITY_TEST_DSN"]) as conn:
+            outbox.bind_tenant(conn, ctx.account_id)
             with conn.cursor() as cursor:
                 cursor.execute("SELECT event_id,event_type,uri,status,payload FROM outbox_events "
                                "WHERE account_id=%s ORDER BY seq", (ctx.account_id,))

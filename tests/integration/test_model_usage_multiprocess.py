@@ -549,6 +549,61 @@ def test_index_cached_batch_attributes_each_input(ledger):
     )
 
 
+@pytest.mark.parametrize("kind", ["multimodal", "volcengine"])
+@pytest.mark.parametrize(
+    "usage,expected,missing",
+    [
+        ({}, 0, 1),
+        ({"total_tokens": None}, 0, 1),
+        ({"total_tokens": 0}, 0, 0),
+        ({"prompt_tokens": 7}, 7, 0),
+        ({"total_tokens": None, "prompt_tokens": 7}, 7, 0),
+    ],
+)
+def test_embedding_usage_fields_and_per_input_owners(
+    ledger, monkeypatch, kind, usage, expected, missing
+):
+    import httpx
+
+    from providers.embedder.openai_embedder import OpenAIEmbedder
+    from providers.embedder.volcengine_embedder import VolcengineEmbedder
+    from providers.token_tracker import TokenTracker, distributed_usage_scope
+
+    _, store, account = ledger
+    if kind == "multimodal":
+        provider = OpenAIEmbedder(
+            api_key="test", base_url="http://test/v1", model="test", dimension=2, multimodal=True
+        )
+        client = httpx.Client(
+            transport=httpx.MockTransport(
+                lambda req: httpx.Response(
+                    200, json={"usage": usage, "data": {"embedding": [1.0, 2.0]}}
+                )
+            )
+        )
+        monkeypatch.setattr(httpx, "Client", lambda **kwargs: client)
+    else:
+        provider = object.__new__(VolcengineEmbedder)
+        provider._model_name = "test"
+        provider._dimension = 2
+        provider.token_tracker = TokenTracker("test")
+        provider._client = SimpleNamespace(
+            multimodal_embeddings=SimpleNamespace(
+                create=lambda **kw: SimpleNamespace(
+                    usage=usage, data=SimpleNamespace(embedding=[1.0, 2.0])
+                )
+            )
+        )
+    provider.token_tracker.set_usage_store(store)
+    inputs = [((tenant, "user:alice"), 1) for tenant in (account, account + "-other")]
+    with distributed_usage_scope(dict(inputs), inputs=inputs):
+        assert provider.embed_texts(["a", "b"]) == [[1.0, 2.0], [1.0, 2.0]]
+    for tenant in (account, account + "-other"):
+        totals = store.metrics(1, tenant)["cumulative"]
+        assert totals["embedding"] == {"calls": 1, "total_tokens": expected}
+        assert totals["missing_usage_calls"] == missing
+
+
 def test_database_handshake_deadline_releases_connection_capacity(ledger):
     from fs.sql_adapter.pool import SharedConnectionPool
 
@@ -679,6 +734,70 @@ def test_cache_hit_survives_eviction_during_persistence(ledger, kind):
     assert store.metrics(1, account)["cumulative"]["local_cache_hits"] == 1
 
 
+@pytest.mark.parametrize("transport", ["http", "mcp", "typed"])
+def test_candidate_code_search_persists_request_owner(ledger, monkeypatch, tmp_path, transport):
+    import server.app as app_module
+    import server.mcp_tools as mcp_tools
+    import server.memory_service as service_module
+    from core.models import RequestContext
+    from retrieval.code_retrieval import ActiveCodeSearchRequest
+    from service.code_workspace_sync import ResolvedCodeWorkspace
+
+    dsn, store, account = ledger
+    service = _service(dsn)
+    service._cfg.code_retrieval_enabled = True
+    service._cfg.code_retrieval_mode = "candidate_local"
+    source = tmp_path / "target.py"
+    source.write_text("def parse_target(value):\n    return value\n", encoding="utf-8")
+    workspace = ResolvedCodeWorkspace(
+        root_id="root-1", root_slug="repo", root_fingerprint="f" * 64,
+        physical_root=tmp_path, max_files=300, language_hints={},
+    )
+    monkeypatch.setattr(service, "get_control_plane_store", lambda: None)
+    monkeypatch.setattr(
+        service_module, "CodeWorkspaceRegistryResolver",
+        lambda *args, **kwargs: SimpleNamespace(resolve=lambda **kw: workspace),
+    )
+    monkeypatch.setattr("retrieval.bm25_index._ensure_nltk", lambda: None)
+    monkeypatch.setattr("retrieval.bm25_index._tokenize", lambda text: text.lower().split())
+    provider = service._get_candidate_code_embedder()
+    inputs = []
+
+    def create(**kwargs):
+        inputs.append(kwargs["input"])
+        return SimpleNamespace(
+            usage=SimpleNamespace(total_tokens=7),
+            data=[SimpleNamespace(embedding=[1.0, 2.0]) for _ in kwargs["input"]],
+        )
+
+    client = SimpleNamespace(embeddings=SimpleNamespace(create=create))
+    client.with_options = lambda **kwargs: client
+    provider._client = client
+    monkeypatch.setattr(app_module, "_service", service)
+    for tenant, agent in [(account, ""), (account + "-other", "helper")]:
+        ctx = RequestContext(tenant, "alice", agent, "test", uuid4().hex)
+        monkeypatch.setattr(app_module, "_build_authenticated_context", lambda params: ctx)
+        monkeypatch.setattr(mcp_tools, "build_mcp_context", lambda *args, **kwargs: ctx)
+        before = len(inputs)
+        if transport == "http":
+            response = app_module.app.test_client().post(
+                "/api/v1/resources/code/search", json={"query": "parse_target"},
+            )
+            assert response.status_code == 200
+            assert response.json["evidence"]
+        elif transport == "mcp":
+            assert "parse_target" in mcp_tools.search_code(service, query="parse_target")
+        else:
+            assert service.search_active(ActiveCodeSearchRequest("parse_target"), ctx).evidence
+        calls = len(inputs) - before
+        assert calls == 2
+        owner = ctx.agent_space_name() if agent else ctx.user_space_name()
+        totals = store.metrics(1, tenant, (owner,))["cumulative"]["embedding"]
+        assert totals == {"calls": calls, "total_tokens": calls * 7}
+    assert store.metrics(1, account)["cumulative"]["embedding"] == {
+        "calls": 2, "total_tokens": 14,
+    }
+    service._get_shared_sql_pool().close_all()
 
 
 def test_database_dns_obeys_deadline(tmp_path):

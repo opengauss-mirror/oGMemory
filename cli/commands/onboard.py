@@ -1,13 +1,3 @@
-# Copyright (c) 2026 Huawei Technologies Co., Ltd.
-# oGMemory is licensed under Mulan PSL v2.
-# You can use this software according to the terms and conditions of the Mulan PSL v2.
-# You may obtain a copy of Mulan PSL v2 at:
-#          http://license.coscl.org.cn/MulanPSL2
-# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
-# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
-# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
-# See the Mulan PSL v2 for more details.
-
 """ogmem onboard command - unified setup wizard."""
 
 from __future__ import annotations
@@ -59,8 +49,8 @@ def _step2_llm(args) -> dict:
     else:
         providers = list(PROVIDER_DEFAULTS.keys())
         if getattr(args, "mode", None) == "docker":
-            from cli.lib.deploy_helpers import QUICKSTART_LLM_PROVIDERS
-            providers = [provider for provider in providers if provider in QUICKSTART_LLM_PROVIDERS]
+            from cli.lib.deploy_helpers import QUICKSTART_EMBEDDING_PROVIDERS
+            providers = [provider for provider in providers if provider in QUICKSTART_EMBEDDING_PROVIDERS]
         previous = getattr(args, "provider", None)
         if previous and previous not in providers:
             providers.append(previous)
@@ -89,10 +79,8 @@ def _embedding_adapter(provider: str) -> str:
 
 def _step3_embedding(args, llm_config: dict) -> dict:
     _print_header(4, "Embedding Configuration")
-    llm_supports_embedding = "embedding_model" in PROVIDER_DEFAULTS.get(llm_config["provider"], {})
-    default_provider = llm_config["provider"] if llm_supports_embedding else "openai"
     if args.non_interactive:
-        provider = args.embedding_provider or default_provider
+        provider = args.embedding_provider or llm_config["provider"]
         model = args.embedding_model or PROVIDER_DEFAULTS.get(provider, {}).get("embedding_model", "")
         defaults = PROVIDER_DEFAULTS.get(provider, {})
         dim = getattr(args, "embedding_dimension", None) or defaults.get("embedding_dim", 1024)
@@ -105,7 +93,7 @@ def _step3_embedding(args, llm_config: dict) -> dict:
         )
     else:
         same_default = all(getattr(args, "embedding_" + key, None) in (None, llm_config.get(key)) for key in ("provider", "base_url", "api_key"))
-        same = llm_supports_embedding and confirm("Use same provider for embedding?", default=same_default)
+        same = confirm("Use same provider for embedding?", default=same_default)
         if same:
             provider = llm_config["provider"]
         elif getattr(args, "mode", None) == "docker":
@@ -113,7 +101,7 @@ def _step3_embedding(args, llm_config: dict) -> dict:
             providers = list(QUICKSTART_EMBEDDING_PROVIDERS)
             provider = providers[select("Embedding provider:", providers)]
         else:
-            provider = input_validated("Embedding provider", getattr(args, "embedding_provider", None) or default_provider)
+            provider = input_validated("Embedding provider", getattr(args, "embedding_provider", None) or llm_config["provider"])
         defaults = PROVIDER_DEFAULTS.get(provider, {})
         keep = provider == getattr(args, "embedding_provider", None)
         model = input_validated("Embedding model", (getattr(args, "embedding_model", None) if keep else None) or defaults.get("embedding_model", ""))
@@ -147,20 +135,25 @@ def _vector_db_choices(args) -> list[str]:
 
 
 def _step4_database(args) -> tuple[dict, dict]:
-    """Vector DB + SQL storage configuration and schema init."""
+    """Configure vector and SQL storage connections."""
     _print_header(5, "Database Configuration")
+
+    docker_mode = getattr(args, "mode", None) == "docker"
+    interactive = not getattr(args, "non_interactive", False)
+    sql_dialect = getattr(args, "sql_dialect", None) or "opengauss"
+    mysql_requires_local = "MySQL storage requires local or headless mode. Docker Quickstart uses openGauss."
+    if docker_mode and sql_dialect == "mysql":
+        raise ValueError(mysql_requires_local)
 
     # All supported providers use the same configuration path.
     vector_types = _vector_db_choices(args)
     requested = getattr(args, "vector_db", None) or "opengauss"
-    if getattr(args, "mode", None) == "docker" and requested == "chroma":
+    if docker_mode and requested == "chroma":
         raise ValueError(
             "Docker supports openGauss or external Milvus; Chroma requires local/headless mode"
         )
-    if getattr(args, "non_interactive", False):
-        vdb_type = getattr(args, "vector_db", None) or "opengauss"
-    else:
-        requested = getattr(args, "vector_db", None) or "opengauss"
+    vdb_type = requested
+    if interactive:
         labels = {"opengauss": "openGauss", "chroma": "Chroma", "milvus": "Milvus"}
         vdb_type = vector_types[
             select("Vector database:", [labels[name] for name in vector_types],
@@ -170,11 +163,10 @@ def _step4_database(args) -> tuple[dict, dict]:
     vdb = {"type": vdb_type}
     if vdb_type == "milvus":
         default_uri = getattr(args, "milvus_uri", None) or os.environ.get("MILVUS_URI") or (
-            "http://host.docker.internal:19530" if getattr(args, "mode", None) == "docker"
+            "http://host.docker.internal:19530" if docker_mode
             else "http://localhost:19530"
         )
-        vdb["milvus_uri"] = (default_uri if getattr(args, "non_interactive", False)
-                             else input_validated("Milvus URI", default_uri))
+        vdb["milvus_uri"] = input_validated("Milvus URI", default_uri) if interactive else default_uri
         vdb["milvus_collection"] = getattr(args, "milvus_collection", None) or os.environ.get("MILVUS_COLLECTION", "contextengine")
         vdb["milvus_db_name"] = getattr(args, "milvus_db_name", None) or os.environ.get("MILVUS_DB_NAME", "default")
         timeout = getattr(args, "milvus_timeout", None)
@@ -183,31 +175,30 @@ def _step4_database(args) -> tuple[dict, dict]:
             raise ValueError("Milvus timeout must be finite and positive")
         vdb["milvus_timeout"] = timeout
     storage_backend = getattr(args, "storage_backend", None) or "sql"
-
-    database_required = storage_backend == "sql" or vdb_type == "opengauss"
-    if getattr(args, "non_interactive", False):
-        sql_dialect = getattr(args, "sql_dialect", None) or "opengauss"
-    elif database_required:
-        sql_dialect = ["opengauss", "postgresql"][
+    if interactive and (storage_backend == "sql" or vdb_type == "opengauss"):
+        labels = {"opengauss": "openGauss", "postgresql": "PostgreSQL"}
+        if not docker_mode:
+            labels["mysql"] = "MySQL"
+        dialects = list(labels)
+        sql_dialect = dialects[
             select(
                 "SQL storage database:",
-                ["openGauss", "PostgreSQL"],
-                default=1 if getattr(args, "sql_dialect", None) == "postgresql" else 0,
+                list(labels.values()),
+                default=dialects.index(sql_dialect) if sql_dialect in labels else 0,
             )
         ]
-    else:
-        sql_dialect = getattr(args, "sql_dialect", None) or "opengauss"
 
     import getpass
 
     current_user = getpass.getuser()
     if sql_dialect == "opengauss":
         default_conn = "host=127.0.0.1 port=5432 dbname=ogmemory user=gaussdb"
+    elif sql_dialect == "mysql":
+        default_conn = f"mysql://{current_user}:password@127.0.0.1:3306/ogmemory"
     else:
         default_conn = (
             f"host=127.0.0.1 port=5432 dbname=ogmemory user={current_user}"
         )
-    interactive = not getattr(args, "non_interactive", False)
     conn_str = getattr(args, "db_connection", None)
     vector_conn = getattr(args, "vector_db_connection", None)
     if storage_backend == "sql":
@@ -217,19 +208,33 @@ def _step4_database(args) -> tuple[dict, dict]:
             else:
                 conn_str = input_validated("Database connection string", default_conn)
         conn_str = conn_str or default_conn
+        if docker_mode:
+            from fs.sql_adapter.dialect import infer_sql_dialect_from_dsn
+
+            if infer_sql_dialect_from_dsn(conn_str) == "mysql":
+                raise ValueError(mysql_requires_local)
     if vdb_type == "opengauss":
+        default_vector_conn = (
+            "host=127.0.0.1 port=5432 dbname=ogmemory user=gaussdb"
+            if sql_dialect == "mysql"
+            else (conn_str or default_conn)
+        )
         if interactive:
-            if storage_backend == "sql" and confirm(
-                "Use SQL storage connection for vector database?",
-                default=not vector_conn or vector_conn == conn_str,
+            if (
+                storage_backend == "sql"
+                and sql_dialect != "mysql"
+                and confirm(
+                    "Use SQL storage connection for vector database?",
+                    default=not vector_conn or vector_conn == conn_str,
+                )
             ):
                 vector_conn = conn_str
             elif vector_conn:
                 vector_conn = input_masked("Vector database connection string (Enter to keep existing)") or vector_conn
             else:
-                vector_conn = input_validated("Vector database connection string", conn_str or default_conn)
+                vector_conn = input_validated("Vector database connection string", default_vector_conn)
         else:
-            vector_conn = vector_conn or conn_str or default_conn
+            vector_conn = vector_conn or default_vector_conn
         vdb["connection_string"] = vector_conn
 
     db = {
@@ -242,8 +247,12 @@ def _step4_database(args) -> tuple[dict, dict]:
 
     # OpenGauss vector and SQL storage both require a reachable database.
     # Docker quickstart creates and checks its own OpenGauss container.
-    if (storage_backend == "sql" or vdb_type == "opengauss") and getattr(args, "mode", None) != "docker":
-        from cli.lib.db_setup import check_opengauss_compatibility, check_postgresql, init_schema
+    if (storage_backend == "sql" or vdb_type == "opengauss") and not docker_mode:
+        from cli.lib.db_setup import (
+            check_opengauss_compatibility,
+            check_postgresql,
+            check_sql_database,
+        )
 
         # Probe each distinct database; never silently replace a separate vector DSN.
         if vdb_type == "opengauss" and (storage_backend != "sql" or vector_conn != conn_str):
@@ -252,31 +261,24 @@ def _step4_database(args) -> tuple[dict, dict]:
                 db["reachable"] = False
                 print(fail("Vector database is not reachable; local setup cannot continue"))
                 return vdb, db
+            vdb["dialect"] = "auto"
         if storage_backend != "sql":
             return vdb, db
-        if conn_str and check_postgresql(conn_str):
+        create_hint = "CREATE DATABASE ogmemory OWNER <application_role> DBCOMPATIBILITY 'PG';"
+        if conn_str and check_sql_database(conn_str, sql_dialect):
             print(ok(f"{sql_dialect} reachable"))
-            if storage_backend == "sql" and sql_dialect == "opengauss":
+            if sql_dialect == "opengauss":
                 if not check_opengauss_compatibility(conn_str):
                     db["ready"] = False
-                    print(fail("Cannot validate openGauss PG compatibility; local setup cannot continue"))
-                    print(info("Use a database created with: CREATE DATABASE ogmemory DBCOMPATIBILITY 'PG';"))
+                    print(fail("Cannot validate openGauss SQL compatibility; local setup cannot continue"))
+                    print(info(f"Existing A and PG databases are supported. For a new database, run {create_hint}"))
                     return vdb, db
-                print(ok("openGauss PG compatibility verified"))
-            if storage_backend == "sql" and (
-                not getattr(args, "non_interactive", False)
-                and confirm("Initialize schema?", default=True)
-            ):
-                if init_schema(conn_str, sql_dialect):
-                    print(ok("Schema initialized"))
-                else:
-                    db["ready"] = False
-                    print(fail("Schema initialization failed; local setup cannot continue"))
-                    print(info("Resolve the database error and rerun ogmem onboard"))
+                print(ok("openGauss SQL compatibility verified"))
         else:
             db["reachable"] = False
             print(warn(f"{sql_dialect} not reachable — ensure it is running"))
-            print(info("Local OpenGauss mode cannot start until the database is reachable"))
+            if sql_dialect == "opengauss":
+                print(info(f"For a new database, run {create_hint}"))
 
     return vdb, db
 
@@ -415,7 +417,7 @@ def _build_config(llm: dict, embedding: dict, vdb: dict, db: dict, *, port: int 
     embedding_provider = _embedding_adapter(embedding["provider"])
     storage_backend = db.get("backend", "sql")
     conn_str = db.get("connection_string", "")
-    sql_dialect = db.get("dialect", "postgresql")
+    sql_dialect = db.get("dialect", "opengauss")
 
     cfg = f"""# oG-Memory Configuration
 # Generated by ogmem onboard
@@ -444,6 +446,8 @@ vector_db:
         cfg += "  chroma_persist_dir: .ogmem_data/chroma\n"
     elif vdb.get("connection_string"):
         cfg += f"  connection_string: {quote(vdb['connection_string'])}\n"
+        if vdb.get("dialect"):
+            cfg += f"  dialect: {quote(vdb['dialect'])}\n"
 
     cfg += "\nstorage:\n"
     cfg += f"  backend: {quote(storage_backend)}\n"
@@ -574,6 +578,7 @@ def run(args) -> int:
 
         import yaml
 
+        from cli.lib.db_setup import init_schema, resolve_schema_init_dsn
         from cli.lib.local_config import load_env, load_local_config
         from cli.lib.local_runtime import require_stopped, runtime_lock
         from cli.lib.onboard_config import changed_fields, merge_config, save_config
@@ -589,7 +594,10 @@ def run(args) -> int:
 
             lexical_dsn = vdb_config.get("connection_string") or db_config["connection_string"]
             if supports_opengauss_bm25(lexical_dsn):
-                generated["retrieval"] = {"hybrid_enabled": True}
+                generated["retrieval"] = {
+                    "hybrid_enabled": True,
+                    "inverted_index": {"provider": "opengauss_native"},
+                }
         value = merge_config(existing, generated)
         changes = changed_fields(existing, value)
         print(info("Changed fields (values hidden): " + (", ".join(changes) or "none")))
@@ -603,6 +611,18 @@ def run(args) -> int:
                     candidate = load_local_config(root, staged.name)
                 if not 1 <= candidate.http_port <= 65535:
                     raise ValueError("HTTP port must be between 1 and 65535")
+                if candidate.storage_backend == "sql":
+                    schema_dsn = resolve_schema_init_dsn(
+                        candidate.sql_connection_string,
+                        candidate.sql_schema_connection_string,
+                        candidate.sql_dialect,
+                    )
+                    if not args.non_interactive and confirm("Initialize schema?", default=True):
+                        if not init_schema(schema_dsn, candidate.sql_dialect):
+                            print(fail("Schema initialization failed; local setup cannot continue"))
+                            print(info("Resolve the database error and rerun ogmem onboard"))
+                            return 1
+                        print(ok("Schema initialized"))
             finally:
                 os.environ.clear()
                 os.environ.update(previous_env)

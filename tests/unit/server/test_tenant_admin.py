@@ -34,6 +34,16 @@ def test_list_accounts_for_root(services):
     assert result["accounts"][0]["account_id"] == "acct-1"
 
 
+def test_suspend_account_persists_status_and_authorization_revision(services):
+    manager, audit, admin, root_ctx, _, _ = services
+    result = admin.suspend_account(root_ctx, "acct-1")
+    assert result == {"account_id": "acct-1", "status": "suspended", "authz_rev": 2}
+    assert manager.get_account("acct-1")["status"] == "suspended"
+    assert admin.get_account(root_ctx, "acct-1")["authz_rev"] == 2
+    assert audit.list_logs("acct-1")[-1]["action"] == "account_suspended"
+    assert admin.suspend_account(root_ctx, "acct-1") == result
+
+
 def test_create_user_and_list_roles(services):
     _, _, admin, _, admin_ctx, _ = services
 
@@ -45,7 +55,7 @@ def test_create_user_and_list_roles(services):
     assert {"user_id": "bob", "role": "MEMBER"} in roles["roles"]
 
 
-def test_set_role_requires_root(services):
+def test_set_role_requires_admin(services):
     _, _, admin, _, _, member_ctx = services
 
     with pytest.raises(PermissionError):
@@ -114,6 +124,7 @@ def test_update_agent_rejects_missing_agent(services):
 def test_list_roles_preserves_member_mapping(services):
     key_manager, _, admin, root_ctx, admin_ctx, _ = services
     key_manager.register_user("acct-1", "bob", "MEMBER")
+    key_manager.register_user("acct-1", "carol", "admin")
     admin.set_role(root_ctx, "acct-1", "alice", "MEMBER")
 
     roles = admin.list_roles(admin_ctx, "acct-1")

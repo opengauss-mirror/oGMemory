@@ -4,6 +4,7 @@ import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
 import pytest
@@ -11,6 +12,7 @@ import pytest
 from commit.outbox_scope import capture_outbox_events, current_outbox_events
 from commit.sql_outbox_store import SQLOutboxStore
 from core.models import IndexRecord, OutboxEvent, RequestContext
+from core.tenant_scope import DBTenantScope, tenant_scope
 from fs.sql_adapter.pool import SharedConnectionPool
 from index.outbox_worker import OutboxWorker, create_upsert_event
 from providers.embedder.mock_embedder import MockEmbedder
@@ -40,7 +42,8 @@ def sql_runtime():
 
     ctx = RequestContext("outbox-owner-" + uuid4().hex, "reader", "agent", "session", "trace")
     try:
-        yield ctx, store
+        with tenant_scope(DBTenantScope.from_context(ctx)):
+            yield ctx, store
     finally:
         for pool in pools:
             pool.close_all()
@@ -60,6 +63,22 @@ def publish(store, ctx, name, text):
 
 def stats():
     return dict(processed=0, succeeded=0, failed=0, moved_to_dlq=0, skipped=0)
+
+
+def test_pending_history_and_worker_heads_follow_node_versions(sql_runtime):
+    ctx, make = sql_runtime
+    store = make()
+    first, _ = publish(store, ctx, "receiver", "Initial revision")
+    second, _ = publish(store, ctx, "receiver", "Updated revision")
+    other, _ = publish(store, ctx, "sensor", "Independent node")
+    history = store.list_pending(ctx.account_id)
+    ready = store.list_pending_for_worker(ctx.account_id, max_seq=None, exclude_event_types=[])
+    assert [event.event_id for _, event in history] == [first.event_id, second.event_id, other.event_id]
+    assert [event.event_id for _, event in ready] == [first.event_id, other.event_id]
+    with store.claim_processing_event(first, first.uri, "owner") as acquired:
+        assert acquired
+        store.defer(first, first.uri, datetime.now(timezone.utc) + timedelta(minutes=1))
+    assert [event.event_id for _, event in store.list_pending(ctx.account_id)] == [other.event_id]
 
 
 def test_request_projection_completes_successive_sql_references(sql_runtime):

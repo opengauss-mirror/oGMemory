@@ -414,3 +414,72 @@ async def test_mcp_status_tool_uses_shared_request_query():
     assert result.is_error is False
     assert calls[0]["clientRequestId"] == "write-one"
     assert calls[0]["_ctx"].session_id == "write-contract-session"
+
+
+@capture_outbox_events
+def test_partial_semantic_status_lifecycle_and_batch_merge():
+    from core.write_contract import merge_source_outcome, needs_projection_refresh
+    from service.extraction_receipts import read as read_receipt
+
+    _, fs, store, ctx, manager, journal = prepare()
+    node = memory_node(ctx)
+    fs.write_node(node, ctx)
+    event = store.register_write(fs.read_node(node.uri, ctx), ctx)
+    journal.mutate(lambda batch: batch.update(outbox_events=[[node.uri, event.event_id]]))
+    pending = journal.finish(
+        outcome={
+            "semantic_status": "PARTIAL",
+            "recovery_mode": "partial",
+            "writes_completed": 2,
+            "failed_nodes": [{"tool": "edit_memory", "status": "degraded", "error": "quote mismatch"}],
+            "deferred_items": [{"reason": "unconfirmed", "subject": "Melanie"}],
+        },
+        resolve_outcome=lambda value: projection_outcome(value, store),
+    )
+    assert pending["semantic_status"] == "PARTIAL"
+    assert pending["request_status"] == "PROJECTING"
+    assert pending["ok"] is True
+    assert needs_projection_refresh(pending) is True
+
+    store.mark_done(event, node.uri)
+    settled = projection_outcome(pending, store)
+    assert settled["semantic_status"] == "PARTIAL"
+    assert settled["request_status"] == "SUCCEEDED"
+    assert settled["projection_status"] == "DONE"
+    assert settled["ok"] is True
+    assert settled["terminal"] is True
+    assert settled["retry_action"] == "none"
+    assert settled["deferred_items"][0]["subject"] == "Melanie"
+
+    store_outcome(journal.buffer, "write-one", settled)
+    cached = read_receipt(journal.buffer, ctx, "write-one")
+    assert cached is not None
+    assert cached["status"] == "completed"
+    assert cached["semantic_status"] == "PARTIAL"
+
+    # Multi-batch merge: PARTIAL + COMPLETE -> PARTIAL; PARTIAL + DEGRADED -> DEGRADED.
+    base = {"source_status": "BUFFERED", "source_message_ids": ["m1", "m2"]}
+    after_b1 = merge_source_outcome(base, {
+        "archive_id": "a1", "source_sha256": "h1", "source_status": "ARCHIVED",
+        "semantic_status": "PARTIAL", "outbox_tracking_complete": True,
+        "writes_completed": 2, "failed_nodes": [{"tool": "edit_memory", "error": "x"}],
+        "deferred_items": [{"reason": "later"}],
+    }, ["m1"])
+    assert after_b1["source_status"] == "BUFFERED"
+    after_b2_complete = merge_source_outcome(after_b1, {
+        "archive_id": "a2", "source_sha256": "h2", "source_status": "ARCHIVED",
+        "semantic_status": "COMPLETE", "outbox_tracking_complete": True,
+        "writes_completed": 1,
+    }, ["m2"])
+    assert after_b2_complete["semantic_status"] == "PARTIAL"
+    assert after_b2_complete["request_status"] == "PROJECTING"
+    assert len(after_b2_complete["failed_nodes"]) == 1
+    assert len(after_b2_complete["deferred_items"]) == 1
+
+    after_b2_degraded = merge_source_outcome(after_b1, {
+        "archive_id": "a2", "source_sha256": "h2", "source_status": "ARCHIVED",
+        "semantic_status": "DEGRADED", "outbox_tracking_complete": True,
+        "writes_completed": 0,
+    }, ["m2"])
+    assert after_b2_degraded["semantic_status"] == "DEGRADED"
+    assert after_b2_degraded["request_status"] == "DEGRADED"

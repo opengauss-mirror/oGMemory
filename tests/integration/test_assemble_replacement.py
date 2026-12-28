@@ -119,6 +119,7 @@ class TestAssembleReplacementMode:
             )
             mock_result.hits = [mock_hit]
             mock_api.read_memory.return_value = mock_hit
+            mock_api.read_memories.return_value = {(mock_hit.uri, None): mock_hit}
             mock_api.search_memory.return_value = mock_result
             mock_get_read_api.return_value = mock_api
 

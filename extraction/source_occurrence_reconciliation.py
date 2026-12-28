@@ -1,13 +1,3 @@
-# Copyright (c) 2026 Huawei Technologies Co., Ltd.
-# oGMemory is licensed under Mulan PSL v2.
-# You can use this software according to the terms and conditions of the Mulan PSL v2.
-# You may obtain a copy of Mulan PSL v2 at:
-#          http://license.coscl.org.cn/MulanPSL2
-# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
-# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
-# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
-# See the Mulan PSL v2 for more details.
-
 """Opt-in reconciliation of new occurrences with auditable original sources."""
 
 from __future__ import annotations
@@ -19,7 +9,9 @@ from collections import Counter
 from dataclasses import replace
 
 from core.candidate_dedup import candidate_draft_fields, occurrence_replay_fields
+from core.dreaming_evidence import evidence_metadata
 from core.errors import ExtractionIncompleteError, ValidationError
+from core.model_stage import model_signature, run_model_call, stage_digest
 from core.models import CandidateMemory
 from core.validation import validate_candidate, validate_utf8
 from extraction.event_reconciliation import (
@@ -35,9 +27,9 @@ from extraction.event_reconciliation import (
     _verified_partition,
     _verify_occurrence_groups,
 )
+from extraction.evidence_layout import evidence_layout
 from extraction.occurrence_qualification import prompt_fits
 from providers.llm_observation import observe_call
-from core.model_stage import model_signature, run_model_call, stage_digest
 
 _EVIDENCE_SCHEMA = {
     "type": "object", "properties": {
@@ -245,7 +237,7 @@ def reconcile_source_occurrences(entries, ctx, archive_id, llm, *, checkpoint=No
         drafts = [{"source_index": used_sources.index(candidate_sources[index]),
                    "draft": candidate_draft_fields(candidates[index])} for index in indices]
         payload = {"sources": local_sources, "drafts": drafts}
-        prompt = _prompt(_PARTITION, payload)
+        prompt = _prompt(_PARTITION + evidence_layout(candidates[index] for index in indices), payload)
         if not prompt_fits(prompt, _SCHEMA):
             raise ExtractionIncompleteError("Source occurrence partition exceeds the complete context budget")
         inputs = ({"prompt": prompt, "schema": _SCHEMA, "model": model_signature(llm)}
@@ -295,6 +287,7 @@ def reconcile_source_occurrences(entries, ctx, archive_id, llm, *, checkpoint=No
                 merged = replace(
                     candidates[first], **{name: group[name] for name in (*_LAYERS, *_CONTEXT, "scope_ref")},
                     confidence=min(candidates[index].confidence for index in members),
+                    metadata=evidence_metadata(candidates[first], *(candidates[index] for index in members[1:])),
                     provenance_ids=list(dict.fromkeys(pid for index in members
                                                      for pid in candidates[index].provenance_ids)),
                     evidence_quote=("\n".join(dict.fromkeys(

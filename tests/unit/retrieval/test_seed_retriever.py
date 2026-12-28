@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import sys
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -12,11 +14,20 @@ _root = Path(__file__).resolve().parents[3]
 if str(_root) not in sys.path:
     sys.path.insert(0, str(_root))
 
+import core.operation_deadline as deadlines
+from core.errors import OperationDeadlineExceededError, RetrievalSearchError
 from core.lexical import LexicalHit
-from core.models import IndexRecord, RequestContext, RetrievalConfig, SeedHit, TypedQuery
+from core.models import (
+    IndexRecord,
+    RequestContext,
+    RetrievalConfig,
+    SeedHit,
+    SeedResult,
+    TypedQuery,
+)
 from providers.embedder.mock_embedder import MockEmbedder
 from providers.vector_index.in_memory_index import InMemoryVectorIndex
-from retrieval.seed_retriever import SeedRetriever
+from retrieval.seed_retriever import RetrievalConfigError, SeedRetriever
 
 
 def _make_ctx():
@@ -107,6 +118,13 @@ def tq():
         account_id="acct-1",
         owner_space="user_u1",
     )
+
+
+class _VecIdx:
+    """Minimal vector index stub for fail-fast config tests."""
+
+    def search_by_vector(self, query_vector, filters, top_k):
+        return []
 
 
 class TestSeedRetriever:
@@ -541,6 +559,81 @@ class TestSeedRetriever:
         assert lexical.filters["account_id"] == "acct-1"
         assert "user_u1" in lexical.filters["owner_space"]
 
+    def test_hybrid_without_backfill_coordinator_fails_fast(self, embedder, ctx):
+        """P1-2 regression: missing lexical backfill coordinator is a
+        MISCONFIGURATION — it must raise, not silently degrade to
+        vector-only results."""
+
+        class LexicalIndex:
+            supported_filters = frozenset({"account_id", "owner_space"})
+
+            def search(self, *a, **k):
+                return []
+
+        cfg = RetrievalConfig(hybrid_enabled=True, lexical_weight=0.5)
+        query = TypedQuery(
+            text="hybrid", context_type="MEMORY", categories=[], top_k=2,
+            account_id="acct-1", owner_space="user_u1",
+        )
+        r = SeedRetriever(_VecIdx(), embedder, cfg, LexicalIndex())
+        with pytest.raises(RuntimeError, match="lexical backfill coordinator"):
+            r.search(query, ctx)
+
+    def test_hybrid_backfill_not_ready_fails_fast(self, embedder, ctx):
+        """P1-2 regression: backfill refusing ready-state is a
+        misconfiguration signal — raise, don't degrade."""
+
+        class LexicalIndex:
+            supported_filters = frozenset({"account_id", "owner_space"})
+
+            def search(self, *a, **k):
+                return []
+
+        cfg = RetrievalConfig(hybrid_enabled=True, lexical_weight=0.5)
+        query = TypedQuery(
+            text="hybrid", context_type="MEMORY", categories=[], top_k=2,
+            account_id="acct-1", owner_space="user_u1",
+        )
+        backfill = SimpleNamespace(ensure_ready=lambda _ctx, _scopes: False)
+        r = SeedRetriever(_VecIdx(), embedder, cfg, LexicalIndex(), backfill)
+        with pytest.raises(RuntimeError, match="backfill is not ready"):
+            r.search(query, ctx)
+
+    def test_agfs_hybrid_reports_warming_and_retains_vector_results(self, embedder, ctx):
+        hit = SeedHit(uri="ctx://acct-1/users/u1/memories/entities/seed/content.md", score=1.0, level=2)
+        vector = SimpleNamespace(search_by_vector=lambda *args, **kwargs: [hit])
+        lexical = SimpleNamespace(search=lambda *args, **kwargs: [])
+        backfill = SimpleNamespace(ensure_ready=lambda *args: False)
+        cfg = RetrievalConfig(hybrid_enabled=True, expand_hierarchy=False)
+        query = TypedQuery(text="seed", context_type="MEMORY", categories=[], top_k=1,
+                           account_id=ctx.account_id, owner_space=ctx.user_space_name())
+        retriever = SeedRetriever(vector, embedder, cfg, lexical, backfill, allow_lexical_warming=True)
+
+        result = retriever.search(query, ctx)
+
+        assert result.lexical_warming
+        assert [candidate.uri for candidate in result.initial_candidates] == [hit.uri]
+
+    def test_hybrid_provider_missing_security_filters_fails_fast(self, embedder, ctx):
+        """P1-2 regression: a lexical provider without account/owner-space
+        security filters is a misconfiguration — raise, don't degrade."""
+
+        class UnsafeLexicalIndex:
+            supported_filters = frozenset({"account_id"})
+
+            def search(self, *a, **k):
+                return []
+
+        cfg = RetrievalConfig(hybrid_enabled=True, lexical_weight=0.5)
+        query = TypedQuery(
+            text="hybrid", context_type="MEMORY", categories=[], top_k=2,
+            account_id="acct-1", owner_space="user_u1",
+        )
+        backfill = SimpleNamespace(ensure_ready=lambda _ctx, _scopes: True)
+        r = SeedRetriever(_VecIdx(), embedder, cfg, UnsafeLexicalIndex(), backfill)
+        with pytest.raises(RuntimeError, match="security filters"):
+            r.search(query, ctx)
+
     def test_zero_lexical_weight_skips_backfill_and_bm25(self, embedder, ctx):
         class VectorIndex:
             def search_by_vector(self, query_vector, filters, top_k):
@@ -696,3 +789,334 @@ class TestSeedRetriever:
         assert "ctx://other/users/u1/memories/leak" not in uris
         assert "ctx://acct-1/users/u2/memories/leak" not in uris
         assert "ctx://acct-1/users/u1/memories/good" in uris
+
+
+class TestDegradeOnEmbedFailure:
+    """WS 3.4: embed failures degrade to BM25-only retrieval, never raise."""
+
+    def _bm25_index(self):
+        """A minimal BM25 index stub matching the .search() interface."""
+
+        def _hit(uri, level, parent, score):
+            return SimpleNamespace(
+                score=score,
+                metadata={
+                    "uri": uri,
+                    "level": level,
+                    "parent_uri": parent,
+                    "context_type": "MEMORY",
+                    "category": "profile",
+                    "owner_space": "user_u1",
+                    "account_id": "acct-1",
+                },
+            )
+
+        class _Idx:
+            doc_count = 3
+            supported_filters = {"account_id", "owner_space"}
+
+            def search(self, query, top_k, filters):
+                return [
+                    _hit(
+                        "ctx://acct-1/users/u1/memories/profile", 1,
+                        "ctx://acct-1/users/u1/memories", 1.5,
+                    ),
+                    _hit(
+                        "ctx://acct-1/users/u1/memories/profile/detail", 2,
+                        "ctx://acct-1/users/u1/memories/profile", 1.2,
+                    ),
+                ]
+
+        return _Idx()
+
+    def test_embed_failure_degrades_to_bm25_only(self, cfg, ctx, tq):
+        from unittest.mock import Mock
+
+        class ExplodingEmbedder:
+            dimension = 8
+
+            def embed_texts(self, texts, **kwargs):
+                raise RuntimeError("embedder down")
+
+        r = SeedRetriever(
+            Mock(), ExplodingEmbedder(), cfg, bm25_index=self._bm25_index()
+        )
+        result = r.search(tq, ctx)
+
+        # No raise; BM25 level-2 hits survive as candidates.
+        assert result.query_vector == []
+        assert result.initial_candidates
+        uris = {h.uri for h in result.initial_candidates}
+        assert "ctx://acct-1/users/u1/memories/profile/detail" in uris
+        # Review item 7: with no query vector there must be NO hierarchy
+        # expansion — starting points would drive search_children into
+        # cosine SQL against []::vector, which pgvector cannot execute.
+        # Lexical L2 hits only, no semantic traversal.
+        assert result.starting_points == []
+        assert result.root_uris == []
+
+    def test_embed_and_bm25_failure_returns_empty_not_raise(self, cfg, ctx, tq):
+        from unittest.mock import Mock
+
+        class ExplodingEmbedder:
+            dimension = 8
+
+            def embed_texts(self, texts, **kwargs):
+                raise RuntimeError("embedder down")
+
+        class ExplodingBM25:
+            doc_count = 3
+
+            def search(self, *args, **kwargs):
+                raise RuntimeError("bm25 down")
+
+        r = SeedRetriever(
+            Mock(), ExplodingEmbedder(), cfg, bm25_index=ExplodingBM25()
+        )
+        result = r.search(tq, ctx)
+        assert result.initial_candidates == []
+        # Total outage: empty result, no raise — and no starting points
+        # (review item 7: score-0 root starting points are unusable
+        # without a query vector; they would only push []::vector into
+        # the SQL hierarchy search).
+        assert result.starting_points == []
+        assert result.root_uris == []
+
+    def test_pipeline_run_seed_falls_back_to_root_uris(self, cfg, ctx, tq):
+        """RetrievalPipeline._run_seed must not re-raise when search fails."""
+        from unittest.mock import Mock
+
+        from retrieval.pipeline import RetrievalPipeline
+
+        class ExplodingRetriever:
+            def search(self, tq, ctx, mode="quick"):
+                raise RuntimeError("total outage")
+
+        pipeline = RetrievalPipeline.__new__(RetrievalPipeline)
+        pipeline.seed_retriever = ExplodingRetriever()
+        trace = Mock()
+
+        result = pipeline._run_seed(tq, ctx, trace, mode="quick")
+
+        assert result.query_vector == []
+        assert result.initial_candidates == []
+        assert result.root_uris  # rooted at the typed query's roots
+        for hit in result.starting_points:
+            assert hit.score == 0.0
+        assert all(
+            hit.uri in result.root_uris for hit in result.starting_points
+        )
+
+    @pytest.mark.parametrize("error", [
+        RetrievalConfigError("hybrid mode requires a lexical backfill coordinator"),
+        RetrievalSearchError("Chroma could not resolve persisted vector IDs"),
+    ])
+    def test_pipeline_run_seed_propagates_explicit_retrieval_failure(self, tq, ctx, error):
+        from retrieval.pipeline import RetrievalPipeline
+
+        pipeline = RetrievalPipeline.__new__(RetrievalPipeline)
+        pipeline.seed_retriever = Mock()
+        pipeline.seed_retriever.search.side_effect = error
+
+        with pytest.raises(type(error)) as raised:
+            pipeline._run_seed(tq, ctx, Mock(), mode="quick")
+
+        assert raised.value is error
+
+
+def test_query_embedding_uses_remaining_operation_budget(monkeypatch, retriever):
+    clock = [100.0]
+    monkeypatch.setattr(deadlines, "monotonic", lambda: clock[0])
+    embed = Mock(return_value=[[0.5] * 8])
+    monkeypatch.setattr(retriever.embedder, "embed_texts_with_timeout", embed)
+
+    with deadlines.operation_deadline(10.0):
+        clock[0] += 3.0
+        assert retriever.embed_query("project") == [0.5] * 8
+        embed.assert_called_once_with(["project"], timeout_seconds=7.0)
+        clock[0] += 7.0
+        with pytest.raises(OperationDeadlineExceededError):
+            retriever.embed_query("project")
+        assert embed.call_count == 1
+
+
+def test_expired_vector_search_does_not_start_lexical_search(monkeypatch, retriever, tq, ctx):
+    clock = [100.0]
+    monkeypatch.setattr(deadlines, "monotonic", lambda: clock[0])
+    retriever.config.hybrid_enabled = True
+    retriever.bm25_index = Mock()
+    retriever.lexical_backfill = Mock()
+
+    def vector_search(*args):
+        clock[0] += 10.0
+        return []
+
+    monkeypatch.setattr(retriever, "_global_vector_search", vector_search)
+    with deadlines.operation_deadline(10.0), pytest.raises(OperationDeadlineExceededError):
+        retriever.search(tq, ctx, query_vector=[0.5] * 8)
+    retriever.lexical_backfill.ensure_ready.assert_not_called()
+
+
+def test_inaccessible_search_short_circuits(cfg, tq, ctx):
+    cfg.hybrid_enabled = True
+    backend = Mock()
+    retriever = SeedRetriever(backend, backend, cfg, backend, backend)
+    denied = replace(tq, owner_space="user_other")
+    assert retriever.search(denied, ctx) == SeedResult()
+    assert backend.mock_calls == []
+
+
+@pytest.fixture()
+def user_seeds(cfg, ctx):
+    from retrieval.pipeline import RetrievalPipeline
+    from retrieval.trace import RetrievalTrace
+
+    ctx = replace(ctx, visible_owner_spaces=("user_u1",))
+    cfg.owner_scope_filter_enabled = True
+    cfg.expand_hierarchy = False
+    embedder = Mock()
+    embedder.embed_texts.return_value = [[1.0]]
+    index = Mock()
+    pipeline = RetrievalPipeline(None, SeedRetriever(index, embedder, cfg), None, None, cfg)
+    return pipeline, ctx, RetrievalTrace(request_id=ctx.trace_id), embedder, index
+
+
+def test_parallel_seeds_all_inaccessible(user_seeds, tq):
+    pipeline, ctx, trace, embedder, _ = user_seeds
+    skill = replace(tq, context_type="SKILL", owner_space="agent_a1")
+    vectors = {}
+    results = pipeline._run_seeds(
+        [skill, replace(skill, text="another skill")], ctx, trace,
+        mode="thinking", query_vectors=vectors,
+    )
+    assert trace.stages[0].stage == "query_embedding"
+    embedder.embed_texts.assert_not_called()
+    assert vectors == {}
+    assert results == [SeedResult(), SeedResult()]
+
+
+def test_parallel_seeds_share_vector_across_accessible_queries(user_seeds, tq, monkeypatch):
+    pipeline, ctx, trace, embedder, index = user_seeds
+    retriever = pipeline.seed_retriever
+    prepare = Mock(wraps=retriever.prepare_search_filters)
+    monkeypatch.setattr(retriever, "prepare_search_filters", prepare)
+    skill = replace(tq, context_type="SKILL", owner_space="agent_a1")
+    hit = SeedHit("ctx://acct-1/users/u1/memories/profile", 0.9, level=2)
+    index.search_by_vector.return_value = [hit]
+    vectors = {}
+    queries = [skill, tq, replace(tq, categories=["profile"])]
+    denied, first, second = pipeline._run_seeds(
+        queries, ctx, trace, mode="thinking", query_vectors=vectors,
+    )
+    assert [call.args for call in prepare.call_args_list] == [(query, ctx) for query in queries]
+    assert trace.stages[0].stage == "query_embedding"
+    embedder.embed_texts.assert_called_once_with([tq.text])
+    assert vectors == {tq.text: [1.0]}
+    assert denied == SeedResult()
+    assert first.query_vector is second.query_vector is vectors[tq.text]
+    assert first.initial_candidates == second.initial_candidates == [hit]
+
+
+@pytest.fixture()
+def guarded_seeds(user_seeds, monkeypatch):
+    monkeypatch.setattr("fs.sql_adapter.session_mutation.active_session_guard", lambda: object())
+    pipeline, ctx, trace, embedder, index = user_seeds
+
+    def run(queries, hits):
+        index.search_by_vector.side_effect = [[hit] for hit in hits]
+        vectors = {}
+        results = pipeline._run_seeds(
+            queries, ctx, trace,
+            mode="quick", query_vectors=vectors,
+        )
+        text = queries[0].text
+        embedder.embed_texts.assert_called_once_with([text])
+        assert vectors == {text: [1.0]}
+        assert [call.kwargs["query_vector"] for call in index.search_by_vector.call_args_list] == [
+            [1.0] for _ in hits
+        ]
+        return results
+
+    return run
+
+
+def test_guarded_seeds_reuse_vector_across_inaccessible_skill(guarded_seeds, tq):
+    skill = replace(tq, context_type="SKILL", owner_space="agent_a1")
+    pattern = replace(tq, categories=["pattern"])
+    user_hit = SeedHit("ctx://acct-1/users/u1/memories/profile", 0.9, level=2)
+    pattern_hit = SeedHit("ctx://acct-1/users/u1/memories/pattern", 0.8, level=2)
+
+    first, _, last = guarded_seeds([tq, skill, pattern], [user_hit, pattern_hit])
+
+    assert first.initial_candidates == [user_hit]
+    assert last.initial_candidates == [pattern_hit]
+    assert last.query_vector == first.query_vector == [1.0]
+
+
+def test_guarded_seeds_embed_user_after_inaccessible_skill(guarded_seeds, tq):
+    skill = replace(tq, context_type="SKILL", owner_space="agent_a1")
+    user_hit = SeedHit("ctx://acct-1/users/u1/memories/profile", 0.9, level=2)
+
+    _, user = guarded_seeds([skill, tq], [user_hit])
+
+    assert user.query_vector == [1.0]
+    assert user.initial_candidates == [user_hit]
+
+
+def test_public_search_rejects_external_filters_and_prepared_checks_context(user_seeds, tq):
+    pipeline, ctx, _, _, index = user_seeds
+    retriever = pipeline.seed_retriever
+    skill = replace(tq, context_type="SKILL", owner_space="agent_a1")
+    with pytest.raises(TypeError):
+        retriever.search(skill, ctx, base_filters={})
+    other_ctx = replace(ctx, account_id="acct-2", user_id="u2")
+    other_prepared = retriever._prepare_seed_filters(tq, other_ctx)
+    with pytest.raises(ValueError, match="do not match query context"):
+        retriever._search_prepared(other_prepared, tq, ctx)
+    with pytest.raises(ValueError, match="do not match query context"):
+        retriever._search_prepared({}, skill, ctx)
+    index.search_by_vector.assert_not_called()
+
+def test_bounded_embedding_preserves_fatal_error_policy(index_with_data, cfg, monkeypatch):
+    from providers.embedding_send_guard import EmbeddingSendRefusedError
+
+    monkeypatch.setattr(deadlines, "monotonic", lambda: 1.0)
+    embedder = Mock()
+    fatal = EmbeddingSendRefusedError("refused")
+    embedder.embed_texts_with_timeout.side_effect = fatal
+    retriever = SeedRetriever(index_with_data, embedder, cfg)
+    with deadlines.operation_deadline_at(4.0), pytest.raises(EmbeddingSendRefusedError) as caught:
+        retriever.embed_query("query", fatal_errors=(EmbeddingSendRefusedError,))
+    assert caught.value is fatal
+    embedder.embed_texts_with_timeout.assert_called_once_with(["query"], timeout_seconds=3.0)
+    embedder.embed_texts.assert_not_called()
+
+    embedder.embed_texts_with_timeout.side_effect = OperationDeadlineExceededError("expired")
+    with deadlines.operation_deadline_at(4.0), pytest.raises(OperationDeadlineExceededError):
+        retriever.embed_query("query", fatal_errors=(EmbeddingSendRefusedError,))
+
+@pytest.mark.parametrize(("visible", "current_agent", "agfs_agent_ids", "seed_agent_ids", "user_allowed"), [
+    ((), "a1", ["a1"], ["a1"], True),
+    (("user_u1", "agent_a1", "agent:a2"), "a1", ["a1"], ["a1", "a2"], True),
+    (("agent:a2",), "a1", [], ["a2"], False),
+    (("agent:a1", "agent:a2"), "", [], ["a1", "a2"], False),
+    (("user:other",), "a1", [], [], False),
+])
+def test_shared_owner_roots_preserve_backend_scope(visible, current_agent, agfs_agent_ids, seed_agent_ids, user_allowed):
+    from retrieval.agfs_retriever import _roots
+
+    ctx = replace(_make_ctx(), agent_id=current_agent, visible_owner_spaces=visible)
+    account = "ctx://acct-1"
+    user = [f"{account}/users/u1/memories"] if user_allowed else []
+    agfs_memories = [f"{account}/agents/{agent}/memories" for agent in agfs_agent_ids]
+    agfs_skills = [f"{account}/agents/{agent}/skills" for agent in agfs_agent_ids]
+    seed_memories = [f"{account}/agents/{agent}/memories/" for agent in seed_agent_ids]
+    seed_skills = [f"{account}/agents/{agent}/skills/" for agent in seed_agent_ids]
+    assert _roots(ctx, "MEMORY") == user + agfs_memories
+    assert _roots(ctx, "SKILL") == user + agfs_memories + agfs_skills
+    assert _roots(ctx, "RESOURCE") == [f"{account}/resources"]
+    seed_user = [root + "/" for root in user]
+    assert SeedRetriever._get_root_uris("MEMORY", ctx) == seed_user + seed_memories
+    assert SeedRetriever._get_root_uris("SKILL", ctx) == seed_skills
+    assert SeedRetriever._get_root_uris("RESOURCE", ctx) == [f"{account}/resources/"]
+    assert SeedRetriever._get_root_uris(None, ctx) == seed_user + [f"{account}/resources/"] + seed_memories + seed_skills

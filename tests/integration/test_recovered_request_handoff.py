@@ -104,21 +104,16 @@ def test_recovered_batch_settles_each_request_source(native_agfs, monkeypatch, s
         saved = json.loads(fs.read_node(manager._session_state.state_uri(ctx.account_id, ctx.session_id), ctx).content)
         print("DURABLE_RECEIPTS_AFTER_HANDOFF " + json.dumps(saved["runtime_extensions"][OUTCOMES_KEY]))
         print("BUFFER_AFTER_HANDOFF " + json.dumps(saved["buffer_messages"]))
-        if sources != "shared":
-            submit("request-c", [newer], force=True)
         final = observe("request-b")
         expected_ids = sorted(message["id"] for message in submitted)
-        expected_archived = ["msg-one"] if sources != "independent" else []
-        expected_state = "SUCCEEDED" if sources == "shared" else "ACCEPTED"
         assert after_a["request_id"] == "request-a"
         assert after_a["request_status"] == "SUCCEEDED"
         for result in (first, observed, replayed):
             assert result["request_id"] == "request-b"
-            assert result["request_status"] == expected_state
+            assert result["request_status"] == "SUCCEEDED"
             assert result["source_message_ids"] == expected_ids
-            assert result.get("archived_source_ids", []) == expected_archived
-        assert [message["id"] for message in saved["buffer_messages"]] == (
-            ["msg-two"] if sources != "shared" else [])
+            assert result["archived_source_ids"] == expected_ids
+        assert saved["buffer_messages"] == []
         assert final["request_id"] == "request-b"
         assert final["request_status"] == "SUCCEEDED"
         assert final["source_status"] == "ARCHIVED"
@@ -126,7 +121,8 @@ def test_recovered_batch_settles_each_request_source(native_agfs, monkeypatch, s
         assert final["retry_action"] == "none"
         expected_archives = ({"archive-request-a"} if sources != "independent" else set())
         if sources != "shared":
-            expected_archives.add(observe("request-c")["archive_id"])
+            expected_archives.add(first["archive_id"])
+        assert len(expected_archives) == (2 if sources == "mixed" else 1)
         assert set(final["archive_receipts"]) == expected_archives
         if previous_archive:
             old_events = {tuple(event) for event in prior_receipt["outbox_events"]}

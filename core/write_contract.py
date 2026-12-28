@@ -1,13 +1,3 @@
-# Copyright (c) 2026 Huawei Technologies Co., Ltd.
-# oGMemory is licensed under Mulan PSL v2.
-# You can use this software according to the terms and conditions of the Mulan PSL v2.
-# You may obtain a copy of Mulan PSL v2 at:
-#          http://license.coscl.org.cn/MulanPSL2
-# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
-# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
-# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
-# See the Mulan PSL v2 for more details.
-
 """Shared write acknowledgements for HTTP, MCP and durable request receipts."""
 
 from copy import deepcopy
@@ -15,8 +5,8 @@ from functools import wraps
 
 from core.errors import (
     ConcurrentModificationError, EmbeddingError, ExtractionBudgetError,
-    ExtractionIncompleteError, ExtractionOutputError, LLMTransientError, OperationDeadlineExceededError,
-    ValidationError, VectorIndexError,
+    ExtractionIncompleteError, ExtractionOutputError, LLMTransientError, MaintenanceError, OperationDeadlineExceededError,
+    ValidationError, VectorIndexError, WriteCompletionUnconfirmedError, WriteRejectedBeforePersistenceError,
 )
 
 OUTCOMES_KEY = "memory_write_outcomes"
@@ -26,6 +16,8 @@ PUBLIC_FIELDS = (
     "projection_status", "retry_action", "error_detail", "archive_id",
     "accepted", "terminal", "http_status",
     "paused_projection_count",
+    "writes_completed", "candidates_extracted", "recovery_mode", "failed_nodes",
+    "deferred_items",
 )
 
 
@@ -33,12 +25,16 @@ def error_fields(exc, request_id=""):
     """Preserve the originating failure independently from recovery policy."""
     name = type(exc).__name__
     code, component, status, action = "WRITE_INTERNAL_ERROR", "memory", 500, "manual_review"
-    if isinstance(exc, ExtractionBudgetError):
+    if isinstance(exc, MaintenanceError):
+        code, component, status, action = "MIGRATION_MAINTENANCE", "migration", 503, "retry_same_request"
+    elif isinstance(exc, ExtractionBudgetError):
         code, component, status = "EXTRACTION_CONTEXT_BUDGET", "extraction", 500
     elif isinstance(exc, LLMTransientError):
         code, component, status, action = "MODEL_TEMPORARILY_UNAVAILABLE", "model", 503, "retry_same_request"
     elif isinstance(exc, OperationDeadlineExceededError):
         code, component, status, action = "WRITE_DEADLINE_EXCEEDED", "memory", 504, "retry_same_request"
+    elif isinstance(exc, WriteRejectedBeforePersistenceError):
+        code, status, action = "WRITE_NOT_STARTED", 503, "retry_same_request"
     elif isinstance(exc, ExtractionOutputError):
         code, component, status = "EXTRACTION_OUTPUT_INVALID", "extraction", 503
         action = "retry_same_request"
@@ -58,8 +54,9 @@ def error_fields(exc, request_id=""):
         code, status, action = "WRITE_VERSION_CONFLICT", 409, "retry_same_request"
     elif name == "UsagePersistenceError":
         code, component = "MODEL_USAGE_PERSISTENCE_FAILED", "model_usage"
-    elif name in {"RecoveryNeedsConfirmationError", "RecoveryPersistenceError",
-                  "WriteOutcomeUnknownError", "SessionMutationLostError"}:
+    elif isinstance(exc, WriteCompletionUnconfirmedError) or name in {
+        "RecoveryNeedsConfirmationError", "RecoveryPersistenceError", "WriteOutcomeUnknownError", "SessionMutationLostError",
+    }:
         code, component, status = "WRITE_CONFIRMATION_REQUIRED", "persistence", 409
     elif isinstance(exc, (ValueError, ValidationError)):
         code, status = "WRITE_INVALID_ARGUMENT", 400
@@ -99,17 +96,24 @@ def normalize_write_result(result, request_id=""):
     result["request_id"] = request_id
     state = result.get("request_status")
     if state is None:
-        if result.get("degraded") or result.get("recovery_mode") == "source_only":
+        status = result.get("status")
+        if status == "needs_confirmation":
+            state = "NEEDS_CONFIRMATION"
+        elif status == "failed":
+            state = "FAILED"
+        elif (result.get("fast_partial") and result.get("writes_completed", 0) > 0
+                and result.get("recovery_mode") != "source_only"):
+            result.setdefault("semantic_status", "PARTIAL")
+            state = "SUCCEEDED"
+        elif result.get("degraded") or result.get("recovery_mode") == "source_only":
             state = "DEGRADED"
         elif result.get("recovery_task"):
             state = "RECOVERING"
-        elif result.get("status") == "needs_confirmation":
-            state = "NEEDS_CONFIRMATION"
         elif result.get("ok") is False:
             state = "FAILED"
-        elif result.get("status") in {"queued", "processing"}:
+        elif status in {"queued", "processing"}:
             state = "RUNNING"
-        elif result.get("status") in {"accumulating", "no_new_messages"}:
+        elif status in {"accumulating", "no_new_messages"}:
             state = "ACCEPTED"
         else:
             state = "UNKNOWN"
@@ -154,6 +158,14 @@ def normalize_write_result(result, request_id=""):
     return result
 
 
+def public_write_result(result):
+    """Report client resubmission policy without changing the recovery result."""
+    action = result.get("retry_action")
+    if action is None:
+        return result
+    return {**result, "retryable": action == "retry_same_request"}
+
+
 def write_http_status(result):
     status = result.get("http_status")
     if isinstance(status, int) and 200 <= status <= 599:
@@ -180,7 +192,7 @@ def write_request_contract(function):
 def needs_projection_refresh(outcome):
     return (outcome.get("outbox_tracking_complete") is True
             and outcome.get("source_status") in {"ARCHIVED", "RAW_ARCHIVED"}
-            and outcome.get("semantic_status") in {"COMPLETE", "DEGRADED"}
+            and outcome.get("semantic_status") in {"COMPLETE", "PARTIAL", "DEGRADED"}
             and (outcome.get("projection_status", "UNKNOWN") in {"PENDING", "UNKNOWN"}
                  or outcome.get("paused_projection_count", 0) > 0))
 
@@ -192,7 +204,7 @@ def store_outcome(buffer, request_id, outcome, *, resolve_outcome=None):
                  and outcome.get("projection_status") in {"DONE", "NOT_REQUIRED"}
                  and outcome.get("source_status") in {"ARCHIVED", "RAW_ARCHIVED"}
                  and (outcome.get("semantic_status"), outcome.get("request_status"))
-                 in {("COMPLETE", "SUCCEEDED"), ("DEGRADED", "DEGRADED")})
+                 in {("COMPLETE", "SUCCEEDED"), ("PARTIAL", "SUCCEEDED"), ("DEGRADED", "DEGRADED")})
     if resolve_outcome is not None and "outbox_tracking_complete" in outcome and not projected:
         outcome = resolve_outcome(outcome)
     entries.pop(request_id, None)
@@ -223,14 +235,42 @@ def merge_source_outcome(pending, receipt, batch_ids):
                   outbox_tracking_complete=pending.get("outbox_tracking_complete", True) and receipt.get("outbox_tracking_complete", False))
     result["raw_source_uris"] = list(dict.fromkeys(pending.get("raw_source_uris", []) + receipt.get("raw_source_uris", [])))
     archives = dict(pending.get("archive_receipts", {}))
+    new_archive = receipt["archive_id"] not in archives
+    for field in ("writes_completed", "candidates_extracted"):
+        if field in pending or field in receipt:
+            result[field] = pending.get(field, 0) + (receipt.get(field, 0) if new_archive else 0)
+    failures = []
+    for source in (pending, receipt):
+        for failure in source.get("failed_nodes", []):
+            entry = {"archive_id": source.get("archive_id"), **deepcopy(failure)}
+            if entry not in failures:
+                failures.append(entry)
+    if "failed_nodes" in pending or "failed_nodes" in receipt:
+        result["failed_nodes"] = failures
+    deferred = []
+    for source in (pending, receipt):
+        for item in source.get("deferred_items", []):
+            entry = {"archive_id": source.get("archive_id"), **deepcopy(item)}
+            if entry not in deferred:
+                deferred.append(entry)
+    if "deferred_items" in pending or "deferred_items" in receipt:
+        result["deferred_items"] = deferred
     archives[receipt["archive_id"]] = receipt["source_sha256"]
     result["archive_receipts"] = archives
     degraded = pending.get("semantic_degraded", False) or receipt.get("semantic_status") == "DEGRADED"
+    partial = pending.get("semantic_partial", False) or receipt.get("semantic_status") == "PARTIAL"
     result["semantic_degraded"] = degraded
+    result["semantic_partial"] = partial and not degraded
+    if degraded and "writes_completed" in result:
+        result["recovery_mode"] = "partial" if result["writes_completed"] else "source_only"
+    elif partial:
+        result["recovery_mode"] = "partial"
     if source_ids - archived_ids:
         result.update(source_status="BUFFERED", semantic_status="PENDING", request_status="ACCEPTED")
     elif degraded:
         result.update(semantic_status="DEGRADED", request_status="DEGRADED")
+    elif partial:
+        result.update(semantic_status="PARTIAL", request_status="PROJECTING")
     return result
 
 
@@ -267,7 +307,8 @@ def projection_outcome(outcome, store, *, paused_event_types=()):
     result["projection_status"] = projection
     if result.get("semantic_status") == "DEGRADED":
         result["request_status"] = "DEGRADED"
-    elif result.get("semantic_status") == "COMPLETE" and result.get("source_status") in {"ARCHIVED", "RAW_ARCHIVED"}:
+    elif (result.get("semantic_status") in {"COMPLETE", "PARTIAL"}
+          and result.get("source_status") in {"ARCHIVED", "RAW_ARCHIVED"}):
         result["request_status"] = ("SUCCEEDED" if projection in {"DONE", "NOT_REQUIRED"} else
                                     "NEEDS_CONFIRMATION" if projection == "FAILED" or not result.get("outbox_tracking_complete")
                                     else "PROJECTING")

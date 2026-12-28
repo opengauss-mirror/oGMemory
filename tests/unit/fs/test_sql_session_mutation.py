@@ -104,6 +104,32 @@ def test_pool_never_replaces_a_poisoned_owning_connection(monkeypatch):
     assert raw.closed
 
 
+def test_failed_rollback_retires_a_guarded_borrow_without_releasing_a_pool_slot(monkeypatch):
+    from fs.sql_adapter.pool import pooled_sql_transaction
+
+    raw = Raw()
+    connect_raw(monkeypatch, raw)
+    store = Mock()
+    store._sql_dialect = "postgresql"
+    borrow, give_back, discard = Mock(), Mock(), Mock()
+    store._get_connection, store._return_connection, store._discard_connection = borrow, give_back, discard
+    guard_pool_methods(store, DSN)
+    slots = threading.BoundedSemaphore(1)
+    with pytest.raises(SessionMutationLostError), session_mutation_scope(DSN, CTX, 7, slots) as guard:
+        raw.rollback = Mock(side_effect=psycopg2.OperationalError("connection lost during rollback"))
+        with pytest.raises(SessionMutationLostError):
+            with pooled_sql_transaction(store._get_connection, store._return_connection, store._discard_connection):
+                raise ValueError("statement failed")
+        assert guard.borrowed == 0 and guard.poison_reason
+        assert not raw.closed and not slots.acquire(blocking=False)
+
+    borrow.assert_not_called()
+    give_back.assert_not_called()
+    discard.assert_not_called()
+    assert raw.closed and slots.acquire(blocking=False)
+    slots.release()
+
+
 def test_wrong_database_and_foreign_thread_poison_before_side_effects():
     guard = SQLSessionGuard(Raw(), DSN, CTX, 7)
     with pytest.raises(SessionMutationLostError):

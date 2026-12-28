@@ -1,13 +1,3 @@
-# Copyright (c) 2026 Huawei Technologies Co., Ltd.
-# oGMemory is licensed under Mulan PSL v2.
-# You can use this software according to the terms and conditions of the Mulan PSL v2.
-# You may obtain a copy of Mulan PSL v2 at:
-#          http://license.coscl.org.cn/MulanPSL2
-# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
-# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
-# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
-# See the Mulan PSL v2 for more details.
-
 """Deterministic trust boundary for trace-derived skill generation."""
 
 from __future__ import annotations
@@ -19,7 +9,7 @@ import json
 import re
 import shlex
 from dataclasses import dataclass
-from pathlib import Path
+from importlib.resources import files
 from typing import Any
 
 
@@ -34,7 +24,11 @@ _SECRET_KEY = re.compile(
     r"secret(?:[_-]access[_-]key)?|token)",
     re.IGNORECASE,
 )
-_QUOTED_JSON_FIELD = re.compile(r'("(?:\\.|[^"\\])*")\s*:\s*("(?:\\.|[^"\\])*")')
+_QUOTED_JSON_FIELD = re.compile(r'("(?:\\.|[^"\\])*")(\s*:\s*)("(?:\\.|[^"\\])*")')
+_NUMERIC_FIELD_PREFIXES = {
+    "port": '"ports":"', "ports": '"ports":"',
+    "phone": '"phone":"', "tel": '"phone":"', "电话": '"phone":"',
+}
 _SECRET_VALUE = (
     r'''(?:"(?:\\[\s\S]|[^"\\])*(?:"|\\?$)|'''
     r"'(?:''|\\[\s\S]|[^'\\])*(?:'|\\?$)|"
@@ -78,10 +72,11 @@ _SECRET_PATTERNS = (
 _TRACE_RULES = tuple(
     (
         re.compile(rule["pattern"], re.ASCII | (re.I if "i" in rule["flags"] else 0)),
-        rule["replacement"].replace("$1", r"\g<1>"),
+        rule["replacement"].replace("$1", r"\g<1>").replace("$2", r"\g<2>"),
         rule.get("validator"),
+        rule.get("preserve_group"),
     )
-    for rule in json.loads(Path(__file__).with_name("trace_redaction_rules.json").read_text(encoding="utf-8"))
+    for rule in json.loads(files(__package__).joinpath("trace_redaction_rules.json").read_text(encoding="utf-8"))
 )
 _ABSOLUTE_PATHS = (
     re.compile(r"(?<![\w])(?:[A-Za-z]:\\|[A-Za-z]:/)(?:[^\s<>:'\"|?*]+[\\/])*[^\s<>:'\"|?*]*"),
@@ -313,7 +308,7 @@ def sanitize_trace_text(value: str) -> str:
             return match[0]
         return "[REDACTED_IP]"
 
-    def redact_text(text):
+    def redact_text(text, field_name=""):
         if any(_SECRET_KEY.search(next(group for group in match.groups() if group is not None))
                for match in _YAML_MULTILINE_KEY.finditer(text)):
             return _REDACTED
@@ -329,9 +324,19 @@ def sanitize_trace_text(value: str) -> str:
                 position = match.start() + len(key) + (2 if match[1] else 0)
         parts.append(result[cursor:])
         result = "".join(parts)
-        for pattern, replacement, validator in _TRACE_RULES:
-            result = pattern.sub(redact_ipv6 if validator == "ipv6" else replacement, result)
-        return result
+        prefix = _NUMERIC_FIELD_PREFIXES.get(field_name.lower())
+        field_prefix = prefix if prefix and re.fullmatch(r"[0-9, \t-]+", result) else ""
+        if field_prefix:
+            result = f'{field_prefix}{result}"'
+        for pattern, replacement, validator, preserve_group in _TRACE_RULES:
+            if preserve_group is not None:
+                result = pattern.sub(
+                    lambda match, group=preserve_group, redaction=replacement: match[group] or redaction,
+                    result,
+                )
+            else:
+                result = pattern.sub(redact_ipv6 if validator == "ipv6" else replacement, result)
+        return result[len(field_prefix):-1] if field_prefix else result
 
     def has_sensitive_json_key(text):
         for match in re.finditer(r'("(?:\\.|[^"\\])*")\s*:', text):
@@ -365,14 +370,21 @@ def sanitize_trace_text(value: str) -> str:
                 continue
             except RecursionError:
                 return _REDACTED
-            if isinstance(parsed, str) and _SECRET_KEY.search(parsed) and text[end:].lstrip().startswith(":"):
-                return _REDACTED
+            if isinstance(parsed, str):
+                if _SECRET_KEY.search(parsed) and text[end:].lstrip().startswith(":"):
+                    return _REDACTED
+                if parsed.lower() in _NUMERIC_FIELD_PREFIXES:
+                    field = _QUOTED_JSON_FIELD.match(text, match.start())
+                    if field is not None:
+                        parts.extend((text[cursor:match.start()], redact_field(field, depth)))
+                        cursor = field.end()
+                        continue
             parts.extend((text[cursor:match.start()], json.dumps(redact(parsed, depth + 1), ensure_ascii=False)))
             cursor = end
         parts.append(text[cursor:])
         return "".join(parts)
 
-    def redact(value, depth=0):
+    def redact(value, depth=0, field_name=""):
         if depth >= 32:
             return _REDACTED
         if isinstance(value, dict):
@@ -384,13 +396,15 @@ def sanitize_trace_text(value: str) -> str:
                 while safe_key in result:
                     safe_key = f"{base_key}_{suffix}"
                     suffix += 1
-                result[safe_key] = _REDACTED if _SECRET_KEY.search(key) else redact(item, depth + 1)
+                result[safe_key] = _REDACTED if _SECRET_KEY.search(key) else redact(
+                    item, depth + 1, key,
+                )
             return result
         if isinstance(value, list):
             return [redact(item, depth + 1) for item in value]
         if isinstance(value, (int, float)) and not isinstance(value, bool):
             text = str(value)
-            cleaned = redact_text(text)
+            cleaned = redact_text(text, field_name if isinstance(value, int) else "")
             return value if cleaned == text else cleaned
         if isinstance(value, str):
             try:
@@ -400,9 +414,9 @@ def sanitize_trace_text(value: str) -> str:
             except ValueError:
                 return redact_text(_QUOTED_JSON_FIELD.sub(
                     lambda match: redact_field(match, depth + 1), redact_embedded(value, depth + 1),
-                ))
+                ), field_name)
             if not isinstance(parsed, (dict, list, str)):
-                return redact_text(value)
+                return redact_text(value, field_name)
             return json.dumps(redact(parsed, depth + 1), ensure_ascii=False)
         return value
 
@@ -417,11 +431,11 @@ def sanitize_trace_text(value: str) -> str:
         if _SECRET_KEY.search(name):
             return f'{key}: "{_REDACTED}"'
         try:
-            original = json.loads(match[2])
+            original = json.loads(match[3])
         except ValueError:
             return match[0]
-        cleaned = redact(original, depth + 1)
-        return match[0] if cleaned == original else f'{key}: {json.dumps(cleaned, ensure_ascii=False)}'
+        cleaned = redact(original, depth + 1, name)
+        return match[0] if cleaned == original else f'{key}{match[2]}{json.dumps(cleaned, ensure_ascii=False)}'
 
     try:
         parsed = json.loads(value)
@@ -1435,8 +1449,34 @@ def _referenced_tools(content: str) -> set[str]:
             for token in match.group(1).split(",")
             if re.fullmatch(_IDENTIFIER, token.strip())
         )
+    # Rendered input contracts name task parameters, including scripts to run.
+    # Bare "run/execute/use <parameter>" is ambiguous; explicit tool wording,
+    # call/invoke, runtime names, execution gates and call syntax still require
+    # observed tools.
+    input_names: set[str] = set()
+    in_inputs = False
+    for line in prose.splitlines():
+        if line.startswith("#"):
+            in_inputs = line == "## Inputs"
+        elif in_inputs:
+            declaration = re.match(
+                rf"^- `({_IDENTIFIER})` \(`[^`\r\n]+`; (?:required|optional)\)\.",
+                line,
+            )
+            if declaration:
+                input_names.add(declaration.group(1).casefold())
+    # Node's current executable path is a runtime value, not an Agent tool.
+    runtime_values = {"process.execpath"}
     for index, pattern in enumerate(_STRUCTURED_TOOL_PATTERNS):
         found = {match.group(1) for match in pattern.finditer(prose)}
+        if index in {2, 5}:
+            found = {
+                match.group(1)
+                for match in pattern.finditer(prose)
+                if match.group(1).casefold() not in input_names | runtime_values
+                or re.match(r"(?:call|invoke)\b", match.group(0), re.I)
+                or re.match(r"[`'\"]?\s+tool\b", prose[match.end() :], re.I)
+            }
         references.update(found)
         if index in {0, 1, 3, 4}:
             explicit_references.update(found)

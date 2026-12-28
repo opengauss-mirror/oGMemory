@@ -96,6 +96,8 @@ def test_write_memory_submits_text_to_after_turn_flow():
 
     assert payload["ok"] is True
     assert payload["status"] == "accumulating"
+    assert payload["retryable"] is False
+    assert payload["submitted_messages"] == 1
     assert payload["accepted_messages"] == 1
     assert service.after_turn_params["sessionId"] == "s1"
     assert service.after_turn_params["agentId"] == "codex"
@@ -125,6 +127,18 @@ def test_write_memory_forwards_force_extract_to_after_turn():
 
     assert service.after_turn_params["forceExtract"] is True
     assert service.after_turn_params["wait"] is True
+
+
+@pytest.mark.parametrize("wait", [False, True])
+def test_registered_mcp_write_tool_forwards_explicit_wait(wait):
+    service = _StoredService()
+    tool = create_mcp_server(service=service, config=service._cfg)._tool_manager.get_tool("ogm_write_memory")
+
+    result = tool.fn(session_id="s1", client_request_id="explicit-wait", text="Remember blue.", wait=wait)
+
+    assert result.structured_content["ok"] is True
+    assert service.after_turn_params["wait"] is wait
+    assert service.after_turn_params["clientRequestId"] == "explicit-wait"
 
 
 def test_write_memory_rejects_request_larger_than_configured_limit():
@@ -167,8 +181,6 @@ def test_write_memory_does_not_return_internal_write_result_uris():
     assert payload["status"] == "completed"
     assert payload["stats"]["pending_tokens"] == 0
     assert "ctx://" not in str(payload)
-
-
 def test_write_memory_requires_session_id():
     with pytest.raises(ValueError, match="session_id is required"):
         write_memory(_FakeService(), text="hello")
@@ -645,3 +657,31 @@ def test_write_trace_redacts_yaml_multiline_secrets(text, as_json):
     turns = service.store._read_state("acct-1", collections=("turns",), session_id="s1")["turns"]
     expected = json.dumps({"output": "[REDACTED_SECRET]"}) if as_json else "[REDACTED_SECRET]"
     assert next(iter(turns.values()))["content"][0]["prompt"] == expected
+
+
+@pytest.mark.parametrize("error_type, action, recovery_retryable", [
+    ("before_write", "retry_same_request", False),
+    ("unknown", "manual_review", True),
+])
+def test_public_write_retry_flag_follows_receipt_without_changing_recovery(error_type, action, recovery_retryable):
+    from commit.write_receipts import WriteOutcomeUnknownError
+    from core.errors import WriteRejectedBeforePersistenceError
+    from core.write_contract import error_fields, normalize_write_result
+    from server.mcp_tools import get_write_request_status
+
+    service = _FakeService()
+    error = (WriteRejectedBeforePersistenceError("publication unavailable")
+             if error_type == "before_write" else WriteOutcomeUnknownError("response lost"))
+    service.after_turn_result = normalize_write_result({
+        "ok": False, "retryable": recovery_retryable,
+        "status": "failed" if error_type == "before_write" else "needs_confirmation",
+        **error_fields(error, "req-1"),
+    })
+    service.get_write_request_status = lambda params: service.after_turn_result
+
+    written = write_memory(service, text="Remember the folder.", session_id="s1", client_request_id="req-1")
+    queried = get_write_request_status(service, session_id="s1", client_request_id="req-1")
+    for result in (written, queried):
+        assert result["retryable"] is (action == "retry_same_request")
+        assert result["retry_action"] == result["error_detail"]["retry_action"] == action
+    assert service.after_turn_result["retryable"] is recovery_retryable

@@ -204,3 +204,25 @@ def service_threading(monkeypatch):
     import threading
     from types import SimpleNamespace
     monkeypatch.setattr("server.memory_service.threading", SimpleNamespace(**vars(threading)))
+
+
+@pytest.fixture
+def make_admission(request):
+    """Run storage wrapper tests with a registered migration participant."""
+    from service.migration.executor import ServiceParticipant
+
+    def create(store):
+        participant = ServiceParticipant(store, pause=lambda: True, refresh=lambda: True,
+                                         resume=lambda: True, interval=.01)
+        participant.start()
+
+        def close():
+            # Fault-injection tests may intentionally retain unconfirmed writes.
+            participant.stop.set()
+            participant._thread.join()
+            participant._lease.__exit__(None, None, None)
+
+        request.addfinalizer(close)
+        return participant.admission
+
+    return create

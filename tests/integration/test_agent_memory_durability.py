@@ -116,7 +116,7 @@ def test_concurrent_experience_key_reextracts_and_finishes(agfs_server_info, mon
         patch.setattr(ContextWriter, "write_candidate", write)
         first = worker.process_event(event)
     saved = next(job for _, job in outbox.list_pending(ctx.account_id) if job.event_id == event.event_id)
-    assert saved.payload.get("reextract") is True, first
+    assert saved.payload.get("reextract_indices") == [1], first
     assert saved.payload["committed_count"] == 1
     _process(saved, store, fs, outbox, RenamedExperienceLLM())
     assert saved.payload["committed_count"] == 2
@@ -166,7 +166,7 @@ def test_live_extraction_keeps_ownership_after_claim_expiry(agfs_server_info):
         first.join(20)
         assert first.exitcode == second.exitcode == 0
         stats = dict(results.get(timeout=2) for _ in range(2))
-        assert stats["second"]["skipped"] == 1, stats
+        assert stats["second"]["processed"] == stats["second"]["failed"] == 0, stats
         assert stats["first"]["succeeded"] == 1, stats
         assert outbox._agent_event_done(event)
         node = fs.read_node(f"ctx://{ctx.account_id}/agents/a/memories/experiences/batch_planning", ctx)

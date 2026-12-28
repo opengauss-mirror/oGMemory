@@ -1,13 +1,3 @@
-# Copyright (c) 2026 Huawei Technologies Co., Ltd.
-# oGMemory is licensed under Mulan PSL v2.
-# You can use this software according to the terms and conditions of the Mulan PSL v2.
-# You may obtain a copy of Mulan PSL v2 at:
-#          http://license.coscl.org.cn/MulanPSL2
-# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
-# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
-# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
-# See the Mulan PSL v2 for more details.
-
 """QwenPaw AgentScope middleware adapter for oGMemory."""
 
 import json
@@ -24,28 +14,11 @@ from agentscope.message import Msg, TextBlock, ToolResultState, UserMsg
 from agentscope.middleware import MiddlewareBase
 
 from .client import MemoryClient, event_id, memory_context
+from .flush import flush_pending
 
 logger = logging.getLogger(__name__)
 MAX_TOOL_TRACE_CHARS = 65536
 EXPLICIT_MEMORY_MARKERS = ("remember", "记住", "记下", "保存到记忆")
-
-
-async def flush_pending(client, identity, state, checkpoint=None):
-    try:
-        if state.get("compact_retry"):
-            await client.post("/api/v1/compact", identity)
-            state.pop("compact_retry")
-        while state["pending"]:
-            await client.post("/api/v1/after_turn", identity, state["pending"][0])
-            state["pending"].pop(0)
-        if state.pop("compact_pending", False):
-            state["compact_retry"] = True
-            if checkpoint:
-                await checkpoint()
-            await client.post("/api/v1/compact", identity)
-            state.pop("compact_retry")
-    except Exception as exc:
-        logger.warning("oGMemory write retained for retry: %s", type(exc).__name__)
 
 
 class OGMemoryMiddleware(MiddlewareBase):

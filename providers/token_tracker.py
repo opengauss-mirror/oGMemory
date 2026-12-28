@@ -1,13 +1,3 @@
-# Copyright (c) 2026 Huawei Technologies Co., Ltd.
-# oGMemory is licensed under Mulan PSL v2.
-# You can use this software according to the terms and conditions of the Mulan PSL v2.
-# You may obtain a copy of Mulan PSL v2 at:
-#          http://license.coscl.org.cn/MulanPSL2
-# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
-# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
-# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
-# See the Mulan PSL v2 for more details.
-
 """Thread-safe token usage tracker for LLM and Embedding providers.
 
 Providers SHOULD feed the raw ``response.usage`` block returned by their
@@ -33,12 +23,30 @@ from __future__ import annotations
 
 import contextvars
 import logging
+import sys
 import threading
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 from uuid import uuid4
+
+from core.errors import OperationDeadlineExceededError
+
+
+def _suppress_provider_context(error, outer):
+    seen = set()
+    while error is not None and error is not outer and id(error) not in seen:
+        seen.add(id(error))
+        if error.__cause__ is not None:
+            error = error.__cause__
+        elif error.__suppress_context__:
+            break
+        elif error.__context__ is outer:
+            error.__suppress_context__ = True
+            break
+        else:
+            error = error.__context__
 
 
 @dataclass
@@ -184,9 +192,24 @@ def usage_scope(account_id: str, owner_space: str = ""):
         _active_usage_scope.reset(token)
 
 
+@contextmanager
 def request_usage_scope(ctx):
+    from core.tenant_scope import DBTenantScope, tenant_scope
     owner_space = ctx.agent_space_name() if ctx.agent_id else ctx.user_space_name()
-    return usage_scope(ctx.account_id, owner_space)
+    with tenant_scope(DBTenantScope.from_context(ctx)), usage_scope(ctx.account_id, owner_space):
+        yield
+
+
+def current_usage_account():
+    from core.tenant_scope import current_tenant_scope
+    scope = current_tenant_scope()
+    return scope.account_id if scope is not None else (_active_usage_scope.get() or ("", ""))[0]
+
+
+def embedding_input_accounts():
+    """Return the tenant of each input in the active embedding batch."""
+    inputs = _embedding_inputs.get()
+    return None if inputs is None else [scope[0] for scope, _ in inputs]
 
 
 def _copy_tool_stats(stats: dict) -> dict:
@@ -209,6 +232,24 @@ def _copy_tool_stats(stats: dict) -> dict:
 # ---------------------------------------------------------------------------
 # Per-context bucket — used by perf module to attribute tokens to a span
 # ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ProviderCallRecord:
+    """Single provider invocation captured for multi-model attribution and billing."""
+
+    call_id: str
+    family: str  # "llm" | "embed" | "decision"
+    provider: str = ""
+    model: str = ""
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_read: int = 0
+    cache_write: int = 0
+    embed_tokens: int = 0
+    local_cache_hit: bool = False
+    estimated: bool = False
+    occurred_at: datetime = field(default_factory=lambda: datetime.now(UTC))
 
 
 @dataclass
@@ -240,6 +281,7 @@ class TokenBucket:
     local_cache_hits: int = 0
     local_cache_misses: int = 0
     local_cache_saved_tokens: int = 0
+    records: list[ProviderCallRecord] = field(default_factory=list)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
 
     def add_llm(
@@ -249,31 +291,118 @@ class TokenBucket:
         cache_read: int,
         cache_write: int,
         model: str | None,
+        *,
+        call_id: str | None = None,
+        provider: str = "",
+        estimated: bool = False,
     ) -> None:
+        inp = int(input_tokens or 0)
+        out = int(output_tokens or 0)
+        cr = int(cache_read or 0)
+        cw = int(cache_write or 0)
         with self._lock:
-            self.llm_input += int(input_tokens or 0)
-            self.llm_output += int(output_tokens or 0)
-            self.cache_read += int(cache_read or 0)
-            self.cache_write += int(cache_write or 0)
+            self.llm_input += inp
+            self.llm_output += out
+            self.cache_read += cr
+            self.cache_write += cw
             self.llm_calls += 1
             if model and not self.llm_model:
                 self.llm_model = model
+            self.records.append(
+                ProviderCallRecord(
+                    call_id=call_id or uuid4().hex,
+                    family="llm",
+                    provider=provider,
+                    model=model or "",
+                    input_tokens=inp,
+                    output_tokens=out,
+                    cache_read=cr,
+                    cache_write=cw,
+                    estimated=estimated,
+                )
+            )
 
-    def add_embed(self, total_tokens: int, model: str | None) -> None:
+    def add_embed(
+        self,
+        total_tokens: int,
+        model: str | None,
+        *,
+        call_id: str | None = None,
+        provider: str = "",
+        estimated: bool = False,
+        record_tokens: int | None = None,
+    ) -> None:
+        toks = int(total_tokens or 0)
+        rec_toks = toks if record_tokens is None else max(0, int(record_tokens or 0))
         with self._lock:
-            self.embed_tokens += int(total_tokens or 0)
+            self.embed_tokens += toks
             self.embed_calls += 1
             if model and not self.embed_model:
                 self.embed_model = model
+            self.records.append(
+                ProviderCallRecord(
+                    call_id=call_id or uuid4().hex,
+                    family="embed",
+                    provider=provider,
+                    model=model or "",
+                    embed_tokens=rec_toks,
+                    estimated=estimated,
+                )
+            )
 
-    def add_local_cache_hit(self, tokens_saved: int) -> None:
+    def add_decision(
+        self,
+        input_tokens: int,
+        output_tokens: int,
+        model: str | None,
+        *,
+        call_id: str | None = None,
+        provider: str = "jev",
+        estimated: bool = False,
+    ) -> None:
+        with self._lock:
+            self.records.append(
+                ProviderCallRecord(
+                    call_id=call_id or uuid4().hex,
+                    family="decision",
+                    provider=provider,
+                    model=model or "",
+                    input_tokens=int(input_tokens or 0),
+                    output_tokens=int(output_tokens or 0),
+                    estimated=estimated,
+                )
+            )
+
+    def add_local_cache_hit(
+        self,
+        tokens_saved: int,
+        *,
+        family: str = "llm",
+        provider: str = "",
+        model: str | None = None,
+        call_id: str | None = None,
+    ) -> None:
         with self._lock:
             self.local_cache_hits += 1
             self.local_cache_saved_tokens += int(tokens_saved or 0)
+            self.records.append(
+                ProviderCallRecord(
+                    call_id=call_id or uuid4().hex,
+                    family=family,
+                    provider=provider,
+                    model=model or "",
+                    local_cache_hit=True,
+                )
+            )
 
     def add_local_cache_miss(self) -> None:
         with self._lock:
             self.local_cache_misses += 1
+
+    def snapshot_records(self) -> list[ProviderCallRecord]:
+        """Return a shallow copy of per-call multi-model records."""
+        with self._lock:
+            return list(self.records)
 
     def to_attribution_dict(self) -> dict[str, Any]:
         """Render in the shape used by perf SpanEvent.tokens."""
@@ -792,13 +921,84 @@ class TokenTracker(UsageTracker):
     implementations, and ``snapshot_and_reset`` from the service layer.
     """
 
-    def __init__(self, model: str | None = None) -> None:
+    def __init__(self, model: str | None = None, provider: str | None = None) -> None:
         super().__init__()
         self._model = model
+        self._provider = provider or ""
         self._usage_store = None
+        self._billing_sink = None
 
     def set_usage_store(self, store):
         self._usage_store = store
+
+    def set_billing_sink(self, sink):
+        """Attach a non-blocking billing sink receiving internal model cost telemetry."""
+        self._billing_sink = sink
+
+    @property
+    def provider(self) -> str:
+        """Provider identifier used for billing attribution."""
+        return self._provider
+
+    def set_provider(self, provider: str | None) -> None:
+        self._provider = provider or ""
+
+    def _resolve_allocations(self, kind: str, counters: dict[str, int]) -> dict[tuple[str, str], dict[str, int]]:
+        weights = _usage_distribution.get() if kind.startswith("embedding") else None
+        if not weights:
+            scope = _active_usage_scope.get() or ("", "")
+            weights = {scope: 1}
+        weights = {s: int(w) for s, w in weights.items() if int(w) > 0}
+        if not weights:
+            weights = {("", ""): 1}
+        total_weight = sum(weights.values())
+        allocations = {s: dict(counters) for s in weights}
+        for key in ("input_tokens", "output_tokens", "cache_read", "cache_write", "embed_tokens"):
+            amount = max(0, int(counters.get(key, 0)))
+            remainders: list[tuple[int, int, tuple[str, str]]] = []
+            allocated_sum = 0
+            for scope, weight in weights.items():
+                numerator = amount * weight
+                share, rem = divmod(numerator, total_weight)
+                allocations[scope][key] = share
+                allocated_sum += share
+                remainders.append((-rem, -weight, scope))
+            leftover = amount - allocated_sum
+            if leftover > 0:
+                remainders.sort()
+                for _, _, scope in remainders[:leftover]:
+                    allocations[scope][key] += 1
+        return allocations
+
+    def _emit_billing(
+        self,
+        kind: str,
+        counters: dict[str, int],
+        *,
+        event_id: str,
+        model: str | None = None,
+        local_cache_hit: bool = False,
+        estimated: bool = False,
+    ) -> None:
+        sink = self._billing_sink
+        if sink is None:
+            return
+        try:
+            allocations = self._resolve_allocations(kind, counters)
+            sink(
+                {
+                    "call_id": event_id,
+                    "kind": kind,
+                    "provider": self._provider,
+                    "model": model or self._model or "unknown",
+                    "occurred_at": datetime.now(UTC),
+                    "local_cache_hit": local_cache_hit,
+                    "estimated": estimated,
+                    "allocations": allocations,
+                }
+            )
+        except Exception:
+            logging.getLogger(__name__).debug("Billing provider sink failed", exc_info=True)
 
     def _persist(self, kind, counters, *, event_id=None, model=None, deadline=None, events=None):
         if self._usage_store is None:
@@ -830,31 +1030,75 @@ class TokenTracker(UsageTracker):
             return
         record = self._usage_store.record if len(events) == 1 else self._usage_store.record_many
         payload = events[0] if len(events) == 1 else events
+        outer = sys.exception()
+        failed = any(
+            a.get("failed_calls", 0) > 0 for e in events for a in e["allocations"].values()
+        )
         try:
             if deadline is None:
                 record(payload)
             else:
                 record(payload, deadline=deadline)
-        except TimeoutError:
-            raise
         except Exception as exc:
-            logging.getLogger(__name__).exception('Model usage persistence failed: event_id=%s', events[0]['id'])
+            if outer is not None and failed:
+                _suppress_provider_context(exc, outer)
+            if isinstance(exc, (OperationDeadlineExceededError, UsagePersistenceError)):
+                raise
+            if deadline is not None and isinstance(exc, TimeoutError):
+                raise
+            logging.getLogger(__name__).error(
+                "Model usage persistence failed: event_id=%s error_type=%s",
+                events[0]["id"],
+                type(exc).__name__,
+            )
             raise UsagePersistenceError('Model usage persistence failed') from exc
 
     def record_failure(self, kind, *, deadline=None):
+        event_id = uuid4().hex
         if kind == 'llm':
             from providers.llm_observation import record_observed_usage
-            record_observed_usage(model=self._model, failed=True, usage_known=False)
-        self._persist(kind, {'failed_calls': 1}, deadline=deadline)
+            record_observed_usage(model=self._model, failed=True, usage_known=False, event_id=event_id)
+        self._persist(kind, {'failed_calls': 1}, event_id=event_id, deadline=deadline)
 
     def record_cache_hit(self, kind, *, deadline=None):
-        self._persist(kind + '_cache', {'local_cache_hits': 1}, deadline=deadline)
+        event_id = uuid4().hex
+        self._persist(kind + '_cache', {'local_cache_hits': 1}, event_id=event_id, deadline=deadline)
+        self._emit_billing(
+            kind,
+            {"input_tokens": 0, "output_tokens": 0, "embed_tokens": 0},
+            event_id=event_id,
+            local_cache_hit=True,
+        )
+        family = "embed" if str(kind).startswith("embed") else str(kind or "llm")
+        for bucket in _active_buckets.get():
+            bucket.add_local_cache_hit(
+                0,
+                family=family,
+                provider=self._provider,
+                model=self._model,
+                call_id=event_id,
+            )
 
     def record_embedding_cache_hits(self, indices, *, deadline=None):
         events = []
         for index in indices:
+            event_id = uuid4().hex
             with embedding_input_scope([index]):
-                self._persist('embedding_cache', {'local_cache_hits': 1}, events=events)
+                self._persist('embedding_cache', {'local_cache_hits': 1}, event_id=event_id, events=events)
+                self._emit_billing(
+                    "embedding",
+                    {"embed_tokens": 0},
+                    event_id=event_id,
+                    local_cache_hit=True,
+                )
+            for bucket in _active_buckets.get():
+                bucket.add_local_cache_hit(
+                    0,
+                    family="embed",
+                    provider=self._provider,
+                    model=self._model,
+                    call_id=event_id,
+                )
         self._write_events(events, deadline)
 
     @property
@@ -878,29 +1122,83 @@ class TokenTracker(UsageTracker):
         model: str | None = None,
     ) -> str:
         from providers.llm_observation import record_observed_usage
+        event_id = event_id or uuid4().hex
+        resolved_model = model or self._model
         record_observed_usage(input_tokens=input_tokens, output_tokens=output_tokens,
-                              model=model or self._model, usage_known=usage_known, event_id=event_id)
+                              model=resolved_model, usage_known=usage_known, event_id=event_id)
         self._persist('llm', dict(input_tokens=input_tokens, output_tokens=output_tokens,
                                  cache_read=cache_read, cache_write=cache_write, llm_calls=1,
                                  missing_usage_calls=int(not usage_known)),
                       event_id=event_id, model=model)
+        self._emit_billing(
+            "llm",
+            {
+                "input_tokens": int(input_tokens or 0),
+                "output_tokens": int(output_tokens or 0),
+                "cache_read": int(cache_read or 0),
+                "cache_write": int(cache_write or 0),
+            },
+            event_id=event_id,
+            model=resolved_model,
+            estimated=not usage_known,
+        )
         call_id = super().record_llm(input_tokens, output_tokens, cache_read, cache_write)
         for bucket in _active_buckets.get():
-            bucket.add_llm(input_tokens, output_tokens, cache_read, cache_write, self._model)
+            bucket.add_llm(
+                input_tokens,
+                output_tokens,
+                cache_read,
+                cache_write,
+                resolved_model,
+                call_id=event_id,
+                provider=self._provider,
+                estimated=not usage_known,
+            )
         return call_id
 
-    def record_embed(self, total_tokens: int, *, event_id=None, usage_known=True, deadline=None) -> None:
+    def record_embed(
+        self,
+        total_tokens: int,
+        *,
+        event_id=None,
+        usage_known=True,
+        deadline=None,
+        estimated_tokens: int | None = None,
+    ) -> None:
+        event_id = event_id or uuid4().hex
         self._persist('embedding', dict(embed_tokens=total_tokens, embed_calls=1,
                                        missing_usage_calls=int(not usage_known)), event_id=event_id,
                       deadline=deadline)
+        billing_tokens = (
+            int(total_tokens or 0)
+            if usage_known or estimated_tokens is None
+            else max(0, int(estimated_tokens))
+        )
+        self._emit_billing(
+            "embedding",
+            {"embed_tokens": billing_tokens},
+            event_id=event_id,
+            estimated=not usage_known,
+        )
         super().record_embed(total_tokens)
         for bucket in _active_buckets.get():
-            bucket.add_embed(total_tokens, self._model)
+            bucket.add_embed(
+                total_tokens,
+                self._model,
+                call_id=event_id,
+                provider=self._provider,
+                estimated=not usage_known,
+                record_tokens=billing_tokens,
+            )
 
     def record_local_cache_hit(self, tokens_saved: int) -> None:
         super().record_local_cache_hit(tokens_saved)
         for bucket in _active_buckets.get():
-            bucket.add_local_cache_hit(tokens_saved)
+            bucket.add_local_cache_hit(
+                tokens_saved,
+                provider=self._provider,
+                model=self._model,
+            )
 
     def record_local_cache_miss(self) -> None:
         super().record_local_cache_miss()

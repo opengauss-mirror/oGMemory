@@ -1,13 +1,3 @@
-# Copyright (c) 2026 Huawei Technologies Co., Ltd.
-# oGMemory is licensed under Mulan PSL v2.
-# You can use this software according to the terms and conditions of the Mulan PSL v2.
-# You may obtain a copy of Mulan PSL v2 at:
-#          http://license.coscl.org.cn/MulanPSL2
-# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
-# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
-# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
-# See the Mulan PSL v2 for more details.
-
 """SQL persistence for scene snapshots, leased jobs, and configuration.
 
 The adapters share the existing connection pool and SQL dialect. Scope changes
@@ -20,14 +10,18 @@ import hashlib
 import json
 import logging
 from collections.abc import Iterable, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import asdict
 from threading import Lock
 
 from psycopg2.extras import Json
 
-from fs.sql_adapter.pool import PoolAdapterMixin
+from core.tenant_scope import DBTenantScope, current_tenant_scope, tenant_scope
+from core.tenant_selection import TenantSelection
+from fs.sql_adapter.pool import PoolAdapterMixin, pooled_sql_transaction
 from fs.sql_adapter.sql_context_fs import SQLContextFS
+from fs.sql_adapter.tenant_fence import AccountFenceBusyError, InactiveAccountError, account_fence_scope
+from fs.sql_adapter.tenant_rls import owner_policy_sql
 from retrieval.owner_scope import expand_owner_space_aliases
 from scene.config import ConfigRevisionConflict, SceneConfig, SceneConfigSnapshot
 from scene.jobs import (
@@ -94,16 +88,7 @@ CREATE TABLE IF NOT EXISTS scene_config_revisions (
 );
 """
 for _table in ("scene_scopes", "scene_snapshot_history", "scene_jobs", "scene_write_notices", "scene_config_revisions"):
-    _SCHEMA += f"""
-ALTER TABLE {_table} ENABLE ROW LEVEL SECURITY;
-ALTER TABLE {_table} FORCE ROW LEVEL SECURITY;
-DO $$ BEGIN
-    CREATE POLICY tenant_isolation ON {_table}
-        USING (account_id = current_setting('app.account_id', true))
-        WITH CHECK (account_id = current_setting('app.account_id', true));
-EXCEPTION WHEN duplicate_object THEN NULL;
-END $$;
-"""
+    _SCHEMA += owner_policy_sql(_table)
 
 
 def _json(raw):
@@ -136,37 +121,34 @@ class _SQLStore:
     def __init__(self, pool) -> None:
         if pool is None:
             raise ValueError("shared SQL pool is required")
+        if pool.sql_dialect.name == "mysql":
+            raise NotImplementedError(
+                "SQL scene store currently requires PostgreSQL or openGauss"
+            )
         self.pool = pool
         with self._schema_lock:
-            connection = pool.get_connection()
-            try:
-                with connection.cursor() as cursor:
-                    self._lock(cursor, "ogmemory:scene:schema")
-                    pool.sql_dialect.validate_connection(cursor)
-                    cursor.execute(pool.sql_dialect.prepare_schema(_SCHEMA))
-                connection.commit()
-            except Exception:
-                connection.rollback()
-                raise
-            finally:
-                pool.return_connection(connection)
+            with pool.schema_connection() as connection:
+                try:
+                    with connection.cursor() as cursor:
+                        self._lock(cursor, "ogmemory:scene:schema")
+                        pool.sql_dialect.prepare_namespace(cursor)
+                        pool.sql_dialect.apply_schema(cursor, _SCHEMA)
+                    connection.commit()
+                except Exception:
+                    connection.rollback()
+                    raise
 
     @contextmanager
-    def _transaction(self, account_id: str):
+    def _transaction(self, account_id: str, *, wait_for_fence: bool = True):
         if not account_id:
             raise ValueError("account_id is required")
-        connection = self.pool.get_connection()
-        try:
-            PoolAdapterMixin.bind_tenant(connection, account_id)
+        with pooled_sql_transaction(self.pool.get_connection, self.pool.return_connection,
+                                    self.pool.discard_connection) as connection:
             with connection.cursor() as cursor:
                 cursor.execute("SELECT set_config('statement_timeout', '30000', true)")
+            PoolAdapterMixin.bind_tenant(connection, account_id, wait_for_fence=wait_for_fence)
+            with account_fence_scope(connection, account_id), connection.cursor() as cursor:
                 yield cursor
-            connection.commit()
-        except Exception:
-            connection.rollback()
-            raise
-        finally:
-            self.pool.return_connection(connection)
 
     @staticmethod
     def _lock(cursor, namespace: str, *, try_only=False) -> bool:
@@ -178,10 +160,10 @@ class _SQLStore:
         return bool(row and row[0]) if try_only else True
 
     @contextmanager
-    def _scope_transaction(self, account_id: str, owner_space: str, *, try_only=False):
+    def _scope_transaction(self, account_id: str, owner_space: str, *, try_only=False, wait_for_fence=True):
         if not owner_space:
             raise ValueError("owner_space is required")
-        with self._transaction(account_id) as cursor:
+        with self._transaction(account_id, wait_for_fence=wait_for_fence) as cursor:
             if not self._lock(cursor, f"ogmemory:scene:{account_id}:{owner_space}", try_only=try_only):
                 yield None
                 return
@@ -197,43 +179,63 @@ class _SQLStore:
             yield cursor
 
     def _accounts(self) -> list[str]:
-        connection = self.pool.get_connection()
-        try:
-            with connection.cursor() as cursor:
-                cursor.execute("SELECT account_id FROM scene_work_accounts ORDER BY account_id")
-                return [str(row[0]) for row in cursor.fetchall()]
-        finally:
-            connection.rollback()
-            self.pool.return_connection(connection)
+        predicate, params = TenantSelection.from_environment().predicate("work.account_id")
+        with (
+            pooled_sql_transaction(self.pool.get_connection, self.pool.return_connection,
+                                   self.pool.discard_connection, write=False) as connection,
+            connection.cursor() as cursor,
+        ):
+            clauses = []
+            if self.pool.sql_dialect.table_exists(cursor, "cp_accounts"):
+                clauses.append(
+                    "NOT EXISTS (SELECT 1 FROM cp_accounts tenant"
+                    " WHERE tenant.account_id=work.account_id AND tenant.status <> 'active')"
+                )
+            if predicate:
+                clauses.append(predicate.removeprefix(" AND "))
+            where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+            cursor.execute(f"SELECT work.account_id FROM scene_work_accounts work{where} ORDER BY work.account_id", params)
+            return [str(row[0]) for row in cursor.fetchall()]
 
 
 class SQLSceneRepository(_SQLStore):
     """Versioned scene snapshots with tenant isolation and optimistic publication."""
 
+    migration_runtime_writes = frozenset({
+        'compare_and_swap', 'compare_and_swap_checked', 'publish_projection'
+    })
+
+    migration_read_methods = frozenset({
+        'contributions', 'list_scopes', 'load_active', 'load_snapshot', 'pending_projections'
+    })
+
     def pending_projections(self, limit: int = 20):
         emitted = 0
         for account in self._accounts():
-            with self._transaction(account) as cursor:
-                cursor.execute(
-                    "SELECT owner_space FROM scene_scopes "
-                    "WHERE account_id=%s AND lexical_revision < revision "
-                    "ORDER BY updated_at LIMIT %s", (account, limit - emitted))
-                owners = [row[0] for row in cursor.fetchall()]
-            for owner in owners:
-                with self._transaction(account) as cursor:
+            try:
+                with self._transaction(account, wait_for_fence=False) as cursor:
                     cursor.execute(
-                        "SELECT revision,snapshot FROM scene_scopes WHERE account_id=%s "
-                        "AND owner_space=%s AND lexical_revision < revision", (account, owner))
-                    row = cursor.fetchone()
-                if row:
-                    yield snapshot_from_dict(account, owner, int(row[0]), _json(row[1]))
-                    emitted += 1
+                        "SELECT owner_space FROM scene_scopes "
+                        "WHERE account_id=%s AND lexical_revision < revision "
+                        "ORDER BY updated_at LIMIT %s", (account, limit - emitted))
+                    owners = [row[0] for row in cursor.fetchall()]
+                for owner in owners:
+                    with self._transaction(account, wait_for_fence=False) as cursor:
+                        cursor.execute(
+                            "SELECT revision,snapshot FROM scene_scopes WHERE account_id=%s "
+                            "AND owner_space=%s AND lexical_revision < revision", (account, owner))
+                        row = cursor.fetchone()
+                    if row:
+                        yield snapshot_from_dict(account, owner, int(row[0]), _json(row[1]))
+                        emitted += 1
+            except (InactiveAccountError, AccountFenceBusyError):
+                continue
             if emitted >= limit:
                 return
 
     def publish_projection(self, snapshot, publish) -> bool:
         """Serialize every publisher and acknowledge only the current scope revision."""
-        with self._transaction(snapshot.account_id) as cursor:
+        with self._transaction(snapshot.account_id, wait_for_fence=False) as cursor:
             self._lock(cursor, f"ogmemory:scene:projection:{snapshot.account_id}:{snapshot.owner_space}")
             cursor.execute(
                 "SELECT revision, lexical_revision FROM scene_scopes WHERE account_id=%s AND owner_space=%s",
@@ -243,7 +245,13 @@ class SQLSceneRepository(_SQLStore):
                 return False
             if row[1] >= snapshot.revision:
                 return True
-            publish(snapshot)
+            scope = (
+                nullcontext()
+                if current_tenant_scope() is not None
+                else tenant_scope(DBTenantScope(snapshot.account_id, "system_worker"))
+            )
+            with scope:
+                publish(snapshot)
             cursor.execute(
                 "UPDATE scene_scopes SET lexical_revision=%s WHERE account_id=%s "
                 "AND owner_space=%s AND revision=%s",
@@ -362,6 +370,13 @@ class SQLSceneRepository(_SQLStore):
 class SQLSceneJobStore(_SQLStore):
     """Persist the shared queue state machine under one short scope transaction."""
 
+    migration_read_methods = frozenset({'get'})
+
+    migration_runtime_writes = frozenset({
+        'claim', 'enqueue', 'flush', 'mark_failed', 'mark_retry', 'mark_succeeded', 'mark_waiting',
+        'renew', 'summary'
+    })
+
     @staticmethod
     def _load(cursor, account_id, owner_space) -> InMemorySceneJobStore:
         cursor.execute("SELECT queue, clock_timestamp() FROM scene_scopes WHERE account_id=%s AND owner_space=%s",
@@ -417,13 +432,16 @@ class SQLSceneJobStore(_SQLStore):
     def claim(self, worker_id: str, *, lease_seconds: float = 300) -> SceneJob | None:
         due = []
         for account_id in self._accounts():
-            with self._transaction(account_id) as cursor:
+            with suppress(InactiveAccountError, AccountFenceBusyError), self._transaction(account_id, wait_for_fence=False) as cursor:
                 cursor.execute(
                     "SELECT owner_space, due_at FROM scene_scopes WHERE account_id=%s AND due_at<=NOW() "
                     "ORDER BY due_at, owner_space LIMIT 32", (account_id,))
                 due.extend((row[1], account_id, str(row[0])) for row in cursor.fetchall())
         for _, account_id, owner_space in sorted(due):
-            with self._scope_transaction(account_id, owner_space, try_only=True) as cursor:
+            with (
+                suppress(InactiveAccountError, AccountFenceBusyError),
+                self._scope_transaction(account_id, owner_space, try_only=True, wait_for_fence=False) as cursor,
+            ):
                 if cursor is None:
                     continue
                 queue = self._load(cursor, account_id, owner_space)
@@ -478,24 +496,49 @@ class SQLSceneJobStore(_SQLStore):
         raise KeyError(job_id)
 
     def summary(self, account_id: str, owner_space: str) -> dict:
+        # At READ COMMITTED the queue and its jobs must come from one statement snapshot.
         with self._transaction(account_id) as cursor:
-            queue = self._load(cursor, account_id, owner_space)
-            result = queue.summary(account_id, owner_space)
-            last_job = queue._scope(account_id, owner_space).get("last_job")
-            if last_job:
-                cursor.execute("SELECT payload FROM scene_jobs WHERE account_id=%s AND job_id=%s",
-                               (account_id, last_job))
-                row = cursor.fetchone()
-                result["last_job"] = job_to_dict(job_from_dict(_json(row[0]))) if row else None
             cursor.execute(
-                "SELECT payload FROM scene_jobs WHERE account_id=%s AND owner_space=%s "
-                "ORDER BY updated_at DESC, job_id LIMIT 10", (account_id, owner_space))
-            result["recent_jobs"] = [job_to_dict(job_from_dict(_json(row[0]))) for row in cursor.fetchall()]
-            return result
+                """
+                WITH recent AS (
+                    SELECT payload, updated_at, job_id FROM scene_jobs
+                    WHERE account_id=%s AND owner_space=%s
+                    ORDER BY updated_at DESC, job_id LIMIT 10
+                )
+                SELECT s.queue, a.payload, p.payload,
+                       (SELECT json_agg(payload ORDER BY updated_at DESC, job_id) FROM recent)
+                FROM scene_scopes s
+                LEFT JOIN scene_jobs a ON a.account_id=s.account_id AND a.owner_space=s.owner_space
+                                      AND a.job_id=s.queue->>'active'
+                LEFT JOIN scene_jobs p ON p.account_id=s.account_id AND p.owner_space=s.owner_space
+                                      AND p.job_id=s.queue->>'last_job'
+                WHERE s.account_id=%s AND s.owner_space=%s
+                """,
+                (account_id, owner_space, account_id, owner_space))
+            row = cursor.fetchone()
+
+        queue = InMemorySceneJobStore()
+        if row:
+            queue._scope(account_id, owner_space).update(_json(row[0]))
+            for payload in row[1:3]:
+                if payload:
+                    job = job_from_dict(_json(payload))
+                    queue._jobs[job.job_id] = job
+        recent = _json(row[3]) if row and row[3] else []
+        return {**queue.summary(account_id, owner_space),
+                "recent_jobs": [job_to_dict(job_from_dict(item)) for item in recent]}
 
 
 class SQLSceneConfigProvider(_SQLStore):
     """Append-only configuration revisions, merged and published with scope CAS."""
+
+    migration_runtime_writes = frozenset({
+        'publish', 'rollback', 'subscribe'
+    })
+
+    migration_read_methods = frozenset({
+        'export', 'get_effective'
+    })
 
     def __init__(self, pool, default: SceneConfig | None = None):
         self.default = default or SceneConfig()

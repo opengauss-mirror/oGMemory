@@ -4,9 +4,9 @@ from unittest.mock import Mock
 from index.outbox_worker import OutboxWorker
 
 
-def test_positional_scene_callback_keeps_its_parameter_slot():
+def test_upstream_positional_scene_callback_keeps_its_parameter_slot():
     callback = Mock()
-    worker = OutboxWorker(Mock(), Mock(), None, None, None, True, None, callback)
+    worker = OutboxWorker(Mock(), Mock(), None, None, None, True, None, None, callback)
     assert worker._memory_projection_handler is callback
     assert worker._edge_projection_store is None
 

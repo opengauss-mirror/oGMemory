@@ -1,13 +1,3 @@
-# Copyright (c) 2026 Huawei Technologies Co., Ltd.
-# oGMemory is licensed under Mulan PSL v2.
-# You can use this software according to the terms and conditions of the Mulan PSL v2.
-# You may obtain a copy of Mulan PSL v2 at:
-#          http://license.coscl.org.cn/MulanPSL2
-# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
-# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
-# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
-# See the Mulan PSL v2 for more details.
-
 """OpenAI LLM implementation for production use.
 
 Supports structured JSON output via response_format with automatic fallback
@@ -20,6 +10,7 @@ import logging
 import os
 import re
 import threading
+from collections.abc import Callable
 from contextlib import contextmanager
 from typing import Any, Final
 
@@ -115,6 +106,12 @@ GPT_4O_MINI = "gpt-4o-mini"
 GPT_4_TURBO = "gpt-4-turbo"
 
 
+class _StreamCallbackError(Exception):
+    def __init__(self, error: Exception):
+        self.error = error
+        super().__init__(str(error))
+
+
 class OpenAILLM(LLM):
     """OpenAI LLM with JSON mode fallback and token tracking.
 
@@ -134,8 +131,16 @@ class OpenAILLM(LLM):
         reasoning_effort: str | None = None,
         is_reasoning_model: bool | None = None,
         extra_body: dict[str, Any] | None = None,
-        request_timeout_seconds: float = 120.0,
+        request_timeout_seconds: float | None = None,
     ):
+        # OGMEM_LLM_TIMEOUT (seconds): the default is too tight when many
+        # video pipelines hit the endpoint concurrently (queue wait +
+        # decode exceeds 120s -> non-retryable "Request timed out" ->
+        # per-clip flash failures). Explicit config still wins.
+        if request_timeout_seconds is None:
+            request_timeout_seconds = float(
+                os.environ.get("OGMEM_LLM_TIMEOUT", "120.0")
+            )
         api_key = api_key or os.environ.get("OPENAI_API_KEY")
         if not api_key:
             raise ValueError(
@@ -162,9 +167,9 @@ class OpenAILLM(LLM):
         if request_timeout_seconds <= 0:
             raise ValueError("request_timeout_seconds must be positive")
         self._client = OpenAI(timeout=request_timeout_seconds, **client_kwargs)
-        self.token_tracker = TokenTracker(model=self._model)
+        self.token_tracker = TokenTracker(model=self._model, provider="openai")
 
-    def _create_completion(self, **kwargs):
+    def _create_completion(self, *, on_text_delta=None, **kwargs):
         remaining = remaining_seconds()
         client = (self._client if remaining is None else
                   self._client.with_options(timeout=min(120.0, remaining), max_retries=0))
@@ -181,9 +186,9 @@ class OpenAILLM(LLM):
                 kwargs["timeout"] = min(timeout, remaining) if isinstance(timeout, (int, float)) else remaining
         attempted = False
         try:
-            if (kwargs.get("extra_body") or {}).get("stream") is True:
-                body = dict(kwargs["extra_body"])
-                body.pop("stream")
+            if on_text_delta is not None or (kwargs.get("extra_body") or {}).get("stream") is True:
+                body = dict(kwargs.get("extra_body") or {})
+                body.pop("stream", None)
                 kwargs["stream_options"] = {
                     **(body.pop("stream_options", None) or {}),
                     "include_usage": True,
@@ -193,7 +198,7 @@ class OpenAILLM(LLM):
                     check_deadline()
                     attempted = True
                     with client.beta.chat.completions.stream(**kwargs) as stream:
-                        if remaining is not None:
+                        if remaining is not None or on_text_delta is not None:
                             for _event in stream:
                                 try:
                                     check_deadline()
@@ -204,6 +209,11 @@ class OpenAILLM(LLM):
                                     if snapshot.usage is not None:
                                         return snapshot
                                     raise
+                                if on_text_delta is not None and _event.type == "content.delta":
+                                    try:
+                                        on_text_delta(_event.delta)
+                                    except Exception as exc:
+                                        raise _StreamCallbackError(exc) from exc
                         return stream.get_final_completion()
                 except LengthFinishReasonError as exc:
                     return exc.completion
@@ -320,6 +330,135 @@ class OpenAILLM(LLM):
                 self._force_text_mode = True
 
         return self._complete_json_text_fallback(system_message, prompt, schema)
+
+    def complete_multimodal(self, messages: list[dict], schema: dict) -> dict:
+        """Complete a multimodal message list and return JSON matching schema.
+
+        Mirrors ``complete_json``'s JSON-mode + text-fallback strategy
+        but forwards the caller's full message list (each message may
+        carry a multimodal ``content`` array with text + image_url +
+        input_audio parts) to the underlying chat completions API.
+
+        Content part shapes follow OpenAI's Chat Completions API::
+
+            {"role": "user", "content": [
+                {"type": "text", "text": "..."},
+                {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,..."}},
+                {"type": "input_audio", "input_audio": {"data": "<b64>", "format": "wav"}},
+            ]}
+
+        Preserve caller system instructions (for example, which audiovisual
+        facts a memory must retain), then append the schema/output constraint.
+        JSON formatting must not silently erase the task's extraction policy.
+        """
+        instructions = []
+        for message in messages:
+            if message.get("role") != "system":
+                continue
+            content = message.get("content")
+            if content is None:
+                continue
+            if isinstance(content, str):
+                instructions.append(content)
+            elif isinstance(content, list) and all(
+                isinstance(part, dict) and part.get("type") == "text"
+                and isinstance(part.get("text"), str) for part in content
+            ):
+                instructions.extend(part["text"] for part in content)
+            else:
+                raise ValueError("Multimodal system instructions must contain text only")
+        system_message = "\n\n".join([
+            *instructions, self._build_system_message(schema),
+        ])
+        json_type = schema.get("type", "object")
+        use_json_format = (
+            self._json_mode
+            and json_type == "object"
+            and not self._force_text_mode
+        )
+
+        prepared = [{"role": "system", "content": system_message}]
+        for m in messages:
+            role = m.get("role", "user")
+            if role == "system":
+                # Already retained in the combined system message above.
+                continue
+            prepared.append({"role": role, "content": m.get("content")})
+
+        if use_json_format:
+            try:
+                return self._complete_multimodal_structured(prepared, schema)
+            except BadRequestError as e:
+                logger.warning(
+                    "Model %s rejected json_object format on multimodal: %s — "
+                    "switching to text mode",
+                    self._model, e,
+                )
+                self._force_text_mode = True
+            except (json.JSONDecodeError, ValueError) as e:
+                logger.warning(
+                    "Model %s returned non-JSON / schema-invalid content "
+                    "despite json_object on multimodal: %s — retrying in "
+                    "text fallback mode",
+                    self._model, e,
+                )
+
+        return self._complete_multimodal_text_fallback(prepared, schema)
+
+    def _complete_multimodal_structured(
+        self, prepared_messages: list[dict], schema: dict,
+    ) -> dict:
+        response = self._create_completion(
+            model=self._model,
+            messages=prepared_messages,
+            response_format={"type": "json_object"},
+            **self._completion_parameters(self._temperature),
+        )
+        self._track_usage(response)
+        self._ensure_complete_response(response, kind="multimodal")
+        content = response.choices[0].message.content
+        result = self._extract_json_from_text(content or "")
+        return self._validate_result(result, schema)
+
+    def _complete_multimodal_text_fallback(
+        self, prepared_messages: list[dict], schema: dict,
+    ) -> dict:
+        """Multimodal text fallback — same shape as the prompt path.
+
+        The system message is augmented with a "JSON-only" hint and we
+        rely on free-text + JSON extraction rather than
+        ``response_format``. Some multimodal models (early versions,
+        vision-only) reject json_object even though they accept images.
+        """
+        # The first message is always the schema-driven system one;
+        # augment in place rather than rebuilding.
+        prepared_messages = list(prepared_messages)
+        prepared_messages[0] = {
+            **prepared_messages[0],
+            "content": (
+                prepared_messages[0]["content"]
+                + "\n\nCRITICAL: Output ONLY the JSON object. "
+                "No markdown fences, no explanation, no text before or after the JSON."
+            ),
+        }
+        try:
+            response = self._create_completion(
+                model=self._model,
+                messages=prepared_messages,
+                **self._completion_parameters(self._temperature),
+            )
+            self._track_usage(response)
+            self._ensure_complete_response(response, kind="multimodal")
+            content = response.choices[0].message.content or ""
+            result = self._extract_json_from_text(content)
+            return self._validate_result(result, schema)
+        except json.JSONDecodeError as e:
+            raise ValueError(f"Failed to parse multimodal LLM response as JSON: {e}")
+        except (LLMCallError, LLMOutputTruncatedError, LLMTransientError,
+                OperationDeadlineExceededError, UsagePersistenceError, ValueError, TypeError):
+            raise
+        except Exception as e:
+            raise RuntimeError(f"OpenAI API error on multimodal: {e}") from e
 
 
     def _complete_json_structured(self, system_message: str, prompt: str, schema: dict) -> dict:
@@ -742,6 +881,10 @@ class OpenAILLM(LLM):
 
                 if effective_tool_choice == "required":
                     self._required_tool_choice_capability = "supported"
+                # ``usage`` was already computed (and recorded) upfront
+                # right after _create_completion — dev contract: one record
+                # per LLM attempt, failed or not (see
+                # test_failed_normalization_and_retry_each_record_usage_once).
                 parsed_tool_calls = [
                     {
                         "tool": call.function.name,
@@ -862,6 +1005,8 @@ class OpenAILLM(LLM):
         messages: list[dict],
         tools: list[dict] | None = None,
         tool_choice: str = "auto",
+        *,
+        on_text_delta: Callable[[str], None] | None = None,
     ) -> tuple[list[dict], str]:
         prepared_messages = []
         for msg in messages:
@@ -890,6 +1035,7 @@ class OpenAILLM(LLM):
             response = self._create_completion(
                 model=self._model,
                 messages=prepared_messages,
+                **({"on_text_delta": on_text_delta} if on_text_delta is not None else {}),
                 **tool_parameters,
                 **self._completion_parameters(self._temperature),
             )
@@ -916,6 +1062,8 @@ class OpenAILLM(LLM):
 
             return tool_calls, content
 
+        except _StreamCallbackError as exc:
+            raise exc.error
         except (LLMOutputTruncatedError, LLMTransientError, OperationDeadlineExceededError,
                 ToolCallProtocolError, UsagePersistenceError):
             raise
@@ -1016,7 +1164,7 @@ class CachedOpenAILLM(OpenAILLM):
             cache_max_size: Maximum number of cached responses.
         """
         super().__init__(*args, **kwargs)
-        self._cache: dict[str, dict] = {}
+        self._cache: dict[tuple[str, str], dict] = {}
         self._cache_max_size = cache_max_size
         self._cache_hits = 0
         self._cache_misses = 0
@@ -1033,8 +1181,9 @@ class CachedOpenAILLM(OpenAILLM):
         """
         # Create cache key from prompt and schema
         import hashlib
-        cache_key = hashlib.sha256(
-            f"{prompt}:{json.dumps(schema, sort_keys=True)}".encode()
+        from providers.token_tracker import current_usage_account
+        cache_key = current_usage_account(), hashlib.sha256(
+            json.dumps([prompt, schema], sort_keys=True, ensure_ascii=False).encode()
         ).hexdigest()
 
         # Check cache
@@ -1064,16 +1213,25 @@ class CachedOpenAILLM(OpenAILLM):
         messages: list[dict],
         tools: list[dict] | None = None,
         tool_choice: str = "auto",
+        *,
+        on_text_delta: Callable[[str], None] | None = None,
     ) -> tuple[list[dict], str]:
         """Cached version of messages-based tool use."""
         # For now, delegate to parent (caching messages is complex)
-        return super().complete_with_tools_messages(messages, tools, tool_choice)
+        return super().complete_with_tools_messages(
+            messages, tools, tool_choice, on_text_delta=on_text_delta
+        )
 
-    def clear_cache(self) -> None:
+    def clear_cache(self, account_id: str | None = None) -> None:
         """Clear the response cache."""
-        self._cache.clear()
-        self._cache_hits = 0
-        self._cache_misses = 0
+        if account_id is None:
+            self._cache.clear()
+            self._cache_hits = 0
+            self._cache_misses = 0
+        else:
+            for key in tuple(self._cache):
+                if key[0] == account_id:
+                    self._cache.pop(key, None)
 
     @property
     def cache_stats(self) -> dict[str, int]:

@@ -1,13 +1,3 @@
-# Copyright (c) 2026 Huawei Technologies Co., Ltd.
-# oGMemory is licensed under Mulan PSL v2.
-# You can use this software according to the terms and conditions of the Mulan PSL v2.
-# You may obtain a copy of Mulan PSL v2 at:
-#          http://license.coscl.org.cn/MulanPSL2
-# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
-# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
-# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
-# See the Mulan PSL v2 for more details.
-
 """Input validation for ContextEngine.
 
 Provides validators for all external inputs to prevent:
@@ -18,6 +8,7 @@ Provides validators for all external inputs to prevent:
 import hashlib
 import logging
 import re
+import unicodedata
 from dataclasses import replace
 
 from core.errors import ValidationError
@@ -42,6 +33,15 @@ MAX_MEMORY_KEY_BYTES = MAX_PATH_SEGMENT_BYTES - len(".update-lock-") - 1 - 32
 APPEND_ONLY_KEY_SUFFIX_BYTES = 1 + 14 + 1 + 8
 
 SAFE_SLUG_PATTERN = re.compile(r'^[a-z0-9_-]+$')
+CANDIDATE_CATEGORIES = frozenset({
+    "profile", "preference", "entity", "event", "case", "pattern", "skill", "tool", "fact",
+})
+
+
+def validate_search_candidate_limit(top_k: int, max_top_k: int) -> None:
+    """Reject an effective search candidate count above the configured maximum."""
+    if top_k > max_top_k:
+        raise ValidationError("top_k", f"top_k={top_k} exceeds max {max_top_k}")
 
 
 def validate_text_length(text: str, max_len: int, field_name: str) -> str:
@@ -90,6 +90,16 @@ def validate_utf8(text: str, field_name: str) -> str:
             field_name,
             f"Invalid UTF-8 encoding: {e}"
         )
+
+
+def validate_identity_segment(value: str, name: str, *, required: bool = True) -> None:
+    """Keep existing identities exact and safe to use as a single raw URI segment."""
+    if not isinstance(value, str) or (required and not value):
+        raise ValueError(f"{name} must be one safe URI path segment")
+    validate_utf8(value, name)
+    if (value == "." or ".." in value or any(char in value for char in "/\\%")
+            or any(unicodedata.category(char) in {"Cc", "Cs"} for char in value)):
+        raise ValueError(f"{name} must be one safe URI path segment")
 
 
 def validate_slug(slug: str, field_name: str = "slug") -> str:
@@ -158,7 +168,7 @@ def _legacy_routing_key(value: str) -> str:
         return f"auto-{hashlib.sha256(value.encode()).hexdigest()[:16]}"
 
 
-def validate_candidate(candidate: CandidateMemory) -> CandidateMemory:
+def validate_candidate(candidate: CandidateMemory, *, allow_session_summary: bool = False) -> CandidateMemory:
     """Validate a CandidateMemory before processing.
 
     Args:
@@ -238,14 +248,12 @@ def validate_candidate(candidate: CandidateMemory) -> CandidateMemory:
         validated_confidence = max(0.0, min(1.0, validated_confidence))
 
     # Validate category (raises if invalid)
-    valid_categories = {
-        "profile", "preference", "entity", "event",
-        "case", "pattern", "skill", "tool"
-    }
-    if candidate.category not in valid_categories:
+    if candidate.category not in CANDIDATE_CATEGORIES and not (
+        allow_session_summary and candidate.category == "session_summary"
+    ):
         raise ValidationError(
             "category",
-            f"Must be one of {valid_categories}, got '{candidate.category}'"
+            f"Must be one of {sorted(CANDIDATE_CATEGORIES)}, got '{candidate.category}'"
         )
 
     # Validate routing_key != category (would write to parent directory)

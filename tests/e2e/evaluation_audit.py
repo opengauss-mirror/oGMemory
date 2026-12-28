@@ -45,6 +45,7 @@ def digest(value):
 
 def validate_projection_record(expected, actual, dimension, *, embedder):
     from core.models import IndexRecord
+    from core.transcript_lexical import indexed_metadata
     from index.outbox_worker import OutboxWorker
 
     actual_metadata = actual.get("metadata", {}) if actual else {}
@@ -57,7 +58,7 @@ def validate_projection_record(expected, actual, dimension, *, embedder):
     augmented = worker._augment_with_embeddings(
         [IndexRecord(**expected)], [embedding if isinstance(embedding, list) else []],
     )[0]
-    native_expected = {**expected, "metadata": dict(augmented.metadata)}
+    native_expected = {**expected, "metadata": indexed_metadata(augmented.metadata)}
     mismatches = [key for key, value in native_expected.items() if actual is None or actual.get(key) != value]
     mismatches.extend("metadata._embedding." + key for key, valid in embedding_checks.items() if not valid)
     return {"id": expected["id"], "matches": not mismatches, "mismatched_fields": mismatches,

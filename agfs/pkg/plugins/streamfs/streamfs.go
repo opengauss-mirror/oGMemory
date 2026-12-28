@@ -373,7 +373,7 @@ func (sfs *StreamFS) Create(path string) error {
 	defer sfs.mu.Unlock()
 
 	if _, exists := sfs.streams[path]; exists {
-		return fmt.Errorf("stream already exists: %s", path)
+		return filesystem.NewAlreadyExistsError("stream", path)
 	}
 
 	sfs.streams[path] = NewStreamFile(path, sfs.channelBuffer, sfs.ringSize)
@@ -390,7 +390,7 @@ func (sfs *StreamFS) Remove(path string) error {
 
 	stream, exists := sfs.streams[path]
 	if !exists {
-		return fmt.Errorf("stream not found: %s", path)
+		return fmt.Errorf("stream %w: %s", filesystem.ErrNotFound, path)
 	}
 
 	stream.Close()
@@ -498,7 +498,7 @@ func (sfs *StreamFS) Stat(path string) (*filesystem.FileInfo, error) {
 	sfs.mu.RUnlock()
 
 	if !exists {
-		return nil, fmt.Errorf("stream not found: %s", path)
+		return nil, fmt.Errorf("stream %w: %s", filesystem.ErrNotFound, path)
 	}
 
 	info := stream.GetInfo()

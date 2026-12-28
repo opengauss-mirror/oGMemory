@@ -26,5 +26,5 @@ def test_expired_write_claim_is_recovered_by_legacy_polling(graph_db):
     assert stats["succeeded"] == 1
     persisted = outbox.get_event(ctx.account_id, event.event_id)
     assert (persisted.status, persisted.retry_count) == ("DONE", 0)
-    record = index.get_record(IndexRecord.generate_id(node.uri + "/content.md", 2))
+    record = index.get_record(IndexRecord.generate_id(node.uri + "/content.md", 2), account_id=ctx.account_id)
     assert record.text == node.content

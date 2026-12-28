@@ -1,14 +1,4 @@
 #!/usr/bin/env python3
-# Copyright (c) 2026 Huawei Technologies Co., Ltd.
-# oGMemory is licensed under Mulan PSL v2.
-# You can use this software according to the terms and conditions of the Mulan PSL v2.
-# You may obtain a copy of Mulan PSL v2 at:
-#          http://license.coscl.org.cn/MulanPSL2
-# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
-# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
-# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
-# See the Mulan PSL v2 for more details.
-
 """Claude Code hook: call oG-Memory after_turn on Stop and PreCompact.
 
 Reads new JSONL lines since last offset, transforms to messages format,
@@ -20,9 +10,9 @@ Usage: called by Claude Code Stop/PreCompact hooks (stdin = hook JSON).
 import json
 import os
 import sys
-from pathlib import Path
-import urllib.request
 import urllib.error
+import urllib.request
+from pathlib import Path
 
 _SCRIPT_DIR = Path(__file__).resolve().parent
 if str(_SCRIPT_DIR) not in sys.path:
@@ -50,10 +40,16 @@ def log(msg):
     print(f"[call_after_turn] {msg}", file=sys.stderr)
 
 
+def code_memory_only_enabled():
+    """Return whether generic transcript persistence must be skipped."""
+
+    return _env_bool("OGMEM_CODE_MEMORY_ONLY", False)
+
+
 def read_offset(sidecar_path):
     """Read last byte offset from sidecar file. Returns 0 if missing."""
     try:
-        with open(sidecar_path, "r") as f:
+        with open(sidecar_path) as f:
             return int(f.read().strip())
     except (FileNotFoundError, ValueError):
         return 0
@@ -131,7 +127,7 @@ def parse_messages(jsonl_text):
 
 def post_after_turn(session_id, messages, hook_event):
     """POST messages to oG-Memory /api/v1/after_turn."""
-    if not auto_capture_enabled():
+    if code_memory_only_enabled() or not auto_capture_enabled():
         return True
     url = f"{base_api_url()}/api/v1/after_turn"
     body = {**base_ctx(session_id), "messages": messages, "hook_event_name": hook_event}
@@ -164,6 +160,10 @@ def post_after_turn(session_id, messages, hook_event):
 # ---------------------------------------------------------------------------
 
 def main():
+    if code_memory_only_enabled():
+        log("code_memory_only skip")
+        return
+
     if not auto_capture_enabled():
         log("auto_capture disabled, skipping transcript sync")
         return
@@ -198,7 +198,7 @@ def main():
         sys.exit(0)
 
     # 5. Read incremental content
-    with open(transcript_path, "r", encoding="utf-8", errors="replace") as f:
+    with open(transcript_path, encoding="utf-8", errors="replace") as f:
         f.seek(last_offset)
         new_text = f.read()
 

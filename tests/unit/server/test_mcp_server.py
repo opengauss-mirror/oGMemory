@@ -3,21 +3,27 @@ from __future__ import annotations
 import asyncio
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import Mock
 
 import anyio
 import pytest
+from pydantic import ValidationError as PydanticValidationError
 from starlette.testclient import TestClient
 
 from core.models import ContextNode, RequestContext, Role
 from providers.unified_config import OgMemConfig
 from server.auth import ResolvedIdentity
+from server.mcp_security import CODE_EVIDENCE_UNTRUSTED_NOTICE
 from server.mcp_server import (
     DELETE_SKILL_TOOL_NAME,
+    EDIT_FILE_TOOL_NAME,
     INSTALL_SKILL_TOOL_NAME,
     LIST_MEMORY_TOOL_NAME,
     LIST_SKILL_CANDIDATES_TOOL_NAME,
     LIST_SKILLS_TOOL_NAME,
     READ_SKILL_TOOL_NAME,
+    SEARCH_CODE_TOOL_NAME,
+    SEARCH_SHARED_MEMORY_TOOL_NAME,
     SEARCH_SKILLS_TOOL_NAME,
     UPDATE_SKILL_TOOL_NAME,
     _auth_kwargs_from_context,
@@ -40,6 +46,7 @@ _SKILL_DELETE_TOOLS = {DELETE_SKILL_TOOL_NAME}
 _READ_TOOLS = {
     "ogm_query_memory",
     LIST_MEMORY_TOOL_NAME,
+    SEARCH_CODE_TOOL_NAME,
     "ogm_read_memory",
 } | _SKILL_TOOLS
 
@@ -58,6 +65,23 @@ def test_read_memory_tool_forwards_selected_unit(monkeypatch):
     })
     assert [(call["uri"], call["unit_key"], call["level"]) for call in calls] == [
         ("ogmemory://memories/tool_memory/search", "batch", "content")]
+
+
+def test_read_memory_tool_forwards_case_owner(monkeypatch):
+    handler = Mock(return_value={"content": "shared case"})
+    monkeypatch.setattr("server.mcp_server.read_memory_tool", handler)
+    mcp = create_mcp_server(service=_FakeService(), config=OgMemConfig())
+    anyio.run(mcp.call_tool, "ogm_read_memory", {
+        "uri": "ogmemory://memories/case/debug_api_timeout",
+        "agent_id": "bob-bot", "owner_agent_id": "shared-bot",
+    })
+    assert handler.call_args.kwargs["agent_id"] == "bob-bot"
+    assert handler.call_args.kwargs["owner_agent_id"] == "shared-bot"
+    anyio.run(mcp.call_tool, "ogm_read_memory", {
+        "uri": "ogmemory://memories/case/debug_api_timeout", "owner_scope": "user",
+    })
+    assert handler.call_args.kwargs["owner_scope"] == "user"
+    assert "owner_agent_id" not in handler.call_args.kwargs
 
 
 class _FakeRequest:
@@ -80,6 +104,32 @@ class _FakeService:
 
     def get_auth_service(self):
         return _FakeAuth()
+
+
+class _RecordingCodeSearchService(_FakeService):
+    def __init__(self):
+        self.auth = _FakeAuth(role=Role.MEMBER)
+        self.build_context_params = None
+        self.build_context_identity = None
+        self.code_search_params = None
+
+    def get_auth_service(self):
+        return self.auth
+
+    def build_context(self, params, identity=None):
+        self.build_context_params = dict(params)
+        self.build_context_identity = identity
+        return RequestContext(
+            account_id=identity.account_id,
+            user_id=identity.user_id,
+            agent_id=str(params.get("agentId") or ""),
+            session_id=str(params.get("sessionId") or "unknown"),
+            trace_id="trace-code-search",
+        )
+
+    def search_code_resources(self, params):
+        self.code_search_params = dict(params)
+        return {"status": "zero_result", "evidence": []}
 
 
 class _FakeNoAuth:
@@ -190,12 +240,156 @@ def test_create_mcp_server_excludes_context_from_tool_schema():
 
     tools = anyio.run(mcp.list_tools)
     query_tool = next(tool for tool in tools if tool.name == "ogm_query_memory")
+    search_tool = next(tool for tool in tools if tool.name == SEARCH_CODE_TOOL_NAME)
     read_tool = next(tool for tool in tools if tool.name == "ogm_read_memory")
     list_tool = next(tool for tool in tools if tool.name == LIST_MEMORY_TOOL_NAME)
 
     assert "ctx" not in query_tool.input_schema.get("properties", {})
     assert "ctx" not in read_tool.input_schema.get("properties", {})
     assert "ctx" not in list_tool.input_schema.get("properties", {})
+    assert {"code_search", "code_scope", "code_budget"}.isdisjoint(
+        query_tool.input_schema.get("properties", {})
+    )
+    search_schema = search_tool.input_schema
+    search_properties = search_schema.get("properties", {})
+    assert set(search_properties) == {"query", "scope", "budget", "include_seen"}
+    assert search_properties["include_seen"]["default"] is False
+    assert search_schema.get("required") == ["query"]
+    assert search_properties["query"]["type"] == "string"
+    from jsonschema import Draft202012Validator
+    query_validator = Draft202012Validator(search_properties["query"])
+    for query in ("\u001c", "\u001d", "\u001e", "\u001f", "\u0085", "\ufeff", "\u001cfoo"):
+        assert query_validator.is_valid(query) == bool(query.strip())
+    assert search_schema["additionalProperties"] is False
+
+    scope_schema = search_schema["$defs"]["CodeSearchScopeInput"]
+    assert scope_schema["additionalProperties"] is False
+    assert set(scope_schema["properties"]) == {"paths", "glob_patterns", "grep_terms"}
+    path_description = scope_schema["properties"]["paths"]["description"]
+    assert "repository-relative posix" in path_description.lower()
+    assert "strip the locator's root slug" in path_description
+    grep_description = scope_schema["properties"]["grep_terms"]["description"]
+    assert "case-insensitive literals" in grep_description.lower()
+    assert "all must occur in one file's source" in grep_description
+    assert "at least one per returned chunk" in grep_description
+    for field in ("paths", "glob_patterns", "grep_terms"):
+        array_schema = scope_schema["properties"][field]["anyOf"][0]
+        assert array_schema == {"items": {"type": "string"}, "type": "array"}
+
+    budget_schema = search_schema["$defs"]["CodeSearchBudgetInput"]
+    assert budget_schema["additionalProperties"] is False
+    assert set(budget_schema["properties"]) == {"result_limit"}
+    assert budget_schema["properties"]["result_limit"]["anyOf"][0] == {
+        "exclusiveMinimum": 0,
+        "type": "integer",
+    }
+    for guidance in (
+        "Reuse the returned lines",
+        "Read only missing context",
+        "Verify a fix with a focused check",
+    ):
+        assert guidance in search_tool.description
+    assert "recover_original" in read_tool.input_schema.get("properties", {})
+
+
+def test_search_code_tool_converts_narrow_inputs_to_existing_adapter_mappings():
+    service = _RecordingCodeSearchService()
+    mcp = create_mcp_server(service=service, config=OgMemConfig())
+    tool = mcp._tool_manager.get_tool(SEARCH_CODE_TOOL_NAME)
+
+    arguments = tool.fn_metadata.validate_arguments(
+        {
+            "query": "find service",
+            "scope": {
+                "paths": ["src"],
+                "glob_patterns": ["**/*.py"],
+                "grep_terms": ["Service"],
+            },
+            "budget": {"result_limit": 3},
+        },
+    )
+    result = tool.fn(**arguments)
+
+    assert result == (
+        "# code_search status: zero_result\n"
+        "# query: find service\n"
+        "# hit_count: 0\n"
+        f"# {CODE_EVIDENCE_UNTRUSTED_NOTICE}\n"
+    )
+    assert service.build_context_params == {}
+    assert service.code_search_params["scope"] == {
+        "paths": ["src"],
+        "glob_patterns": ["**/*.py"],
+        "grep_terms": ["Service"],
+    }
+    assert service.code_search_params["budget"]["result_limit"] == 3
+    assert service.code_search_params["_ctx"].account_id == "acct-auth"
+    assert service.code_search_params["_ctx"].agent_id == ""
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {},
+        {"query": ""},
+        {"query": " \t\n\u3000"},
+        {"query": "\u001c"},
+        {"query": "\u001d"},
+        {"query": "\u001e"},
+        {"query": "\u001f"},
+        {"query": 123},
+        {"query": "find service", "unexpected_parameter": True},
+        {"query": "find service", "include_seen": "false"},
+        {"query": "find service", "ctx": {}},
+        {"query": "find service", "scope": {"root_slugs": ["repo"]}},
+        {"query": "find service", "budget": {"candidate_limit": 3}},
+        {"query": "find service", "scope": {"paths": "src"}},
+        {"query": "find service", "budget": {"result_limit": True}},
+        {"query": "find service", "budget": {"result_limit": 0}},
+        {"query": "find service", "budget": {"result_limit": 1.5}},
+    ],
+)
+def test_search_code_tool_rejects_invalid_input_before_delegation(arguments):
+    service = _RecordingCodeSearchService()
+    mcp = create_mcp_server(service=service, config=OgMemConfig())
+    tool = mcp._tool_manager.get_tool(SEARCH_CODE_TOOL_NAME)
+
+    with pytest.raises(PydanticValidationError):
+        tool.fn_metadata.validate_arguments(arguments)
+
+    assert service.build_context_params is None
+    assert service.code_search_params is None
+
+
+def test_read_memory_tool_rejects_boolean_recovery_budget_before_delegation():
+    service = _FakeService()
+    service.read_tool_output_original = Mock()
+    mcp = create_mcp_server(service=service, config=OgMemConfig())
+    tool = mcp._tool_manager.get_tool("ogm_read_memory")
+
+    with pytest.raises(PydanticValidationError):
+        tool.fn_metadata.validate_arguments(
+            {
+                "uri": (
+                    "ctx://acct/agents/bot/memories/tool_outputs/"
+                    "tool_output_read_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                ),
+                "recover_original": True,
+                "max_chars": True,
+            }
+        )
+
+    service.read_tool_output_original.assert_not_called()
+
+
+def test_create_mcp_server_exposes_recovery_parameter_and_instruction():
+    mcp = create_mcp_server(service=_FakeService(), config=OgMemConfig())
+    tools = {tool.name: tool for tool in anyio.run(mcp.list_tools)}
+    read_tool = tools["ogm_read_memory"]
+
+    assert "recover_original" in read_tool.input_schema.get("properties", {})
+    assert "original tool output" in read_tool.description.lower()
+    assert "recover_original=true" in mcp.instructions
 
 
 def test_create_mcp_server_defaults_to_read_only_tools():
@@ -257,6 +451,8 @@ def test_create_mcp_server_instructions_describe_generic_memory_timing():
     assert "ogm_query_memory" in instructions
     assert "ogm_read_memory" in instructions
     assert "ogm_list_memories" in instructions
+    assert SEARCH_CODE_TOOL_NAME in instructions
+    assert "recover_original=true" in instructions
     assert "ogm_list_skills" in instructions
     assert "ogm_search_skills" in instructions
     assert "ogm_read_skill" in instructions
@@ -279,10 +475,13 @@ def test_create_mcp_server_instructions_describe_generic_memory_timing():
     delete_tool = tools["ogm_delete_memory"]
 
     assert "semantically recall" in query_tool.description.lower()
+    assert "generic memory" in query_tool.description.lower()
     assert "relevance score" in query_tool.description.lower()
     assert "browse or inventory" in list_tool.description.lower()
+    assert "native summary metadata" in list_tool.description.lower()
     assert "pagination" in list_tool.description.lower()
     assert "exact ogmemory:// uri" in read_tool.description.lower()
+    assert "original tool output" in read_tool.description.lower()
     assert "deduplication" in write_tool.description.lower()
     assert "correction" in write_tool.description.lower()
     assert "explicit user forget request" in delete_tool.description.lower()
@@ -306,6 +505,8 @@ def test_create_mcp_server_instructions_describe_generic_memory_timing():
 
     delete_schema = delete_tool.input_schema["properties"]
     assert "confirmed for deletion" in delete_schema["uri"]["description"]
+    forbidden = {"search_code", "get_original_tool_output", "index_codebase", "read_filtered"}
+    assert not forbidden & set(tools)
 
 
 def test_create_mcp_server_read_only_instructions_do_not_advertise_disabled_tools():
@@ -318,6 +519,7 @@ def test_create_mcp_server_read_only_instructions_do_not_advertise_disabled_tool
     assert "ogm_list_memories" in instructions
     assert "ogm_write_memory" not in instructions
     assert "ogm_delete_memory" not in instructions
+    assert EDIT_FILE_TOOL_NAME not in instructions
 
 
 def test_run_mcp_server_rejects_disabled_config(monkeypatch):
@@ -364,7 +566,7 @@ def test_run_mcp_server_accepts_sse_transport(monkeypatch):
         "server.mcp_server.get_config",
         lambda config_path=None: OgMemConfig(mcp_enabled=True),
     )
-    monkeypatch.setattr("server.mcp_server.MemoryService", lambda config: service)
+    monkeypatch.setattr("server.mcp_server.create_service", lambda config: service)
     monkeypatch.setattr("server.mcp_server.create_mcp_server", lambda **kwargs: _FakeMcp())
     monkeypatch.setattr("server.mcp_server._run_sse_app", _fake_run_sse_app)
 
@@ -382,7 +584,7 @@ def test_run_mcp_server_rejects_sse_when_http_auth_is_disabled(monkeypatch):
         "server.mcp_server.get_config",
         lambda config_path=None: OgMemConfig(mcp_enabled=True),
     )
-    monkeypatch.setattr("server.mcp_server.MemoryService", lambda config: _DisabledAuthService())
+    monkeypatch.setattr("server.mcp_server.create_service", lambda config: _DisabledAuthService())
     monkeypatch.setattr(
         "server.mcp_server.create_mcp_server",
         lambda **kwargs: pytest.fail("SSE server must fail before MCPServer is created"),
@@ -403,7 +605,8 @@ def test_create_mcp_server_static_resources_are_readable():
     resources = anyio.run(mcp.list_resources)
     payloads = anyio.run(mcp.read_resource, "ogmemory://status")
 
-    assert "ogmemory://status" in {str(resource.uri) for resource in resources}
+    resource_uris = {str(resource.uri) for resource in resources}
+    assert {"ogmemory://status", "ogmemory://types", "ogmemory://skills"} <= resource_uris
     assert '"status": "ok"' in payloads[0].content
 
 
@@ -453,8 +656,6 @@ async def test_create_mcp_server_serves_current_protocol(monkeypatch):
     assert {tool.name for tool in tools.tools} == _READ_TOOLS
     assert result.is_error is False
     assert '"status": "ok"' in status.contents[0].text
-
-
 def test_create_mcp_server_reads_scoped_agent_pattern_resource():
     mcp = create_mcp_server(service=_FakePatternService(), config=OgMemConfig())
 
@@ -598,6 +799,400 @@ def test_create_mcp_server_exposes_skill_management_schemas():
     assert "explicit user request" in tools[DELETE_SKILL_TOOL_NAME].description
 
 
+def test_create_mcp_server_registers_code_edit_tool_only_under_independent_capability():
+    mcp = create_mcp_server(
+        service=_FakeService(),
+        config=OgMemConfig(
+            mcp_enable_code_edit_tools=True,
+            mcp_enable_write_tools=False,
+            mcp_enable_delete_tools=False,
+        ),
+    )
+
+    tools = anyio.run(mcp.list_tools)
+    edit_tool = next(tool for tool in tools if tool.name == EDIT_FILE_TOOL_NAME)
+    properties = edit_tool.input_schema.get("properties", {})
+
+    assert {tool.name for tool in tools} == _READ_TOOLS | {EDIT_FILE_TOOL_NAME}
+    assert "ctx" not in properties
+    assert set(properties) == {"locator", "old_string", "new_string", "replace_all"}
+    assert "edit_target.locator" in properties["locator"]["description"]
+    assert "including its root slug" in properties["locator"]["description"]
+    old_string_description = properties["old_string"]["description"].lower()
+    assert "smallest unique exact text" in old_string_description
+    assert "indentation and line breaks" in old_string_description
+    assert "replacement for old_string only" in properties["new_string"]["description"].lower()
+    for guidance in (
+        "combined diff",
+        "error feedback",
+    ):
+        assert guidance in edit_tool.description
+    assert SEARCH_CODE_TOOL_NAME in mcp.instructions
+    assert EDIT_FILE_TOOL_NAME in mcp.instructions
+    assert "otherwise use native edits" in mcp.instructions
+
+
+def test_code_edit_tool_is_not_implied_by_generic_write_or_code_only_profile(monkeypatch):
+    monkeypatch.setenv("OGMEM_CODE_MEMORY_ONLY", "true")
+    mcp = create_mcp_server(
+        service=_FakeService(),
+        config=OgMemConfig(mcp_enable_write_tools=True, mcp_enable_code_edit_tools=False),
+    )
+
+    assert {tool.name for tool in anyio.run(mcp.list_tools)} == _READ_TOOLS | {
+        "ogm_get_write_request_status",
+        "ogm_write_memory"
+    } | _SKILL_WRITE_TOOLS
+
+
+@pytest.mark.parametrize("field,code", [
+    ("scope.source_snapshot", "source_snapshot_required"),
+    ("scope.source_snapshot_conflict", "source_snapshot_conflict"),
+])
+def test_mcp_search_requires_source_snapshot_with_actionable_private_feedback(monkeypatch, field, code):
+    from core.errors import ValidationError
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    def search(service, **kwargs):
+        raise ValidationError(field, "/private/source.py")
+    monkeypatch.setattr("server.mcp_server.search_code_tool", search)
+    mcp = create_mcp_server(service=_FakeService(), config=OgMemConfig())
+    with pytest.raises(ToolError, match=code) as error:
+        anyio.run(mcp.call_tool, SEARCH_CODE_TOOL_NAME, {"query": "sample.py"})
+    assert "refresh the affected code files individually" in str(error.value)
+    assert "bootstrap is for initial import" in str(error.value)
+    assert "/private/source.py" not in str(error.value)
+
+
+@pytest.mark.parametrize("tool,adapter,arguments", [
+    (SEARCH_CODE_TOOL_NAME, "search_code_tool", {"query": "sample.py"}),
+    (EDIT_FILE_TOOL_NAME, "edit_file_tool", {"locator": "repo/file.py", "old_string": "old", "new_string": "new"}),
+])
+@pytest.mark.parametrize("failure", [ValueError, RuntimeError, FileNotFoundError])
+def test_mcp_code_unexpected_errors_remain_private(monkeypatch, caplog, tool, adapter, arguments, failure):
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    def fail(service, **kwargs):
+        raise failure("private backend path /srv/private-secret")
+    monkeypatch.setattr(f"server.mcp_server.{adapter}", fail)
+    mcp = create_mcp_server(service=_FakeService(), config=OgMemConfig(mcp_enable_code_edit_tools=True))
+    with pytest.raises(ToolError, match="internal_error") as error:
+        anyio.run(mcp.call_tool, tool, arguments)
+    assert "private-secret" not in str(error.value)
+    assert any(r.name == "ogmem.mcp" and r.exc_info and "private-secret" in str(r.exc_info[1]) for r in caplog.records)
+
+
+@pytest.mark.parametrize("tool,adapter,arguments", [
+    (SEARCH_CODE_TOOL_NAME, "search_code_tool", {"query": "sample.py"}),
+    (EDIT_FILE_TOOL_NAME, "edit_file_tool", {"locator": "repo/file.py", "old_string": "old", "new_string": "new"}),
+])
+def test_mcp_code_preserves_protocol_errors(monkeypatch, tool, adapter, arguments):
+    from mcp.shared.exceptions import MCPError
+
+    failure = MCPError(-32003, "temporarily_unavailable", data={"retryable": True})
+    def fail(service, **kwargs):
+        raise failure
+    monkeypatch.setattr(f"server.mcp_server.{adapter}", fail)
+    mcp = create_mcp_server(service=_FakeService(), config=OgMemConfig(mcp_enable_code_edit_tools=True))
+    with pytest.raises(MCPError) as error:
+        anyio.run(mcp.call_tool, tool, arguments)
+    assert error.value is failure
+
+
+def test_create_mcp_server_code_toolset_isolates_search_read_and_enabled_edit():
+    mcp = create_mcp_server(
+        service=_FakeService(),
+        config=OgMemConfig(
+            mcp_default_toolset="code",
+            mcp_enable_write_tools=True,
+            mcp_enable_delete_tools=True,
+            mcp_enable_code_edit_tools=True,
+        ),
+    )
+
+    tool_names = {tool.name for tool in anyio.run(mcp.list_tools)}
+
+    assert tool_names == {SEARCH_CODE_TOOL_NAME, "ogm_read_memory", EDIT_FILE_TOOL_NAME}
+    assert "ogm_query_memory" not in tool_names
+    assert tool_names.isdisjoint(_SKILL_TOOLS)
+    assert "ogm_query_memory" not in mcp.instructions
+    assert "skill" not in mcp.instructions.lower()
+    assert "ogm_write_memory" not in mcp.instructions
+    assert "ogm_delete_memory" not in mcp.instructions
+
+
+@pytest.mark.parametrize("shared_spaces", [False, True])
+@pytest.mark.parametrize("toolset", ["search-edit", "code", "read-only"])
+def test_shared_memory_registration_respects_toolset(shared_spaces, toolset):
+    cfg = OgMemConfig(mcp_default_toolset=toolset, mcp_enable_code_edit_tools=True,
+                      shared_spaces_enabled=shared_spaces, storage_backend="sql",
+                      sql_connection_string="host=localhost dbname=test", role_control_enabled=True,
+                      admin_api_keys=["test:unit-only"])
+    server = create_mcp_server(service=_FakeService(), config=cfg)
+    names = {tool.name for tool in anyio.run(server.list_tools)}
+    if toolset == "search-edit":
+        assert names == {SEARCH_CODE_TOOL_NAME, EDIT_FILE_TOOL_NAME}
+    else:
+        assert (SEARCH_SHARED_MEMORY_TOOL_NAME in names) == shared_spaces
+
+
+def test_search_edit_registers_edit_tool_without_separate_edit_flag():
+    server = create_mcp_server(service=_FakeService(), config=OgMemConfig(mcp_default_toolset="search-edit"))
+    tools = {tool.name: tool for tool in anyio.run(server.list_tools)}
+    assert set(tools) == {SEARCH_CODE_TOOL_NAME, EDIT_FILE_TOOL_NAME}
+    assert EDIT_FILE_TOOL_NAME in tools[SEARCH_CODE_TOOL_NAME].description
+
+
+def test_search_edit_tool_takes_hit_path_and_returns_plain_text():
+    cfg = OgMemConfig(mcp_default_toolset="search-edit", mcp_enable_code_edit_tools=True)
+    server = create_mcp_server(service=_FakeService(), config=cfg)
+    tools = {tool.name: tool for tool in anyio.run(server.list_tools)}
+    edit = tools[EDIT_FILE_TOOL_NAME]
+    schema = edit.input_schema
+    assert set(schema["properties"]) == {"path", "old_string", "new_string", "replace_all", "root", "edits"}
+    assert schema.get("additionalProperties") is False
+    item = schema["$defs"]["WorkspaceFileEditInput"]
+    assert set(item["properties"]) == {"path", "old_string", "new_string", "replace_all", "root"}
+    assert item["additionalProperties"] is False
+    assert edit.output_schema is None
+    assert "pass them all in edits in a single call" in edit.description
+    assert f"call {EDIT_FILE_TOOL_NAME} with the hit path" in tools[SEARCH_CODE_TOOL_NAME].description
+
+
+class _RecordingEditService(_RecordingCodeSearchService):
+    def __init__(self, missing=(), roots=None, unchanged=()):
+        super().__init__()
+        self.edits = []
+        self.missing = set(missing)
+        self.roots = roots
+        self.unchanged = set(unchanged)
+
+    def edit_code_file(self, params):
+        from service.code_workspace_sync import WorkspaceResolutionError
+
+        if self.roots is not None and params["root_slug"] is None and len(self.roots) > 1:
+            raise WorkspaceResolutionError("workspace_scope_ambiguous")
+        if self.roots is not None and params["root_slug"] not in {None, *self.roots}:
+            raise WorkspaceResolutionError("workspace_not_registered")
+        if params["old_string"] in self.missing:
+            raise ValueError("old_string not found in target file")
+        if params["old_string"] in self.unchanged:
+            return {"ok": True, "relative_path": params["file_path"], "occurrences": 1,
+                    "edit_state": "unchanged", "refresh_state": "not_needed"}
+        self.edits.append(dict(params))
+        return {"ok": True, "relative_path": params["file_path"], "occurrences": 1,
+                "edit_state": "modified", "refresh_state": "request_local"}
+
+
+def _search_edit(service, arguments):
+    cfg = OgMemConfig(mcp_default_toolset="search-edit", mcp_enable_code_edit_tools=True)
+    tool = create_mcp_server(service=service, config=cfg)._tool_manager.get_tool(EDIT_FILE_TOOL_NAME)
+    return tool.fn(**tool.fn_metadata.validate_arguments(arguments))
+
+
+def _batch(*pairs):
+    return {"edits": [{"path": path, "old_string": old, "new_string": old.upper()} for path, old in pairs]}
+
+
+def test_search_edit_batch_applies_changes_across_files_in_order():
+    service = _RecordingEditService()
+    text = _search_edit(service, _batch(("a.py", "x"), ("b.py", "y"), ("a.py", "z")))
+    assert text == "edited a.py: 1 replacement\nedited b.py: 1 replacement\nedited a.py: 1 replacement"
+    assert [(e["file_path"], e["old_string"], e["root_slug"]) for e in service.edits] == [
+        ("a.py", "x", None), ("b.py", "y", None), ("a.py", "z", None)]
+
+
+def test_search_edit_batch_reports_applied_edits_when_a_later_one_fails():
+    service = _RecordingEditService(missing={"y"})
+    text = _search_edit(service, _batch(("a.py", "x"), ("b.py", "y"), ("c.py", "z")))
+    first, failure = text.split("\n")
+    assert first == "edited a.py: 1 replacement"
+    assert failure.startswith("edit 2 of 3 failed and later edits were not applied: old_string_not_found")
+    assert [e["file_path"] for e in service.edits] == ["a.py"]
+
+
+def test_search_edit_batch_raises_when_nothing_was_applied():
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    service = _RecordingEditService(missing={"x"})
+    with pytest.raises(ToolError, match="^edit 1 of 2: old_string_not_found"):
+        _search_edit(service, _batch(("a.py", "x"), ("b.py", "y")))
+    with pytest.raises(ToolError, match="^edit 2 of 2: invalid_path"):
+        _search_edit(service, _batch(("a.py", "q"), ("/etc/passwd", "y")))
+    assert service.edits == []
+
+
+def test_search_edit_batch_without_any_write_is_a_tool_error():
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    service = _RecordingEditService(unchanged={"x"}, missing={"y"})
+    with pytest.raises(ToolError, match="^unchanged a.py: .*\nedit 2 of 2: old_string_not_found"):
+        _search_edit(service, _batch(("a.py", "x"), ("b.py", "y")))
+    assert service.edits == []
+    # Once an earlier edit was written, a later failure stays a partial success.
+    service = _RecordingEditService(unchanged={"x"}, missing={"z"})
+    text = _search_edit(service, _batch(("a.py", "x"), ("b.py", "y"), ("c.py", "z")))
+    assert text.splitlines()[1] == "edited b.py: 1 replacement"
+    assert text.splitlines()[2].startswith("edit 3 of 3 failed and later edits were not applied")
+
+
+def test_search_edit_resolves_each_edit_against_its_hit_root():
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    service = _RecordingEditService(roots={"alpha", "beta"})
+    edits = [{"path": "src/example.py", "old_string": "x", "new_string": "X", "root": "alpha"},
+             {"path": "src/example.py", "old_string": "y", "new_string": "Y", "root": "beta"}]
+    _search_edit(service, {"edits": edits})
+    _search_edit(service, {"path": "src/example.py", "old_string": "z", "new_string": "Z", "root": "beta"})
+    assert [(e["root_slug"], e["old_string"]) for e in service.edits] == [
+        ("alpha", "x"), ("beta", "y"), ("beta", "z")]
+    # A top-level root is the default for items without their own root.
+    service = _RecordingEditService(roots={"alpha", "beta"})
+    _search_edit(service, {"root": "beta", "edits": [
+        {"path": "a.py", "old_string": "x", "new_string": "X"},
+        {"path": "a.py", "old_string": "y", "new_string": "Y", "root": "alpha"}]})
+    assert [(e["root_slug"], e["old_string"]) for e in service.edits] == [("beta", "x"), ("alpha", "y")]
+    # An explicit empty root is still rejected before any write, with or without a default.
+    for arguments in ({"root": "beta"}, {}):
+        service = _RecordingEditService()
+        with pytest.raises(ToolError, match="^edit 2 of 2: invalid_root"):
+            _search_edit(service, {**arguments, "edits": [
+                {"path": "a.py", "old_string": "x", "new_string": "X"},
+                {"path": "a.py", "old_string": "y", "new_string": "Y", "root": ""}]})
+        assert service.edits == []
+
+
+def test_search_edit_explains_missing_or_unknown_root_with_several_workspaces():
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    service = _RecordingEditService(roots={"alpha", "beta"})
+    with pytest.raises(ToolError, match="^workspace_scope_ambiguous: .*pass the root shown"):
+        _search_edit(service, {"path": "src/example.py", "old_string": "x", "new_string": "X"})
+    with pytest.raises(ToolError, match="^workspace_not_registered: .*root shown in the search hit"):
+        _search_edit(service, {"path": "src/example.py", "old_string": "x", "new_string": "X", "root": "gamma"})
+    with pytest.raises(ToolError, match="^edit 2 of 2: invalid_root"):
+        _search_edit(service, {"edits": [
+            {"path": "a.py", "old_string": "x", "new_string": "X", "root": "alpha"},
+            {"path": "a.py", "old_string": "y", "new_string": "Y", "root": "../beta"}]})
+    assert service.edits == []
+
+
+@pytest.mark.parametrize("arguments", [
+    {"path": "a.py", "old_string": "x"},
+    {"edits": [{"path": "a.py", "old_string": "x", "new_string": "y"}], "path": "a.py"},
+    {"edits": [{"path": "a.py", "old_string": "x", "new_string": "y"}], "replace_all": True},
+])
+def test_search_edit_rejects_mixed_or_incomplete_arguments(arguments):
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    service = _RecordingEditService()
+    with pytest.raises(ToolError, match="^invalid_arguments: No edit was applied"):
+        _search_edit(service, arguments)
+    assert service.edits == []
+
+
+def test_search_edit_single_edit_keeps_plain_failure_message():
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    service = _RecordingEditService(missing={"x"})
+    with pytest.raises(ToolError, match="^old_string_not_found"):
+        _search_edit(service, {"path": "a.py", "old_string": "x", "new_string": "X"})
+    assert _search_edit(_RecordingEditService(),
+                             {"path": "a.py", "old_string": "x", "new_string": "X"}) == "edited a.py: 1 replacement"
+
+
+def test_search_code_returns_plain_text_without_structured_wrapper():
+    server = create_mcp_server(service=_FakeService(), config=OgMemConfig(mcp_default_toolset="search-edit"))
+    tool = next(t for t in anyio.run(server.list_tools) if t.name == SEARCH_CODE_TOOL_NAME)
+    assert tool.output_schema is None
+
+
+def test_create_mcp_server_code_toolset_registers_only_status_resource():
+    mcp = create_mcp_server(
+        service=_FakeService(),
+        config=OgMemConfig(mcp_default_toolset="code"),
+    )
+
+    resources = anyio.run(mcp.list_resources)
+    templates = anyio.run(mcp.list_resource_templates)
+
+    assert {str(resource.uri) for resource in resources} == {"ogmemory://status"}
+    assert templates == []
+
+
+def test_code_toolset_read_memory_only_delegates_filtered_output_recovery(monkeypatch):
+    calls = []
+
+    def fake_read_memory(service, **kwargs):
+        calls.append(kwargs)
+        return {"ok": True, "memory_uri": kwargs["uri"], "original": "full"}
+
+    monkeypatch.setattr("server.mcp_server.read_memory_tool", fake_read_memory)
+    mcp = create_mcp_server(
+        service=_FakeService(),
+        config=OgMemConfig(mcp_default_toolset="code"),
+    )
+    tool = mcp._tool_manager.get_tool("ogm_read_memory")
+
+    with pytest.raises(
+        ValueError,
+        match="only supports ogm_read_memory with recover_original=true",
+    ):
+        tool.fn(uri="ogmemory://memories/preference/editor", recover_original=False)
+    with pytest.raises(
+        ValueError,
+        match="only supports filtered-output memory URI recovery",
+    ):
+        tool.fn(
+            uri="ogmemory://memories/preference/editor",
+            recover_original=True,
+        )
+
+    recovery_uri = (
+        "ctx://acct/agents/bot/memories/tool_outputs/"
+        "tool_output_read_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    )
+    schema = next(t for t in anyio.run(mcp.list_tools) if t.name == "ogm_read_memory").input_schema
+    assert set(schema["properties"]) == {"uri", "max_chars", "recover_original"}
+    assert schema["properties"]["recover_original"]["const"] is True
+    assert schema["properties"]["max_chars"]["minimum"] == 1
+    assert schema["properties"]["max_chars"]["maximum"] == 50000
+    result = tool.fn(uri=recovery_uri)
+
+    assert result == {"ok": True, "memory_uri": recovery_uri, "original": "full"}
+    assert calls == [
+        {
+            "uri": recovery_uri,
+            "level": "all",
+            "max_chars": 12000,
+            "recover_original": True,
+            "session_id": None,
+            "agent_id": None,
+            "transport_headers": {},
+            "allow_stdio_env_auth": True,
+            "resolved_identity": None,
+        }
+    ]
+
+
+def test_default_toolset_read_memory_still_delegates_generic_memory(monkeypatch):
+    calls = []
+
+    def fake_read_memory(service, **kwargs):
+        calls.append(kwargs)
+        return {"uri": kwargs["uri"], "content": "dark"}
+
+    monkeypatch.setattr("server.mcp_server.read_memory_tool", fake_read_memory)
+    mcp = create_mcp_server(service=_FakeService(), config=OgMemConfig())
+    tool = mcp._tool_manager.get_tool("ogm_read_memory")
+
+    uri = "ogmemory://memories/preference/editor"
+    result = tool.fn(uri=uri)
+
+    assert result == {"uri": uri, "content": "dark"}
+    assert calls[0]["recover_original"] is False
+
+
 def test_create_mcp_server_applies_streamable_http_settings():
     cfg = OgMemConfig(mcp_host="127.0.0.1", mcp_port=8092, mcp_path="/custom-mcp")
 
@@ -711,8 +1306,6 @@ def test_mcp_http_app_exposes_dispose_on_same_service():
     assert service.build_context_params == {"sessionId": "s1", "agentId": "eval-agent"}
     assert service.build_context_identity.role == Role.MEMBER
     assert service.dispose_params["_ctx"] == "ctx-from-same-service"
-
-
 def test_mcp_http_static_resource_preserves_request_headers(monkeypatch):
     captured = {}
 

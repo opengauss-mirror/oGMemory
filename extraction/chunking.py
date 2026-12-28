@@ -1,13 +1,3 @@
-# Copyright (c) 2026 Huawei Technologies Co., Ltd.
-# oGMemory is licensed under Mulan PSL v2.
-# You can use this software according to the terms and conditions of the Mulan PSL v2.
-# You may obtain a copy of Mulan PSL v2 at:
-#          http://license.coscl.org.cn/MulanPSL2
-# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
-# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
-# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
-# See the Mulan PSL v2 for more details.
-
 """
 Conversation chunking module - EverOS style MemCell boundary detection.
 
@@ -318,7 +308,7 @@ class ConversationChunker:
             return len(messages)
 
         # Start with message limit (leave at least 1 for next iteration)
-        candidate = min(self._max_messages - 1, len(messages) - 1)
+        candidate = max(1, min(self._max_messages - 1, len(messages) - 1))
 
         # Reduce if token limit exceeded
         while (

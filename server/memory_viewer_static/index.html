@@ -3,36 +3,55 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <meta name="theme-color" content="#f6f7fb">
+    <meta name="theme-color" content="#f5f5f5">
     <title>oGMemory · 记忆查看器</title>
     <link rel="stylesheet" href="/memory-viewer/styles.css">
+    <link rel="stylesheet" href="/memory-viewer/knowledge.css">
+    <link rel="stylesheet" href="/memory-viewer/billing.css">
     <script src="/memory-viewer/app.js" defer></script>
+    <script src="/memory-viewer/knowledge.js" defer></script>
+    <script src="/memory-viewer/content.js" defer></script>
+    <script src="/memory-viewer/spaces.js" defer></script>
+    <script src="/memory-viewer/tenants.js" defer></script>
+    <script src="/memory-viewer/billing.js" defer></script>
   </head>
   <body>
+    <a class="skip-link" href="#main-content">跳至主要内容</a>
     <div class="app-shell">
       <aside class="app-sidebar">
-        <div class="workspace-switch"><span class="workspace-icon">▥</span><strong>default</strong><button id="sidebar-toggle" type="button" title="收起侧栏" aria-label="收起侧栏">◧</button></div>
+        <div class="workspace-switch">
+          <button class="workspace-icon" type="button" title="展开侧栏" aria-label="展开侧栏" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3 9 5-9 5-9-5 9-5Zm-9 9 9 5 9-5m-18 4 9 5 9-5"/></svg></button>
+          <span class="workspace-brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3 9 5-9 5-9-5 9-5Zm-9 9 9 5 9-5m-18 4 9 5 9-5"/></svg></span>
+          <strong>oGMemory</strong>
+          <button id="sidebar-toggle" type="button" title="收起侧栏" aria-label="收起侧栏"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5h18v14H3zM9 5v14m6-11-3 4 3 4"/></svg></button>
+        </div>
         <nav class="sidebar-nav" aria-label="主导航">
           <section class="nav-group">
             <p>工作区</p>
-            <button class="sidebar-link" type="button" data-view="dashboard"><span>⌁</span>控制台</button>
-            <button class="sidebar-link active" type="button" data-view="memory" aria-current="page"><span>▤</span>记忆</button>
-            <button class="sidebar-link" type="button" data-view="scenes" aria-label="场景记忆"><span>◈</span>场景记忆</button>
-            <button class="sidebar-link" type="button" data-view="retrieval"><span>⌕</span>检索</button>
-            <button class="sidebar-link" type="button" data-view="skill"><span>✧</span>Agent Skill</button>
+            <button class="sidebar-link" type="button" data-view="dashboard"><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3h7v7H3zm11 0h7v7h-7zM3 14h7v7H3zm11 0h7v7h-7z"/></svg></span><span class="nav-label">控制台</span></button>
+            <button class="sidebar-link" type="button" data-view="bot" aria-label="memoryBot 工作助手" title="memoryBot 工作助手"><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 12a8 8 0 0 1-8 8H4l1.7-4A8 8 0 1 1 20 12ZM9 12h6m-3-3v6"/></svg></span><span class="nav-label">memoryBot</span></button>
+            <button class="sidebar-link active" type="button" data-view="memory" aria-current="page"><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 4h14v16H5a2 2 0 0 1-2-2V6c0-1 .9-2 2-2Zm0 13h14M8 8h7m-7 4h5"/></svg></span><span class="nav-label">记忆</span></button>
+            <button class="sidebar-link" type="button" data-view="scenes" aria-label="场景记忆"><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 21V3m2 4h10m-10 5h6m-6 5h13"/></svg></span><span class="nav-label">场景记忆</span></button>
+            <button class="sidebar-link" type="button" data-view="retrieval"><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4 4"/></svg></span><span class="nav-label">检索</span></button>
+            <button class="sidebar-link" type="button" data-view="knowledge" aria-label="资源管理"><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 3h7l4 4v14H7zM14 3v5h4M10 12h5m-5 4h5M4 6v13"/></svg></span><span class="nav-label">资源管理</span></button>
+            <button class="sidebar-link" type="button" data-view="skill"><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m8 5-6 7 6 7m8-14 6 7-6 7m-2-15-4 16"/></svg></span><span class="nav-label">Agent Skill</span></button>
+            <button class="sidebar-link" type="button" data-view="spaces"><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5h18v15H3zM3 10h18M9 10v10"/></svg></span><span class="nav-label">团队空间</span></button>
           </section>
           <section class="nav-group">
             <p>活动</p>
-            <button class="sidebar-link" type="button" data-view="monitoring"><span>▣</span>监控</button>
-            <button class="sidebar-link" type="button" data-view="tasks"><span>☷</span>任务中心</button>
+            <button class="sidebar-link" type="button" data-view="monitoring"><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h4l3-6 4 12 3-6h4M2 3h20v18H2z"/></svg></span><span class="nav-label">监控</span></button>
+            <button class="sidebar-link" type="button" data-view="tasks"><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 5h14v16H5zM9 5V3h6v2m-6 5h6m-6 4h6m-6 4h4"/></svg></span><span class="nav-label">任务中心</span></button>
+            <button class="sidebar-link" type="button" data-view="billing"><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 10h18M7 15h4m5 0h1"/></svg></span><span class="nav-label">计费与配额</span></button>
           </section>
           <section class="nav-group">
             <p>设置</p>
-            <button id="settings-button" class="sidebar-link" type="button"><span>⌁</span>连接设置</button>
-            <button id="theme-button" class="sidebar-link" type="button"><span>◐</span>外观</button>
+            <a class="sidebar-link" href="/memory-viewer/#migration" data-view="migration" aria-label="导入导出"><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 8h15l-4-4m5 12H5l4 4"/></svg></span><span class="nav-label">导入导出</span></a>
+            <button id="settings-button" class="sidebar-link" type="button"><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16m-16 6h16m-16 6h16M8 4v4m8 2v4m-5 2v4"/></svg></span><span class="nav-label">身份与 API Key</span></button>
+            <button class="sidebar-link" type="button" data-view="tenants" hidden><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="3"/><circle cx="9" cy="10" r="2"/><path d="M6 16a3 3 0 0 1 6 0m2-6h3m-3 4h3"/></svg></span><span class="nav-label">租户管理</span></button>
+            <button id="theme-button" class="sidebar-link" type="button"><span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a9 9 0 1 0 9 9 9 9 0 0 1-9-9Z"/></svg></span><span class="nav-label">外观</span></button>
           </section>
         </nav>
-        <span id="connection" class="connection sidebar-connection"><span></span>正在连接</span>
+        <span id="connection" class="connection sidebar-connection" role="status"><span aria-hidden="true"></span>正在连接</span>
       </aside>
 
       <div class="app-main">
@@ -44,14 +63,79 @@
             <span>账户</span>
             <select id="account-select" aria-label="账户"><option value="">加载中</option></select>
           </label>
-          <button id="refresh-button" class="icon-button" type="button" title="刷新" aria-label="刷新">↻</button>
+          <button id="refresh-button" class="icon-button" type="button" title="刷新" aria-label="刷新"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 5v5h-5M4 19v-5h5m10.5-4A8 8 0 0 0 6 6.5M4.5 14A8 8 0 0 0 18 17.5"/></svg></button>
         </div>
           </div>
         </header>
 
-        <main class="memory-browser">
+        <main id="main-content" class="memory-browser" tabindex="-1">
+      <p id="directory-refresh-status" class="directory-refresh-status" role="status" aria-live="polite" hidden></p>
+      <section id="migration-view" hidden>
+        <iframe id="migration-frame" title="记忆导入导出"></iframe>
+      </section>
+      <section id="spaces-view" hidden aria-label="团队空间">
+        <div class="space-heading">
+          <div class="space-team-identity"><span class="space-team-mark" data-space-icon="team" aria-hidden="true"></span><header id="space-header"><h2>团队空间</h2></header></div>
+          <div class="space-heading-actions"><div class="space-sidebar"><label class="space-sidebar-heading" for="space-picker">切换团队</label><div id="space-list"></div><div id="space-list-pagination"></div></div><button type="button" class="primary-button" data-space-action="create"><span aria-hidden="true">＋</span> 创建团队空间</button></div>
+        </div>
+        <p id="space-message" class="space-message" role="status" aria-live="polite" hidden></p>
+        <div class="space-layout">
+          <section class="space-main"><nav id="space-tabs" class="type-tabs" role="tablist" aria-label="团队空间功能"></nav><div id="space-body" role="tabpanel" tabindex="0"><p class="space-empty">暂无团队空间</p></div></section>
+        </div>
+      </section>
+      <section id="tenant-view" class="tenant-view" aria-label="租户管理" hidden>
+        <header class="view-heading tenant-heading">
+          <div class="tenant-context"><h1 id="tenant-account"></h1><p id="tenant-identity"></p></div>
+          <button id="tenant-back" class="secondary-button" type="button" hidden>返回租户目录</button>
+        </header>
+        <section id="tenant-catalog" class="tenant-directory" aria-label="部署租户目录" hidden>
+          <div class="tenant-tools">
+            <h2>租户</h2>
+            <button id="tenant-bootstrap" class="primary-button" type="button">创建租户</button>
+          </div>
+          <div class="tenant-columns" aria-hidden="true"><span>租户标识</span><span>用户数</span><span>操作</span></div>
+          <ul id="tenant-catalog-rows" class="tenant-rows" aria-label="租户"></ul>
+          <nav id="tenant-catalog-pages" class="tenant-pagination" aria-label="租户分页" hidden>
+            <span id="tenant-catalog-page"></span>
+            <button id="tenant-catalog-prev" class="secondary-button" type="button">上一页</button>
+            <button id="tenant-catalog-next" class="secondary-button" type="button">下一页</button>
+          </nav>
+        </section>
+        <section id="tenant-directory" class="tenant-directory" aria-label="租户用户和 Agent" hidden>
+          <div class="tenant-toolbar">
+            <div class="tenant-sections" role="group" aria-label="租户目录">
+              <button class="secondary-button" type="button" data-tenant-section="users" aria-pressed="true">用户</button>
+              <button class="secondary-button" type="button" data-tenant-section="agents" aria-pressed="false">Agent</button>
+            </div>
+          </div>
+          <div class="tenant-tools">
+            <form id="tenant-search" class="tenant-search" role="search" novalidate>
+              <label for="tenant-query" class="sr-only">搜索标识</label>
+              <input id="tenant-query" type="search" maxlength="128" placeholder="搜索用户标识">
+              <button id="tenant-clear" class="secondary-button" type="button" hidden>清除</button>
+              <button class="secondary-button" type="submit">搜索</button>
+            </form>
+            <button id="tenant-create-user" class="primary-button" type="button">创建用户</button>
+            <button id="tenant-create-agent" class="primary-button" type="button" hidden>注册 Agent</button>
+          </div>
+          <div class="tenant-columns" id="tenant-columns" aria-hidden="true" hidden>
+            <span id="tenant-id-heading">用户</span><span id="tenant-role-heading">租户角色</span><span>操作</span>
+          </div>
+          <ul id="tenant-rows" class="tenant-rows" aria-label="租户目录结果"></ul>
+          <nav id="tenant-pagination" class="tenant-pagination" aria-label="租户目录分页" hidden>
+            <span id="tenant-page"></span><button id="tenant-prev" class="secondary-button" type="button">上一页</button><button id="tenant-next" class="secondary-button" type="button">下一页</button>
+          </nav>
+        </section>
+        <p id="tenant-message" class="tenant-message" role="status" aria-live="polite"></p>
+      </section>
+      <section id="bot-view" class="bot-view" aria-label="memoryBot 工作助手" hidden>
+        <iframe id="bot-frame" title="memoryBot 工作助手"></iframe>
+      </section>
       <section id="dashboard-view" class="dashboard-view" hidden>
-        <header><h1>控制台</h1><p>当前账户的记忆运行概况。</p></header>
+        <header class="view-heading">
+          <div><h1>控制台</h1><p>查看账户资源与模型用量。</p></div>
+          <button class="secondary-button" type="button" data-view="memory">浏览记忆</button>
+        </header>
         <div class="dashboard-grid dashboard-inventory-grid">
           <article><span>用户</span><strong id="dashboard-users">—</strong></article>
           <article><span>Agent</span><strong id="dashboard-agents">—</strong></article>
@@ -98,13 +182,16 @@
             <div id="token-trend-chart" class="token-trend-chart" role="img" aria-label="最近 14 天 Token 使用趋势">
               <div class="metrics-empty">正在加载模型用量…</div>
             </div>
+            <details id="token-chart-data" class="token-chart-data" hidden>
+              <summary>查看每日用量数据</summary>
+              <div class="monitoring-table-scroll" tabindex="0" role="region" aria-label="每日 Token 用量"></div>
+            </details>
           </article>
         </section>
-        <button class="secondary-button" type="button" data-view="memory">查看记忆</button>
       </section>
       <section id="tasks-view" class="tasks-view" hidden>
-        <header class="tasks-heading">
-          <div><h1>任务中心</h1><p>集中查看记忆写入、目录 Reindex 和会话提交产生的后台索引任务。</p></div>
+        <header class="view-heading tasks-heading">
+          <div><h1>任务中心</h1><p>查看记忆索引、目录重建、Skill 处理和会话提交任务。</p></div>
           <button id="tasks-refresh" class="secondary-button" type="button">↻ 刷新</button>
         </header>
         <div class="tasks-filterbar">
@@ -112,21 +199,186 @@
           <label><span class="sr-only">任务类型</span><select id="tasks-type" aria-label="任务类型"><option value="">全部类型</option><option value="memory_index">记忆索引</option><option value="reindex">目录 Reindex</option><option value="skill_processing">Skill 处理</option><option value="session_commit">会话提交</option></select></label>
           <label><span class="sr-only">任务状态</span><select id="tasks-status" aria-label="任务状态"><option value="">全部状态</option><option value="pending">等待中</option><option value="running">执行中</option><option value="failed">失败</option></select></label>
         </div>
-        <section id="tasks-panel" class="tasks-panel" aria-live="polite">
-          <div class="tasks-empty loading"><span>↻</span><strong>正在加载任务</strong></div>
+        <section id="tasks-panel" class="tasks-panel">
+          <div class="tasks-empty loading" role="status"><span aria-hidden="true">↻</span><strong>正在加载任务</strong></div>
         </section>
         <footer id="tasks-pagination" class="tasks-pagination" hidden>
           <span id="tasks-page-summary"></span>
           <div><button id="tasks-previous" type="button">上一页</button><button id="tasks-next" type="button">下一页</button></div>
         </footer>
       </section>
-      <section id="memory-view">
-      <section class="browser-heading">
-        <label class="search-box">
-          <span>⌕</span>
-          <input id="search-input" type="search" placeholder="搜索已加载节点、路径或摘要" autocomplete="off">
-        </label>
+      <section id="billing-view" class="billing-view" aria-label="计费与配额" hidden>
+        <header class="view-heading billing-heading">
+          <h1>计费与配额</h1>
+          <div class="billing-toolbar">
+            <div class="billing-select-label">
+              <span id="billing-period-label">周期</span>
+              <div class="billing-segmented" role="group" aria-labelledby="billing-period-label">
+                <button type="button" data-billing-range="month" aria-pressed="false">本月</button>
+                <button type="button" data-billing-range="7d" aria-pressed="false">近 7 天</button>
+                <button type="button" data-billing-range="30d" aria-pressed="true">近 30 天</button>
+              </div>
+            </div>
+            <button id="billing-export-csv" class="secondary-button" type="button" hidden>导出 CSV</button>
+            <button id="billing-export-json" class="secondary-button" type="button" hidden>导出 JSON</button>
+            <button id="billing-refresh" class="secondary-button" type="button">刷新</button>
+          </div>
+        </header>
+        <p id="billing-status" class="billing-status" role="status" aria-live="polite" hidden></p>
+        <div id="billing-disabled" class="billing-disabled-card" hidden>
+          <h2>计费未开启</h2>
+          <p>在 <code>ogmem.yaml</code> 中设置 <code>billing.enabled: true</code> 并重启服务。</p>
+        </div>
+        <div id="billing-body" hidden>
+          <div class="billing-tabs" role="tablist" aria-label="计费视图">
+            <button id="billing-tab-overview" type="button" role="tab" data-billing-tab="overview" aria-selected="true">概览与趋势</button>
+            <button id="billing-tab-usage" type="button" role="tab" data-billing-tab="usage" aria-selected="false">明细流水</button>
+            <button id="billing-tab-wallet" type="button" role="tab" data-billing-tab="wallet" aria-selected="false" hidden>额度与充值</button>
+            <button id="billing-tab-pricing" type="button" role="tab" data-billing-tab="pricing" aria-selected="false">计费标准</button>
+          </div>
+          <div id="billing-panel-overview" role="tabpanel" aria-labelledby="billing-tab-overview">
+            <div class="billing-panel-inner">
+              <div class="billing-kpi-grid">
+                <article class="billing-kpi"><div class="billing-kpi-head"><span>周期消耗</span><span id="billing-kpi-events" class="billing-pill"></span></div><strong id="billing-kpi-credits">—</strong></article>
+                <article class="billing-kpi"><div class="billing-kpi-head"><span id="billing-kpi-quota-label">配额状态</span><span id="billing-kpi-quota-meta" class="billing-kpi-num"></span></div><strong id="billing-kpi-quota">—</strong><div class="billing-quota-bar" aria-hidden="true"><div id="billing-quota-fill"></div></div></article>
+                <article id="billing-kpi-plan-card" class="billing-kpi" hidden><div class="billing-kpi-head"><span>当前套餐</span><span id="billing-kpi-policy" class="billing-pill"></span></div><strong id="billing-kpi-plan">—</strong><span id="billing-kpi-balance" class="billing-kpi-num"></span></article>
+              </div>
+              <section class="billing-card">
+                <div class="billing-card-head">
+                  <h2>Credits 消耗趋势</h2>
+                  <div class="billing-chart-controls">
+                    <div class="billing-segmented" role="group" aria-label="图表类型">
+                      <button type="button" data-billing-chart="bar" aria-pressed="true">柱状图</button>
+                      <button type="button" data-billing-chart="line" aria-pressed="false">折线图</button>
+                    </div>
+                    <select id="billing-trend-granularity" aria-label="趋势粒度"><option value="day" selected>按天</option><option value="hour">按小时</option></select>
+                  </div>
+                </div>
+                <div id="billing-trend-chart" class="billing-trend-chart" role="img" aria-label="Credits 消耗趋势图"></div>
+              </section>
+              <section class="billing-card">
+                <div class="billing-card-head">
+                  <h2>账单构成</h2>
+                  <select id="billing-group-by" aria-label="汇总维度">
+                    <option value="meter" selected>按记忆能力</option>
+                    <option value="user">按用户</option>
+                    <option value="agent">按 Agent</option>
+                    <option value="session">按会话（仅操作费用）</option>
+                  </select>
+                </div>
+                <div id="billing-breakdown-wrap" class="billing-table-wrap" tabindex="0" role="region" aria-label="账单构成"></div>
+              </section>
+            </div>
+          </div>
+          <div id="billing-panel-usage" role="tabpanel" aria-labelledby="billing-tab-usage" hidden>
+            <div class="billing-panel-inner">
+              <section class="billing-card">
+                <div class="billing-card-head">
+                  <h2>操作明细</h2>
+                  <select id="billing-usage-meter" aria-label="筛选记忆能力">
+                    <option value="">全部能力</option>
+                    <option value="op.memory.write">记忆写入与抽取</option>
+                    <option value="op.memory.search">记忆检索与召回</option>
+                    <option value="op.memory.compact">会话上下文压缩</option>
+                    <option value="op.memory.read">记忆直接读取</option>
+                    <option value="op.memory.delete">记忆遗忘与删除</option>
+                    <option value="op.skill.sediment">技能自动沉淀</option>
+                    <option value="op.trace.ingest">执行轨迹采集</option>
+                  </select>
+                </div>
+                <div id="billing-usage-wrap" class="billing-table-wrap" tabindex="0" role="region" aria-label="操作明细"></div>
+                <div class="billing-pager"><span id="billing-usage-page"></span><div><button id="billing-usage-prev" class="secondary-button" type="button">上一页</button><button id="billing-usage-next" class="secondary-button" type="button">下一页</button></div></div>
+              </section>
+            </div>
+          </div>
+          <div id="billing-panel-wallet" role="tabpanel" aria-labelledby="billing-tab-wallet" hidden>
+            <div class="billing-panel-inner">
+              <div class="billing-kpi-grid">
+                <article class="billing-kpi"><div class="billing-kpi-head"><span>当前套餐</span><span id="billing-wallet-limit" class="billing-kpi-num"></span></div><strong id="billing-wallet-plan">—</strong></article>
+                <article class="billing-kpi"><div class="billing-kpi-head"><span>可用余额</span><span id="billing-wallet-status" class="billing-pill"></span></div><strong id="billing-wallet-balance">—</strong></article>
+                <article class="billing-kpi"><div class="billing-kpi-head"><span>预警与超额保护</span></div><strong id="billing-wallet-policy">—</strong></article>
+              </div>
+              <div id="billing-wallet-admin" class="billing-admin-grid" hidden>
+                <form id="billing-topup-form" class="billing-card billing-form" novalidate>
+                  <h2>额度充值 / 赠送</h2>
+                  <div class="billing-form-row">
+                    <div class="billing-field"><label for="billing-topup-type">类型</label><select id="billing-topup-type"><option value="topup">充值</option><option value="grant">赠送</option><option value="adjust">调账</option></select></div>
+                    <div class="billing-field"><label for="billing-topup-amount">Credits</label><input id="billing-topup-amount" type="number" step="0.001" min="0.001" placeholder="5000" required></div>
+                  </div>
+                  <div class="billing-field"><label for="billing-topup-note">备注</label><input id="billing-topup-note" type="text" maxlength="120" placeholder="订单号或说明"></div>
+                  <div class="billing-form-actions"><button id="billing-topup-submit" class="primary-button" type="submit">确认入账</button></div>
+                </form>
+              </div>
+              <section class="billing-card">
+                <div class="billing-card-head"><h2>额度变动账本</h2></div>
+                <div id="billing-ledger-wrap" class="billing-table-wrap" tabindex="0" role="region" aria-label="额度变动账本"></div>
+              </section>
+            </div>
+          </div>
+          <div id="billing-panel-pricing" role="tabpanel" aria-labelledby="billing-tab-pricing" hidden>
+            <div class="billing-panel-inner">
+              <section class="billing-card">
+                <div class="billing-card-head">
+                  <h2>记忆能力计费标准</h2>
+                  <span id="billing-pricing-version" class="billing-pill"></span>
+                </div>
+                <div id="billing-pricing-wrap" class="billing-table-wrap" tabindex="0" role="region" aria-label="记忆能力计费标准"></div>
+              </section>
+              <form id="billing-rate-form" class="billing-card billing-form" hidden>
+                <h2>编辑生效费率</h2>
+                <div class="billing-field">
+                  <label for="billing-rate-rule">能力及费率规则</label>
+                  <select id="billing-rate-rule" required></select>
+                </div>
+                <p id="billing-rate-scope" class="billing-form-hint"></p>
+                <div class="billing-field">
+                  <label for="billing-rate-metric">计量指标</label>
+                  <select id="billing-rate-metric" aria-describedby="billing-rate-metric-help"></select>
+                  <small id="billing-rate-metric-help"></small>
+                </div>
+                <fieldset id="billing-rate-governance" class="billing-form-row billing-rate-governance" hidden disabled>
+                  <div class="billing-field">
+                    <label for="billing-rate-label">能力名称</label>
+                    <input id="billing-rate-label" type="text" maxlength="128" pattern=".*\S.*" required>
+                  </div>
+                  <div class="billing-field">
+                    <label for="billing-rate-exempt">配额控制</label>
+                    <select id="billing-rate-exempt">
+                      <option value="false">按账户配额执行</option>
+                      <option value="true">豁免配额限制（用量仍计费）</option>
+                    </select>
+                  </div>
+                </fieldset>
+                <div class="billing-form-row billing-rate-fields">
+                  <div class="billing-field">
+                    <label for="billing-rate-base">基础 Credits</label>
+                    <input id="billing-rate-base" type="text" inputmode="decimal" pattern="[0-9]+([.][0-9]{1,3})?" required>
+                  </div>
+                  <div class="billing-field">
+                    <label for="billing-rate-step-units">计量步长（单位数）</label>
+                    <input id="billing-rate-step-units" type="text" inputmode="numeric" pattern="[1-9][0-9]*" required>
+                  </div>
+                  <div class="billing-field">
+                    <label for="billing-rate-step-price">每步 Credits</label>
+                    <input id="billing-rate-step-price" type="text" inputmode="decimal" pattern="[0-9]+([.][0-9]{1,3})?" required>
+                  </div>
+                </div>
+                <p class="billing-form-hint">发布立即生效，直到当前区间结束或下个已排期版本生效。</p>
+                <div class="billing-form-actions"><button id="billing-rate-save" class="primary-button" type="submit">发布费率</button></div>
+              </form>
+            </div>
+          </div>
+        </div>
       </section>
+      <section id="memory-view">
+      <header class="view-heading browser-heading">
+        <div><h1 id="memory-heading">记忆</h1><p id="memory-description">浏览 ContextFS 目录与已加载的记忆节点。</p></div>
+        <div class="search-box">
+          <span class="search-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4 4"/></svg></span>
+          <input id="search-input" type="search" placeholder="筛选已加载节点" autocomplete="off" aria-label="筛选已加载节点">
+          <button id="search-clear" class="field-clear" type="button" aria-label="清除节点筛选" hidden>×</button>
+        </div>
+      </header>
 
       <section class="workspace">
         <aside class="hierarchy-panel">
@@ -139,22 +391,22 @@
           </div>
           <nav id="hierarchy-tree" aria-label="ContextFS 目录树"></nav>
         </aside>
-        <article id="detail-panel" class="detail-panel">
+        <article id="detail-panel" class="detail-panel" tabindex="-1" aria-label="节点详情">
           <div id="detail-placeholder" class="detail-placeholder"><span>◇</span><strong id="detail-placeholder-title">选择一个 ContextFS 节点</strong><p id="detail-placeholder-copy">展开目录后查看摘要、概览、正文与元数据。</p></div>
           <div id="detail-view" hidden>
             <header class="detail-head">
               <div><span id="detail-type" class="type-chip"></span><h2 id="detail-title"></h2><p id="detail-uri" class="detail-uri"></p></div>
             </header>
-            <section><h3>L0 · 摘要</h3><p id="detail-abstract" class="detail-text"></p></section>
-            <section><h3>L1 · 概览</h3><pre id="detail-overview" class="detail-text detail-box"></pre></section>
-            <section><h3>L2 · 正文</h3><pre id="detail-content" class="detail-content"></pre></section>
+            <section><h3><span class="detail-level">L0</span>摘要</h3><p id="detail-abstract" class="detail-text"></p></section>
+            <section><h3><span class="detail-level">L1</span>概览</h3><pre id="detail-overview" class="detail-text detail-box"></pre></section>
+            <section><h3><span class="detail-level">L2</span>正文</h3><pre id="detail-content" class="detail-content"></pre></section>
             <details class="metadata-section"><summary>元数据</summary><div id="detail-metadata" class="metadata-grid"></div></details>
           </div>
         </article>
       </section>
       </section>
       <section id="scenes-view" class="scenes-view" hidden>
-        <header class="scenes-heading">
+        <header class="view-heading scenes-heading">
           <div><h1>场景记忆</h1><p>查看场景的时间脉络与关联记忆。</p></div>
           <button id="scenes-refresh" class="secondary-button" type="button">↻ 刷新</button>
         </header>
@@ -163,14 +415,15 @@
           <span id="scenes-count" role="status"></span>
         </div>
         <div class="scenes-workspace">
-          <section aria-label="场景列表">
+          <section class="scene-index" aria-label="场景列表">
+            <header class="index-header"><h2>场景列表</h2></header>
             <div id="scenes-list" class="scenes-list" aria-live="polite"></div>
             <footer id="scenes-pagination" class="tasks-pagination" hidden>
               <span id="scenes-page-summary"></span>
               <div><button id="scenes-previous" type="button">上一页</button><button id="scenes-next" type="button">下一页</button></div>
             </footer>
           </section>
-          <article id="scene-detail" class="scene-detail" hidden>
+          <article id="scene-detail" class="scene-detail" tabindex="-1" aria-label="场景详情" hidden>
             <header><span id="scene-detail-origin" class="section-label"></span><h2 id="scene-detail-title"></h2></header>
             <div id="scene-detail-meta" class="scene-meta"></div>
             <p id="scene-detail-description" class="scene-description"></p>
@@ -182,25 +435,31 @@
         </div>
       </section>
       <section id="retrieval-view" class="retrieval-view" hidden>
-        <form id="retrieval-form" class="retrieval-form">
-          <span aria-hidden="true">⌕</span>
-          <input id="retrieval-input" type="search" placeholder="输入语义问题或关键词" autocomplete="off" aria-label="检索内容">
-          <button id="retrieval-submit" class="retrieval-submit" type="submit">检索</button>
+        <header class="view-heading">
+          <div><h1>检索</h1><p>按语义查找记忆，查看命中内容与相关度。</p></div>
+        </header>
+        <form novalidate id="retrieval-form" class="retrieval-form">
+          <div class="retrieval-query">
+            <span class="search-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4 4"/></svg></span>
+            <input id="retrieval-input" type="search" placeholder="输入问题或关键词" autocomplete="off" aria-label="检索内容" aria-describedby="retrieval-status">
+            <button id="retrieval-clear" class="field-clear" type="button" aria-label="清除检索内容" hidden>×</button>
+            <button id="retrieval-submit" class="retrieval-submit" type="submit">检索</button>
+          </div>
+          <div class="retrieval-toolbar" aria-label="检索工具栏">
+            <label><span>返回数量</span><select id="retrieval-count"><option>5</option><option selected>10</option><option>20</option></select></label>
+            <label class="retrieval-scope-control"><span>范围</span><select id="retrieval-scope" aria-label="检索范围"><option value="">加载中</option></select></label>
+            <button id="retrieval-filters-toggle" class="toolbar-button" type="button" aria-expanded="false" aria-controls="retrieval-filters">更多筛选</button>
+          </div>
+          <div id="retrieval-filters" class="retrieval-filters" hidden>
+            <label><span>记忆类型</span><select id="retrieval-type"><option value="">全部类型</option><option value="profile">用户画像</option><option value="preference">偏好</option><option value="entity">实体</option><option value="event">事件</option><option value="case">案例</option><option value="pattern">模式</option><option value="tool_memory">工具记忆</option><option value="tool_evidence">Tools</option><option value="experience">Experiences</option><option value="skill">Skills</option><option value="session_summary">会话摘要</option><option value="session_archive">会话归档</option></select></label>
+            <label><span>最低分数</span><input id="retrieval-threshold" type="number" min="0" max="1" step="any" placeholder="不限" aria-describedby="retrieval-status"></label>
+            <label><span>Session ID</span><input id="retrieval-session" type="text" placeholder="可选"></label>
+          </div>
+          <p id="retrieval-status" class="form-feedback" aria-live="polite"></p>
         </form>
-        <div class="retrieval-toolbar" aria-label="检索工具栏">
-          <span class="retrieval-mode">search</span>
-          <label><span>返回数量</span><select id="retrieval-count"><option>5</option><option selected>10</option><option>20</option></select></label>
-          <label class="retrieval-scope-control"><span>范围</span><select id="retrieval-scope" aria-label="检索范围"><option value="">加载中</option></select></label>
-          <button id="retrieval-filters-toggle" class="toolbar-button" type="button" aria-expanded="false">更多筛选⌄</button>
-        </div>
-        <div id="retrieval-filters" class="retrieval-filters" hidden>
-          <label><span>记忆类型</span><select id="retrieval-type"><option value="">全部类型</option><option value="profile">用户画像</option><option value="preference">偏好</option><option value="entity">实体</option><option value="event">事件</option><option value="case">案例</option><option value="pattern">模式</option><option value="tool_memory">工具记忆</option><option value="tool_evidence">Tools</option><option value="experience">Experiences</option><option value="skill">Skills</option><option value="session_summary">会话摘要</option><option value="session_archive">会话归档</option></select></label>
-          <label><span>最低分数</span><input id="retrieval-threshold" type="number" min="0" max="1" step="0.05" placeholder="不限"></label>
-          <label><span>Session ID</span><input id="retrieval-session" type="text" placeholder="可选"></label>
-        </div>
         <div class="retrieval-workspace">
           <section class="retrieval-results-section">
-            <div class="retrieval-results-head"><h2>检索结果</h2><span id="retrieval-result-count"></span></div>
+            <div class="retrieval-results-head"><h2>检索结果</h2><span id="retrieval-result-count" role="status"></span></div>
             <div id="retrieval-results" class="retrieval-results">
               <div class="retrieval-empty"><span>⌕</span><strong>输入内容后开始检索</strong><p>结果将按语义相关度排序。</p></div>
             </div>
@@ -209,16 +468,109 @@
             <div id="retrieval-detail-placeholder" class="detail-placeholder"><span>◇</span><strong>选择一条检索结果</strong><p>在当前页面查看命中的记忆内容。</p></div>
             <div id="retrieval-detail-view" hidden>
               <header class="detail-head"><div><span id="retrieval-detail-type" class="type-chip"></span><h2 id="retrieval-detail-title"></h2><p id="retrieval-detail-uri" class="detail-uri"></p></div></header>
-              <section><h3>L0 · 摘要</h3><p id="retrieval-detail-abstract" class="detail-text"></p></section>
-              <section><h3>L1 · 概览</h3><pre id="retrieval-detail-overview" class="detail-text detail-box"></pre></section>
-              <section><h3>L2 · 命中正文</h3><pre id="retrieval-detail-content" class="detail-content"></pre></section>
+              <section><h3><span class="detail-level">L0</span>摘要</h3><p id="retrieval-detail-abstract" class="detail-text"></p></section>
+              <section><h3><span class="detail-level">L1</span>概览</h3><pre id="retrieval-detail-overview" class="detail-text detail-box"></pre></section>
+              <section><h3><span class="detail-level">L2</span>命中正文</h3><pre id="retrieval-detail-content" class="detail-content"></pre></section>
               <details class="metadata-section"><summary>检索信息</summary><div id="retrieval-detail-metadata" class="metadata-grid"></div></details>
             </div>
           </article>
         </div>
       </section>
+      <section id="knowledge-view" hidden aria-labelledby="knowledge-heading">
+        <header class="view-heading knowledge-heading">
+          <h1 id="knowledge-heading" tabindex="-1">资源管理</h1>
+          <div id="knowledge-heading-actions" class="knowledge-heading-actions">
+            <button id="knowledge-base-create" class="secondary-button" type="button" hidden>新建知识库</button>
+            <button id="knowledge-upload" class="primary-button" type="button" disabled>上传文档</button>
+          </div>
+        </header>
+        <div class="sr-only" id="knowledge-setup-announcement" role="status"></div>
+        <section id="knowledge-setup" class="knowledge-setup" aria-labelledby="knowledge-setup-title" hidden>
+          <div class="knowledge-setup-intro">
+            <h2 id="knowledge-setup-title">知识库尚未配置</h2>
+            <p>请联系管理员开启知识库配置。</p>
+            <div class="knowledge-setup-actions">
+              <button id="knowledge-setup-retry" class="primary-button" type="button" disabled>重新检查</button>
+              <span id="knowledge-setup-status" role="status"></span>
+            </div>
+          </div>
+          <dl class="knowledge-setup-details">
+            <dt>服务端配置项</dt>
+            <dd><code>knowledge_base</code></dd>
+          </dl>
+        </section>
+        <div id="knowledge-content">
+          <div class="knowledge-base-toolbar">
+            <div class="knowledge-base-picker">
+              <label for="knowledge-base-select">当前知识库</label>
+              <select id="knowledge-base-select" disabled><option value="">选择知识库</option></select>
+              <span id="knowledge-base-scope" aria-live="polite"></span>
+            </div>
+            <div class="knowledge-base-actions" role="group" aria-label="知识库管理">
+              <button id="knowledge-base-edit" class="secondary-button" type="button" hidden>重命名</button>
+              <button id="knowledge-base-manage-members" class="secondary-button" type="button" hidden>成员管理</button>
+              <button id="knowledge-base-delete" class="secondary-button knowledge-base-danger" type="button" hidden>删除空库</button>
+            </div>
+          </div>
+          <form id="knowledge-search" role="search" novalidate>
+            <div class="retrieval-query">
+              <span class="search-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4 4"/></svg></span>
+              <input id="knowledge-query" type="search" maxlength="2000" autocomplete="off" placeholder="输入问题或关键词" aria-label="语义检索知识文档" aria-describedby="knowledge-feedback" disabled>
+              <button id="knowledge-clear" class="field-clear" type="button" aria-label="清除知识检索" hidden>×</button>
+              <button class="retrieval-submit" type="submit" disabled>检索</button>
+            </div>
+          </form>
+          <p id="knowledge-feedback" class="form-feedback knowledge-feedback" aria-live="polite" aria-atomic="true"></p>
+          <div class="knowledge-workspace">
+            <section class="knowledge-index" aria-labelledby="knowledge-list-title">
+              <header class="knowledge-index-head">
+                <h2 id="knowledge-list-title">文档列表</h2>
+                <span id="knowledge-count"></span>
+              </header>
+              <ul id="knowledge-list" class="knowledge-list" role="list" aria-labelledby="knowledge-list-title"></ul>
+              <p id="knowledge-empty" class="knowledge-empty" hidden>暂无文档。上传文档后可在此查看。</p>
+              <footer id="knowledge-pagination" class="tasks-pagination knowledge-pagination" hidden>
+                <span id="knowledge-page"></span>
+                <div>
+                  <button id="knowledge-previous" type="button" disabled>上一页</button>
+                  <button id="knowledge-next" type="button" disabled>下一页</button>
+                </div>
+              </footer>
+            </section>
+            <article class="knowledge-document" aria-label="文档详情">
+              <div id="knowledge-detail-placeholder" class="detail-placeholder knowledge-placeholder">
+                <strong>选择一份文档</strong>
+                <p>查看索引状态或检索片段。</p>
+              </div>
+              <div id="knowledge-detail" hidden>
+                <header class="knowledge-document-head">
+                  <h2 id="knowledge-document-title" tabindex="-1"></h2>
+                  <p id="knowledge-document-uri" class="detail-uri"></p>
+                </header>
+                <div class="knowledge-metadata-panel">
+                  <dl class="knowledge-metadata">
+                    <div><dt>文件类型</dt><dd id="knowledge-document-type"></dd></div>
+                    <div><dt>索引状态</dt><dd id="knowledge-document-state" aria-live="polite"></dd></div>
+                    <div><dt>片段数</dt><dd id="knowledge-document-chunks"></dd></div>
+                  </dl>
+                  <button id="knowledge-status-refresh" class="secondary-button" type="button">刷新状态</button>
+                </div>
+                <section id="knowledge-evidence" class="knowledge-evidence" aria-labelledby="knowledge-evidence-title" hidden>
+                  <h3 id="knowledge-evidence-title">命中片段</h3>
+                  <pre id="knowledge-excerpt" class="detail-content"></pre>
+                </section>
+                <div class="knowledge-actions" role="group" aria-label="文档操作">
+                  <button id="knowledge-download" class="secondary-button" type="button">下载原文</button>
+                  <button id="knowledge-replace" class="secondary-button" type="button">替换原文</button>
+                  <button id="knowledge-delete" class="secondary-button knowledge-delete" type="button">删除文档</button>
+                </div>
+              </div>
+            </article>
+          </div>
+        </div>
+      </section>
       <section id="monitoring-view" class="monitoring-view" hidden>
-        <header class="monitoring-header">
+        <header class="view-heading monitoring-header">
           <div><h1>监控</h1><p>查看 oGMemory 各组件的实时健康状态。</p></div>
           <div class="monitoring-actions"><span id="monitoring-updated"></span><button id="monitoring-refresh" class="secondary-button" type="button">↻ 刷新</button></div>
         </header>
@@ -228,26 +580,128 @@
           <div><strong>正在加载监控数据</strong><p>检查服务、存储、模型、索引、任务与检索。</p></div>
         </section>
         <div id="monitoring-tabs" class="monitoring-tabs" role="tablist" aria-label="监控类型"></div>
-        <div id="monitoring-content"></div>
+        <div id="monitoring-content" role="tabpanel"></div>
       </section>
         </main>
       </div>
     </div>
 
+    <dialog id="tenant-dialog" class="settings-dialog tenant-dialog" aria-labelledby="tenant-dialog-title" aria-describedby="tenant-dialog-description">
+      <form id="tenant-form" novalidate>
+        <div class="tenant-dialog-heading">
+          <h2 id="tenant-dialog-title"></h2>
+          <p id="tenant-dialog-description" hidden></p>
+        </div>
+        <div id="tenant-dialog-fields"></div>
+        <p id="tenant-dialog-error" role="alert"></p>
+        <div class="tenant-dialog-actions">
+          <button id="tenant-cancel" class="secondary-button" type="button" autofocus>取消</button>
+          <button id="tenant-save" class="primary-button" type="submit">保存</button>
+        </div>
+      </form>
+    </dialog>
     <dialog id="settings-dialog" class="settings-dialog" aria-labelledby="settings-title" aria-describedby="settings-description">
-      <form id="settings-form">
+      <form novalidate id="settings-form">
         <div class="dialog-head">
-          <div><h2 id="settings-title">连接 oGMemory</h2></div>
+          <div><h2 id="settings-title">身份与 API Key</h2></div>
           <button id="settings-close" class="close-button" type="button" aria-label="关闭">×</button>
         </div>
-        <p id="settings-description" class="settings-description">请输入管理员为你分配的 oGMemory API Key。连接后将显示你有权限查看的内容。</p>
-        <label>API Key<input id="api-key-input" type="password" placeholder="请输入你的 API Key" autocomplete="off" aria-describedby="settings-help"></label>
+        <p id="settings-description" class="settings-description">输入 API Key 以登录或切换身份。</p>
+        <div class="settings-field">
+          <label for="api-key-input">API Key</label>
+          <div class="secret-control">
+            <input id="api-key-input" type="password" placeholder="请输入你的 API Key" autocomplete="current-password" spellcheck="false" aria-describedby="settings-feedback settings-help" autofocus>
+            <button id="api-key-visibility" class="secondary-button" type="button" aria-controls="api-key-input" aria-pressed="false">显示</button>
+          </div>
+          <p id="settings-feedback" class="form-feedback" aria-live="polite"></p>
+          <p id="settings-help" class="settings-help">没有 API Key？请联系管理员获取。</p>
+        </div>
         <button id="save-settings" class="primary-button" type="submit">连接</button>
-        <p id="settings-help" class="settings-help">没有 API Key？请联系管理员获取。</p>
       </form>
     </dialog>
 
-    <dialog id="task-detail-dialog" class="detail-dialog task-detail-dialog">
+    <dialog id="knowledge-dialog" class="settings-dialog knowledge-dialog" aria-labelledby="knowledge-dialog-title" aria-describedby="knowledge-dialog-description">
+      <form id="knowledge-form" novalidate>
+        <div class="dialog-head"><h2 id="knowledge-dialog-title">上传文档</h2></div>
+        <p id="knowledge-dialog-description" class="settings-description">选择一份文件。上传后开始解析和索引。</p>
+        <div id="knowledge-file-field" class="knowledge-file-field">
+          <label for="knowledge-file">文件</label>
+          <input id="knowledge-file" name="file" type="file" aria-describedby="knowledge-file-help knowledge-dialog-error" required>
+          <p id="knowledge-file-help" class="knowledge-file-help">每份文件最多 31 MiB。</p>
+        </div>
+        <p id="knowledge-dialog-error" class="form-feedback" role="alert"></p>
+        <div class="knowledge-dialog-actions">
+          <button id="knowledge-dialog-cancel" class="secondary-button" type="button">取消</button>
+          <button id="knowledge-dialog-submit" class="primary-button" type="submit">上传文档</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="knowledge-base-dialog" class="settings-dialog knowledge-dialog knowledge-base-dialog" aria-labelledby="knowledge-base-dialog-title" aria-describedby="knowledge-base-dialog-description">
+      <form id="knowledge-base-form" novalidate>
+        <div class="dialog-head"><h2 id="knowledge-base-dialog-title">新建知识库</h2></div>
+        <p id="knowledge-base-dialog-description" class="settings-description"></p>
+        <div id="knowledge-base-name-field" class="knowledge-file-field" hidden>
+          <label for="knowledge-base-name">名称</label>
+          <input id="knowledge-base-name" type="text" maxlength="128" aria-describedby="knowledge-base-dialog-error" required>
+        </div>
+        <div id="knowledge-base-visibility-field" class="knowledge-file-field" hidden>
+          <label for="knowledge-base-visibility">可见范围</label>
+          <select id="knowledge-base-visibility"></select>
+        </div>
+        <p id="knowledge-base-dialog-error" class="form-feedback" role="alert"></p>
+        <div class="knowledge-dialog-actions">
+          <button id="knowledge-base-dialog-cancel" class="secondary-button" type="button">取消</button>
+          <button id="knowledge-base-dialog-submit" class="primary-button" type="submit">新建知识库</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="knowledge-members-dialog" class="settings-dialog knowledge-dialog knowledge-members-dialog" aria-labelledby="knowledge-members-title" aria-describedby="knowledge-members-context">
+      <div class="knowledge-members-content">
+        <header class="dialog-head">
+          <div><h2 id="knowledge-members-title">成员管理</h2><p id="knowledge-members-context" class="settings-description"></p></div>
+          <button id="knowledge-members-close" class="close-button" type="button" aria-label="关闭成员管理">×</button>
+        </header>
+        <section class="knowledge-members-panel" aria-labelledby="knowledge-current-members-title">
+          <div class="knowledge-member-section-head">
+            <h3 id="knowledge-current-members-title">已授权成员 <span id="knowledge-member-count"></span></h3>
+            <p class="knowledge-member-hint">账户管理员拥有管理权限。</p>
+          </div>
+          <ul id="knowledge-member-list" class="knowledge-member-list" role="list"></ul>
+          <p id="knowledge-member-empty" class="knowledge-member-empty" hidden>还没有授权成员。可在下方查找账户成员并授予权限。</p>
+          <div id="knowledge-member-confirm" class="knowledge-member-confirm" role="group" aria-labelledby="knowledge-member-confirm-label" hidden>
+            <p id="knowledge-member-confirm-label"></p>
+            <div class="knowledge-dialog-actions">
+              <button id="knowledge-member-confirm-cancel" class="secondary-button" type="button">取消</button>
+              <button id="knowledge-member-confirm-submit" class="primary-button space-danger-button" type="button">撤销权限</button>
+            </div>
+          </div>
+        </section>
+        <section class="knowledge-members-panel knowledge-member-add" aria-labelledby="knowledge-add-members-title">
+          <h3 id="knowledge-add-members-title">添加账户成员</h3>
+          <form id="knowledge-member-search" role="search" novalidate>
+            <div class="knowledge-member-search-field">
+              <input id="knowledge-member-query" type="search" maxlength="128" autocomplete="off" placeholder="按用户 ID 查找" aria-label="搜索当前账户成员" aria-controls="knowledge-member-results">
+              <button id="knowledge-member-clear" class="field-clear" type="button" aria-label="清除成员检索" hidden>×</button>
+            </div>
+            <button class="secondary-button" type="submit">查找成员</button>
+          </form>
+          <ul id="knowledge-member-results" class="knowledge-member-list knowledge-member-results" role="list" aria-label="账户成员检索结果"></ul>
+          <p id="knowledge-member-search-empty" class="knowledge-member-hint" aria-live="polite" hidden></p>
+          <form id="knowledge-member-grant" class="knowledge-member-grant" novalidate hidden>
+            <span class="knowledge-member-grantee">为 <strong id="knowledge-member-selected"></strong> 授权</span>
+            <label class="knowledge-member-permission">权限
+              <select id="knowledge-member-permission"><option value="read">只读</option><option value="write">可编辑</option></select>
+            </label>
+            <button class="primary-button" type="submit">授予权限</button>
+          </form>
+        </section>
+        <p id="knowledge-member-feedback" class="form-feedback knowledge-feedback" aria-live="polite" aria-atomic="true"></p>
+      </div>
+    </dialog>
+
+    <dialog id="task-detail-dialog" class="detail-dialog task-detail-dialog" aria-labelledby="task-detail-title">
       <article>
         <div class="dialog-head">
           <div><span class="section-label">后台任务</span><h2 id="task-detail-title">任务详情</h2></div>
@@ -258,6 +712,16 @@
           <span id="task-action-status" role="status"></span>
           <button id="task-retry" class="primary-button" type="button" hidden>重新触发</button>
         </div>
+      </article>
+    </dialog>
+
+    <dialog id="billing-detail-dialog" class="detail-dialog billing-detail-dialog" closedby="any" aria-labelledby="billing-detail-title">
+      <article>
+        <form method="dialog" class="dialog-head">
+          <h1 id="billing-detail-title">操作详情</h1>
+          <button id="billing-detail-close" class="close-button" type="submit" aria-label="关闭" autofocus>×</button>
+        </form>
+        <dl id="billing-detail-fields" class="billing-detail-list"></dl>
       </article>
     </dialog>
 

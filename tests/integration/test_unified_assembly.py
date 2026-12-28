@@ -33,6 +33,22 @@ from core.models import RequestContext, RetrievedBlock, SearchMemoryResult
 from server.memory_service import MemoryService
 
 
+@pytest.fixture(autouse=True)
+def service_lifecycle(monkeypatch):
+    factory = MemoryService
+    services = []
+
+    def create(*args, **kwargs):
+        service = factory(*args, **kwargs)
+        services.append(service)
+        return service
+
+    monkeypatch.setattr(sys.modules[__name__], "MemoryService", create)
+    yield
+    for service in reversed(services):
+        service.shutdown(join_timeout=5)
+
+
 @pytest.fixture
 def sample_context():
     """Create sample RequestContext for testing."""

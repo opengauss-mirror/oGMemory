@@ -12,6 +12,8 @@ from core.errors import AccessDeniedError, NodeNotFoundError
 from core.models import (RequestContext, SeedHit, LeafHit, RetrievalConfig,
                          RetrievedBlock, SeedResult, TypedQuery)
 from core.vector_math import cosine_similarity
+from providers.graph_store.sql_graph_store import _cosine
+from providers.graph_store.memory_graph_store import MemoryGraphStore
 from retrieval.context_reader import ContextReader
 from retrieval.graph_retriever import OneHopRetriever
 from retrieval.graph_selection import cosine
@@ -117,11 +119,11 @@ def test_cosine_exact_parity_with_prior_arithmetic():
         dot = sum(x*y for x, y in zip(a, b))
         sa, sb = sum(x*x for x in a), sum(x*x for x in b)
         expected = dot/(math.sqrt(sa)*math.sqrt(sb))
-        assert cosine_similarity(a, b) == expected
+        assert _cosine(a, b) == MemoryGraphStore._cosine(a, b) == expected
         assert OneHopRetriever._cosine(a, b) == expected
         assert cosine(a, b) == dot/math.sqrt(sa*sb)
     assert cosine_similarity([0., 0.], [1., 0.]) == 0.
-    assert cosine_similarity([1.], [1., 0.]) == 0.
+    assert _cosine([1.], [1., 0.]) == 0.
     with pytest.raises(ValueError):
         cosine([1.], [1., 0.])
     with pytest.raises(ValueError):
@@ -161,8 +163,10 @@ def test_pool_reuse_is_conditional(same_dsn, dialect, backend, provider, share):
     service = MemoryService.__new__(MemoryService)
     service._init_lock = threading.RLock()
     service._vector_index = None
+    service._projection_index = None
     service._cfg = SimpleNamespace(storage_backend=backend, sql_connection_string="host=storage dbname=memory",
-                                  sql_dialect=dialect, retrieval_hybrid_enabled=False)
+                                  sql_dialect=dialect, retrieval_uses_lexical_projection=False,
+                                  retrieval_lexical_provider="none")
     service._provider_cfg = Mock(vector_db_type=provider,
         opengauss_connection_string="host=storage dbname=memory" if same_dsn else "host=other dbname=memory")
     pool = object()

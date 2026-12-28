@@ -73,14 +73,13 @@ def test_printed_deferred_command_matches_immediate_execution(tmp_path, monkeypa
 
 
 @pytest.mark.skipif(not HAS_BASH, reason="POSIX shell required")
-@pytest.mark.parametrize("llm_provider,embedding_provider,adapter", [
-    ("openai", "openai", "openai"), ("volcengine", "openai", "openai"),
-    ("volcengine", "volcengine", "volcengine"),
-    ("dashscope", "dashscope", "openai"), ("zhipu", "zhipu", "openai"),
+@pytest.mark.parametrize("provider,adapter", [
+    ("openai", "openai"), ("volcengine", "volcengine"),
+    ("dashscope", "openai"), ("zhipu", "openai"),
 ])
-def test_supported_providers_pass_actual_quickstart_validation(tmp_path, llm_provider, embedding_provider, adapter):
+def test_supported_providers_pass_actual_quickstart_validation(tmp_path, provider, adapter):
     envfile = deploy_helpers.generate_quickstart_env(
-        model_config(llm_provider), model_config(embedding_provider), output_path=tmp_path / "model.env",
+        model_config(provider), model_config(provider), output_path=tmp_path / "model.env",
     )
     values = subprocess.check_output([
         "bash", "-c", 'source "$1"; printf "%s\\n" "$EMBEDDING_PROVIDER" '
@@ -221,6 +220,7 @@ def test_documented_docker_command_consumes_all_explicit_model_settings(monkeypa
         "LLM_API_KEY": "explicit-llm-key", "LLM_BASE_URL": "https://private-llm.example.test/v1",
         "LLM_MODEL": "custom-llm", "EMBEDDING_API_KEY": "explicit-embedding-key",
         "EMBEDDING_BASE_URL": "https://private-embedding.example.test/v1", "EMBEDDING_MODEL": "custom-embedding",
+        "EMBEDDING_DIMENSION": "1024",
     }
     for key, value in values.items():
         block = block.replace("$" + key, value)

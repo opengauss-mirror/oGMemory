@@ -1,15 +1,3 @@
-/*
- * Copyright (c) 2026 Huawei Technologies Co., Ltd.
- * oGMemory is licensed under Mulan PSL v2.
- * You can use this software according to the terms and conditions of the Mulan PSL v2.
- * You may obtain a copy of Mulan PSL v2 at:
- *          http://license.coscl.org.cn/MulanPSL2
- * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
- * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
- * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
- * See the Mulan PSL v2 for more details.
- */
-
 import { randomUUID } from 'node:crypto'
 
 import { defineTool } from '@deepseek-ai/dsh-tools'
@@ -57,6 +45,8 @@ export function registerOgMemoryTools(ctx, client, config) {
     description: 'Read one exact ogmemory:// URI returned by oGMemory query results.',
     parameters: {
       uri: { type: 'string', required: true, description: 'Exact ogmemory:// URI.' },
+      owner_agent_id: { type: 'string', description: 'Pass the owner_agent_id returned with an Agent case.' },
+      owner_scope: { type: 'string', enum: ['user'], description: 'Pass the owner_scope returned with a user case.' },
       level: {
         type: 'string',
         enum: ['abstract', 'overview', 'content', 'all'],
@@ -67,6 +57,8 @@ export function registerOgMemoryTools(ctx, client, config) {
     execute: (args, exec) => client.readMemory({
       sessionId: callingSessionId(exec),
       uri: args.uri,
+      ownerAgentId: args.owner_agent_id,
+      ownerScope: args.owner_scope,
       level: args.level ?? 'all',
       maxChars: Math.max(1, Math.min(50_000, args.max_chars ?? 12_000)),
     }),

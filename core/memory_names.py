@@ -1,19 +1,20 @@
-# Copyright (c) 2026 Huawei Technologies Co., Ltd.
-# oGMemory is licensed under Mulan PSL v2.
-# You can use this software according to the terms and conditions of the Mulan PSL v2.
-# You may obtain a copy of Mulan PSL v2 at:
-#          http://license.coscl.org.cn/MulanPSL2
-# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
-# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
-# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
-# See the Mulan PSL v2 for more details.
-
 """Shared memory-name formatting and validation."""
 
 import re
 import unicodedata
 
 from core.candidate_dedup import case_draft_signature, event_draft_signature
+
+
+AGFS_SEARCH_DIRECTORY_PATTERN = (
+    r"^ctx://[^/]+/(?:resources|sessions/[^/]+/history|[^/]+/[^/]+/"
+    r"(?:memories(?:/(?!profile/?$)[^/]+)?|skills(?:/(?:generated|imported))?))/?$"
+)
+_AGFS_SEARCH_DIRECTORY = re.compile(AGFS_SEARCH_DIRECTORY_PATTERN)
+
+
+def is_agfs_search_directory(uri: str) -> bool:
+    return _AGFS_SEARCH_DIRECTORY.fullmatch(uri) is not None
 
 
 def memory_directory(uri: str) -> str:
@@ -48,6 +49,16 @@ def candidate_identity_key(candidate) -> tuple[str, str, str, str, str]:
 def canonical_object_name(value: str) -> str:
     """Normalize a subject label while retaining its identifying symbols."""
     return " ".join(unicodedata.normalize("NFKC", value).casefold().split())
+
+
+def merge_name_aliases(current: dict, source: dict) -> dict[str, list[str]]:
+    merged = {}
+    for name in ("routing_key", "object_name"):
+        field = f"{name}_aliases"
+        aliases = (*current.get(field, ()), *source.get(field, ()), source.get(name))
+        if distinct := list(dict.fromkeys(alias for alias in aliases if alias and alias != current.get(name))):
+            merged[field] = distinct
+    return merged
 
 
 def canonical_scope(value: str) -> str:

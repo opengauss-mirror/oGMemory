@@ -117,7 +117,7 @@ def test_buffered_source_observes_live_extraction_and_completion(native_agfs, mo
     writer._pipeline.extract.side_effect = extract
     first = {"sessionId": ctx.session_id, "clientRequestId": "source-a", "wait": True,
              "messages": [{"id": "msg-one", "role": "user", "content": "I repaired the receiver."}]}
-    second = {"sessionId": ctx.session_id, "clientRequestId": "source-b", "forceExtract": True,
+    second = {"sessionId": ctx.session_id, "clientRequestId": "source-b", "forceExtract": True, "wait": True,
               "messages": [{"id": "msg-two", "role": "user", "content": "I replaced its antenna."}]}
     path = f"/api/v1/sessions/{ctx.session_id}/write-requests/source-a"
     try:

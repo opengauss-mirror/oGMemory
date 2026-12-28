@@ -36,6 +36,7 @@ def test_completed_migration_does_not_scan_rows(index):
 def test_migration_rolls_back_marker_on_failure(index):
     vi, conn, cur = index
     cur.fetchone.return_value = None
+    cur.fetchall.return_value = [("acme",)]
     def execute(sql, *args):
         if sql.strip().startswith('UPDATE'):
             raise RuntimeError('interrupted')

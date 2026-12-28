@@ -1,13 +1,3 @@
-# Copyright (c) 2026 Huawei Technologies Co., Ltd.
-# oGMemory is licensed under Mulan PSL v2.
-# You can use this software according to the terms and conditions of the Mulan PSL v2.
-# You may obtain a copy of Mulan PSL v2 at:
-#          http://license.coscl.org.cn/MulanPSL2
-# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
-# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
-# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
-# See the Mulan PSL v2 for more details.
-
 """Durable source retries with bounded model calls and source-only completion.
 
 Storage discovery and authenticated session visits wake saved tasks. SQL session
@@ -17,22 +7,29 @@ fences serialize claims, preserving accepted candidates and write receipts.
 import logging
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from copy import deepcopy
 from functools import wraps
 from queue import Empty, Queue
+from uuid import uuid4
 
+from billing.models import QuotaExceededError
 from commit.outbox_scope import capture_outbox_events
 from core.errors import LLMTransientError, MemoryCardFormatError
+from core.operation_deadline import operation_deadline
 from core.write_contract import error_fields
 from fs.sql_adapter.session_mutation import SessionMutationBusyError
+from providers.token_tracker import request_usage_scope
+from providers.unified_config import DEFAULT_AGENT_TURN_WORKERS
+from service.agent_turn_scheduler import AgentTurnQueue
 from service.extraction_checkpoint import (
     EXTENSION_KEY,
     ExtractionBatchJournal,
     RecoveryNeedsConfirmationError,
     recovery_owner,
 )
+from service.extraction_recovery_discovery import AGENT_TURN_TASK, has_schedulable_retry_status
 
 logger = logging.getLogger(__name__)
 _running = ContextVar("extraction_retry_running", default=None)
@@ -41,6 +38,13 @@ _source_only_reason = ContextVar("extraction_source_only_reason", default="")
 MAX_ATTEMPTS = 2
 MAX_TRANSIENT_ATTEMPTS = 3
 ATTEMPT_SECONDS = 1200
+AGENT_LEASE_SECONDS = 30
+QUOTA_RETRY_SECONDS = 30
+
+
+def _quota_pause_detail(exc: QuotaExceededError, request_id: str) -> dict:
+    detail = error_fields(exc, request_id)["error_detail"]
+    return {**detail, "code": exc.error_code, "component": "billing", "retry_action": "poll"}
 
 
 def is_frozen_source_retry(ctx, batch):
@@ -102,21 +106,28 @@ def retry_failed_source(function):
 class ExtractionRetryWorker:
     def __init__(self, service):
         self.service = service
+        config = getattr(service, "_cfg", None)
+        self._agent_workers = getattr(config, "agent_turn_workers", DEFAULT_AGENT_TURN_WORKERS)
+        self._agent_owner = getattr(config, "agent_turn_scheduler_owner", True)
         self._queue = Queue()
-        self._lock = threading.Lock()
+        self._condition = threading.Condition()
         self._queued = set()
+        self._agent_queue = AgentTurnQueue()
         self._thread = None
+        self._legacy_thread = None
+        self._agent_threads = set()
         self._stop = threading.Event()
         self._discover = None
         self._discovery_interval = 5
         self._next_discovery = 0
 
     def start_discovery(self, discover, interval=5):
-        self._discover = discover
-        self._discovery_interval = interval
-        self._next_discovery = 0
-        with self._lock:
+        with self._condition:
+            self._discover = discover
+            self._discovery_interval = interval
+            self._next_discovery = 0
             self._start_thread()
+            self._condition.notify()
 
     def _start_thread(self):
         if not self._stop.is_set() and (self._thread is None or not self._thread.is_alive()):
@@ -192,16 +203,35 @@ class ExtractionRetryWorker:
             **(error_fields(error, journal.batch["client_request_id"]) if error else {}),
         }, wake=wake)
 
+    def wake_pending_agent_turn(self, ctx, ready_at_ms=None):
+        self.wake(ctx, {"id": AGENT_TURN_TASK, "status": "queued", "ready_at_ms": ready_at_ms})
+
     def wake(self, ctx, task):
-        if task.get("status") not in {"queued", "running", "failed"} or self._stop.is_set():
+        if not has_schedulable_retry_status(task):
             return
-        identity = (*recovery_owner(ctx).values(), task["id"])
-        with self._lock:
-            if identity in self._queued:
+        archive_id = AGENT_TURN_TASK if task.get("agent_async") else task["id"]
+        with self._condition:
+            if self._stop.is_set():
                 return
-            self._queued.add(identity)
-            self._queue.put((identity, ctx, task["id"]))
+            if archive_id == AGENT_TURN_TASK:
+                if not self._agent_owner:
+                    return
+                wall_time = time.time()
+                now = time.monotonic()
+                due_at = now + max(0, (task.get("next_attempt_at") or 0) - wall_time)
+                ready_at_ms = task.get("ready_at_ms")
+                self._agent_queue.wake(
+                    ctx, ready_at_ms if ready_at_ms is not None else int(wall_time * 1000), due_at, now,
+                    pending=ready_at_ms is not None and not task.get("agent_async"),
+                )
+            else:
+                identity = (*recovery_owner(ctx).values(), archive_id)
+                if identity in self._queued:
+                    return
+                self._queued.add(identity)
+                self._queue.put((identity, ctx, archive_id))
             self._start_thread()
+            self._condition.notify()
 
     def _run(self):
         while not self._stop.is_set():
@@ -212,34 +242,197 @@ class ExtractionRetryWorker:
                         self.wake(ctx, task)
                 except Exception:
                     logger.exception("Extraction retry discovery failed")
-            try:
-                identity, ctx, archive_id = self._queue.get(timeout=.2)
-            except Empty:
-                continue
-            requeued = False
-            try:
-                delay = self.run_once(ctx, archive_id)
-                if delay is not None and not self._stop.is_set():
-                    # Yield to other sources between attempts instead of holding
-                    # the single worker through this source's whole retry budget.
+            with self._condition:
+                if self._stop.is_set():
+                    break
+                if self._legacy_thread is None:
+                    try:
+                        legacy = self._queue.get_nowait()
+                    except Empty:
+                        pass
+                    else:
+                        self._legacy_thread = threading.Thread(
+                            target=self._run_legacy_item, args=legacy, daemon=True,
+                            name="extraction-retry-attempt",
+                        )
+                        self._legacy_thread.start()
+                deadlines = [self._next_discovery] if self._discover is not None else []
+                if len(self._agent_threads) < self._agent_workers:
+                    turn = self._agent_queue.pop(time.monotonic())
+                    if turn is not None:
+                        thread = threading.Thread(target=self._run_agent_item, args=(turn,), daemon=True,
+                                                  name="agent-extraction")
+                        self._agent_threads.add(thread)
+                        thread.start()
+                        continue
+                    due_at = self._agent_queue.next_deadline()
+                    if due_at is not None:
+                        deadlines.append(due_at)
+                timeout = max(0, min(deadlines) - time.monotonic()) if deadlines else None
+                self._condition.wait(timeout=timeout)
+
+    def _run_agent_item(self, turn):
+        delay = None
+        try:
+            if not self._stop.is_set():
+                delay = self.run_once(turn.ctx, AGENT_TURN_TASK)
+        except Exception:
+            logger.exception("Extraction retry worker stopped an Agent turn")
+        finally:
+            with self._condition:
+                self._agent_queue.finish(turn, delay, time.monotonic(), int(time.time() * 1000))
+                self._agent_threads.discard(threading.current_thread())
+                self._condition.notify()
+
+    def _run_legacy_item(self, identity, ctx, archive_id):
+        requeued = False
+        try:
+            delay = self.run_once(ctx, archive_id)
+            if delay is not None and not self._stop.is_set():
+                self._stop.wait(min(delay, .2))
+                if not self._stop.is_set():
                     self._queue.put((identity, ctx, archive_id))
                     requeued = True
-                    self._stop.wait(min(delay, .2))
-                    continue
-            except Exception:
-                # Durable queued/running record remains visible for authenticated
-                # recovery; do not turn storage/fencing failures into success.
-                logger.exception("Extraction retry worker stopped a source task")
-            finally:
+        except Exception:
+            logger.exception("Extraction retry worker stopped a source task")
+        finally:
+            with self._condition:
                 if not requeued:
-                    with self._lock:
-                        self._queued.discard(identity)
+                    self._queued.discard(identity)
                 self._queue.task_done()
+                self._legacy_thread = None
+                self._condition.notify()
+
+    def _run_agent_turn(self, ctx):
+        service = self.service
+        token = uuid4().hex
+        with service._session_mutation_scope(ctx):
+            journal, delay = service._agent_turn_journal(ctx)
+            if journal is None:
+                return delay
+            task = deepcopy(journal.batch.get("retry_task", {}))
+            if task.get("status") == "needs_confirmation":
+                return None
+            now = time.time()
+            delay = max(task.get("lease_until", 0), task.get("next_attempt_at", 0)) - now
+            if delay > 0:
+                return delay
+            initial = "attempts" not in task
+            source_only = (task.get("source_only") or task.get("attempts", 0) >= MAX_ATTEMPTS
+                           or task.get("transient_attempts", 0) >= MAX_TRANSIENT_ATTEMPTS)
+            task.update(id=journal.batch["archive_id"], status="running", lease_token=token, agent_async=True,
+                        lease_until=now + AGENT_LEASE_SECONDS,
+                        attempts=task.get("attempts", 0) + int(not initial and not source_only))
+            journal.mutate(lambda batch: batch.update(retry_task=task))
+            archive_id = task["id"]
+            request_id = journal.batch["client_request_id"]
+            ready_at_ms = journal.batch.get("ready_at_ms")
+            pinned = journal.manager.begin_managed_operation(ctx.session_id, ctx, create=False)
+
+        started_ms = int(time.time() * 1000)
+        started = time.monotonic()
+        ready_wait_ms = started_ms - ready_at_ms if ready_at_ms is not None and started_ms >= ready_at_ms else None
+        logger.info(
+            "Agent turn started session_id=%s request_id=%s archive_id=%s ready_at_ms=%s "
+            "started_at_ms=%d ready_wait_ms=%s attempt=%d",
+            ctx.session_id, request_id, archive_id, ready_at_ms, started_ms, ready_wait_ms, task["attempts"],
+        )
+        @contextmanager
+        def _lease_scope():
+            with service._session_mutation_scope(ctx):
+                current = journal.batch.get("retry_task", {})
+                if current.get("lease_token") != token or current.get("lease_until", 0) <= time.time():
+                    raise SessionMutationBusyError("agent extraction lease is no longer owned")
+                yield
+
+        @contextmanager
+        def publication_scope():
+            with journal.acquire_publication_scope(_lease_scope, lease_token=token, stop_event=self._stop):
+                yield
+
+        publication_scope._retries_settled_agfs_lock = True
+
+        done = threading.Event()
+
+        def renew():
+            while not done.wait(AGENT_LEASE_SECONDS / 3):
+                try:
+                    with _lease_scope():
+                        def extend(batch):
+                            batch["retry_task"]["lease_until"] = time.time() + AGENT_LEASE_SECONDS
+                        journal.mutate(extend, capture_events=False)
+                except Exception:
+                    logger.debug("Unable to renew agent extraction lease", exc_info=True)
+
+        heartbeat = threading.Thread(target=renew, name="agent-extraction-lease", daemon=True)
+        heartbeat.start()
+        journal.publication_scope = publication_scope
+        feedback = _format_feedback.set(task.get("format_error", ""))
+        try:
+            recovery = (source_only_recovery(ctx, archive_id, task.get("last_error") or "extraction retries exhausted")
+                        if source_only else nullcontext())
+            with request_usage_scope(ctx), operation_deadline(ATTEMPT_SECONDS), recovery:
+                next_ready_at_ms = service._process_agent_turn(ctx, journal, publication_scope)
+        except Exception as exc:
+            journal.publication_scope = nullcontext
+            with service._session_mutation_scope(ctx):
+                current = journal.batch.get("retry_task", {})
+                if current.get("lease_token") != token or current.get("lease_until", 0) <= time.time():
+                    return 1
+                transient = isinstance(exc, LLMTransientError)
+                session_busy = isinstance(exc, SessionMutationBusyError)
+                quota_paused = isinstance(exc, QuotaExceededError)
+                if transient or session_busy or quota_paused:
+                    task["attempts"] -= int(not initial and not source_only)
+                if transient:
+                    task["transient_attempts"] = task.get("transient_attempts", 0) + 1
+                if isinstance(exc, MemoryCardFormatError):
+                    task["format_error"] = str(exc)[:1000]
+                blocked = isinstance(exc, RecoveryNeedsConfirmationError) or (
+                    source_only and not (session_busy or quota_paused))
+                if quota_paused:
+                    delay = QUOTA_RETRY_SECONDS
+                elif transient:
+                    delay = min(10 * 2 ** (task["transient_attempts"] - 1), 60)
+                else:
+                    delay = 1 if session_busy else 2
+                detail = (_quota_pause_detail(exc, request_id) if quota_paused
+                          else error_fields(exc, request_id)["error_detail"])
+                task.update(status="needs_confirmation" if blocked else "queued",
+                            source_only=bool(source_only), last_error=str(exc)[:1000],
+                            error_detail=detail,
+                            next_attempt_at=time.time() + delay)
+                task.pop("lease_token", None)
+                task.pop("lease_until", None)
+                journal.mutate(lambda batch: batch.update(retry_task=task))
+            logger.warning(
+                "Agent turn attempt ended session_id=%s request_id=%s archive_id=%s status=%s "
+                "duration_ms=%.3f: %s",
+                ctx.session_id, request_id, archive_id, task["status"], (time.monotonic() - started) * 1000, exc,
+            )
+            return None if blocked else delay
+        finally:
+            _format_feedback.reset(feedback)
+            done.set()
+            heartbeat.join()
+            if pinned is not None:
+                pinned.end_operation()
+
+        logger.info(
+            "Agent turn published session_id=%s request_id=%s archive_id=%s finished_at_ms=%d duration_ms=%.3f",
+            ctx.session_id, request_id, archive_id, int(time.time() * 1000), (time.monotonic() - started) * 1000,
+        )
+        service._wake_agent_projection(ctx.account_id)
+        if next_ready_at_ms is not None:
+            self.wake_pending_agent_turn(ctx, next_ready_at_ms)
+        return 0
 
     @capture_outbox_events
     def run_once(self, ctx, archive_id):
         """One fenced attempt; return backoff seconds or None for a terminal task."""
         try:
+            if archive_id == AGENT_TURN_TASK:
+                return self._run_agent_turn(ctx)
             delay, attempted = self._run_fenced(ctx, archive_id)
         except SessionMutationBusyError:
             return 1
@@ -252,13 +445,13 @@ class ExtractionRetryWorker:
     def _run_fenced(self, ctx, archive_id):
         with self.service._session_mutation_scope(ctx):
             journal = self._journal(ctx, archive_id)
-            if journal is None:
+            if journal is None or journal.batch.get("agent_async"):
                 return None, False
             if not journal.batch.get("retry_task"):
                 self.register_pending_source(ctx, journal, wake=False)
             with journal.buffer.session_state_save_lock:
                 task = deepcopy(journal.batch.get("retry_task", {}))
-                if task.get("status") not in {"queued", "running", "failed"}:
+                if not has_schedulable_retry_status(task):
                     return None, False
                 delay = task.get("next_attempt_at", 0) - time.time()
                 if delay > 0:
@@ -286,6 +479,13 @@ class ExtractionRetryWorker:
                         ctx, archive_id, task.get("last_error") or "extraction retries exhausted")
                 else:
                     result = self.service.after_turn(params)
+            except QuotaExceededError as exc:
+                task.update(status="queued", attempts=task["attempts"] - int(not source_only),
+                            last_error=str(exc)[:1000],
+                            error_detail=_quota_pause_detail(exc, params["clientRequestId"]),
+                            next_attempt_at=time.time() + QUOTA_RETRY_SECONDS)
+                journal.mutate(lambda batch: batch.update(retry_task=task))
+                return QUOTA_RETRY_SECONDS, False
             finally:
                 _format_feedback.reset(feedback_token)
                 _running.reset(token)
@@ -325,5 +525,17 @@ class ExtractionRetryWorker:
 
     def close(self, timeout=1):
         self._stop.set()
+        deadline = time.monotonic() + timeout
+        with self._condition:
+            self._condition.notify_all()
         if self._thread is not None and self._thread is not threading.current_thread():
             self._thread.join(timeout)
+        with self._condition:
+            threads = list(self._agent_threads)
+            if self._legacy_thread is not None:
+                threads.append(self._legacy_thread)
+        for thread in threads:
+            if thread is not threading.current_thread():
+                thread.join(max(0, deadline - time.monotonic()))
+        return (self._thread is None or not self._thread.is_alive()) and not any(
+            thread.is_alive() for thread in threads)

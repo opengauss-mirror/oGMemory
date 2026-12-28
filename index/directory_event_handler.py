@@ -1,13 +1,3 @@
-# Copyright (c) 2026 Huawei Technologies Co., Ltd.
-# oGMemory is licensed under Mulan PSL v2.
-# You can use this software according to the terms and conditions of the Mulan PSL v2.
-# You may obtain a copy of Mulan PSL v2 at:
-#          http://license.coscl.org.cn/MulanPSL2
-# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
-# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
-# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
-# See the Mulan PSL v2 for more details.
-
 """Directory Event Handler: Process UPSERT_DIRECTORY events with DAG execution.
 
 Implements DAG execution for directory summaries:
@@ -23,17 +13,20 @@ This ensures summaries are generated bottom-up:
 
 import asyncio
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
+from core.errors import NodeNotFoundError
 from core.interfaces import LLM, ContextFS, Embedder, VectorIndex
 from core.models import ContextNode, IndexRecord, OutboxEvent, RequestContext
 from index.directory_summarizer import (
+    DEFAULT_MAX_DIRECTORY_CHILDREN,
     ChildSummary,
     DirectorySummarizer,
-    DirectorySummary,
     is_directory_uri,
 )
-from index.index_record_builder import build_single_record
+from index.index_record_builder import build_directory_index_records
+from index.vector_projection import VectorProjection
+from service.evidence_directory import publication_guard, source_refs, summary_source_refs
 
 logger = logging.getLogger(__name__)
 
@@ -97,9 +90,9 @@ class DirectoryEventHandler:
         self,
         fs: ContextFS,
         llm: LLM,
-        embedder: Embedder,
-        vector_index: VectorIndex,
-        max_children: int = 50,
+        embedder: Embedder | None,
+        vector_index: VectorIndex | None,
+        max_children: int = DEFAULT_MAX_DIRECTORY_CHILDREN,
         max_concurrent_llm: int = 10,
         dag_timeout_seconds: float = 300.0,
     ):
@@ -116,8 +109,11 @@ class DirectoryEventHandler:
         """
         self._fs = fs
         self._llm = llm
-        self._embedder = embedder
-        self._vector_index = vector_index
+        self._projection = (
+            VectorProjection(vector_index, embedder)
+            if vector_index is not None
+            else None
+        )
         self._max_children = max_children
         self._max_concurrent_llm = max_concurrent_llm
         self._dag_timeout_seconds = dag_timeout_seconds
@@ -148,7 +144,7 @@ class DirectoryEventHandler:
             )
 
         try:
-            result = asyncio.run(self._run_dag(root_uri, ctx))
+            result = asyncio.run(self._run_dag(root_uri, ctx, event.payload.get("evidence_rebuild_directories", ())))
             return result
         except Exception as e:
             logger.error("Failed to process directory event %s: %s", root_uri, e, exc_info=True)
@@ -163,9 +159,11 @@ class DirectoryEventHandler:
         self,
         root_uri: str,
         ctx: RequestContext,
+        rebuild_directories=(),
     ) -> DirectoryEventResult:
         """Run DAG execution asynchronously."""
         self._nodes: dict[str, DirNode] = {}
+        self._rebuild_directories = rebuild_directories
         self._parent_map: dict[str, str | None] = {}
         self._root_done: asyncio.Event | None = None
         self._stats = DagStats()
@@ -231,13 +229,19 @@ class DirectoryEventHandler:
                 for child_uri in self._fs.list_children(dir_uri, ctx)
                 if not self._same_uri(child_uri, dir_uri)
             ]
+            # Cleanup knows affected ancestors even when a storage adapter lists
+            # category nodes without a trailing slash (or omits directory rows).
+            rebuilt_children = {uri for uri in self._rebuild_directories
+                                if uri.rstrip("/").rsplit("/", 1)[0] == dir_uri.rstrip("/")}
+            children = [uri for uri in children if uri.rstrip("/") + "/" not in rebuilt_children]
+            children.extend(sorted(rebuilt_children))
 
             if len(children) > self._max_children:
                 logger.warning(
                     "Directory %s has %d children, limiting to %d",
                     dir_uri, len(children), self._max_children
                 )
-                children = children[:self._max_children]
+            children = self._summarizer.select_child_uris(children)
 
             children_dirs: list[str] = []
             file_children: list[str] = []
@@ -363,7 +367,7 @@ class DirectoryEventHandler:
         for file_uri in node.file_children:
             try:
                 file_node = self._fs.read_node(file_uri, ctx)
-                if file_node and file_node.abstract:
+                if file_node and file_node.abstract and not file_node.metadata.get("indexing_disabled"):
                     summaries.append(ChildSummary(
                         uri=file_uri,
                         name=file_uri.split("/")[-1],
@@ -371,6 +375,7 @@ class DirectoryEventHandler:
                         category=file_node.category or "unknown",
                         is_directory=False,
                         has_abstract=True,
+                        source_refs=summary_source_refs(self._fs, file_node, ctx),
                     ))
             except Exception as e:
                 logger.warning("Failed to read file %s: %s", file_uri, e)
@@ -410,14 +415,11 @@ class DirectoryEventHandler:
         children_summaries = self._collect_children_summaries(node)
 
         all_summaries = file_summaries + children_summaries
-        valid_summaries = [s for s in all_summaries if s.has_abstract]
 
         try:
             async with self._llm_sem:
-                summary = await asyncio.to_thread(
-                    self._generate_summary_with_fallback,
-                    dir_uri,
-                    valid_summaries,
+                summary, metadata = await asyncio.to_thread(
+                    self._summarizer.summarize_children, dir_uri, all_summaries
                 )
 
             owner_space = self._extract_owner_space_from_uri(dir_uri, ctx)
@@ -431,18 +433,15 @@ class DirectoryEventHandler:
                 abstract=summary.abstract,
                 overview=summary.overview,
                 content="",
-                metadata={
-                    "node_type": "directory",
-                    "child_count": summary.child_count,
-                    "categories": summary.categories,
-                },
+                metadata=metadata,
             )
 
-            await asyncio.to_thread(self._fs.write_node, dir_node, ctx)
+            dir_node = await asyncio.to_thread(self._publish_directory, dir_node, ctx)
             self._stats.written_dir_uris.append(dir_uri)
             logger.info("Generated summary for directory %s", dir_uri)
 
-            await self._vectorize_directory(dir_uri, dir_node, summary, ctx)
+            if self._projection is not None:
+                await self._index_directory(dir_node, ctx)
 
             self._stats.completed_dirs += 1
             self._stats.pending_dirs = max(0, self._stats.pending_dirs - 1)
@@ -451,9 +450,10 @@ class DirectoryEventHandler:
                 uri=dir_uri,
                 name=dir_uri.rstrip("/").split("/")[-1],
                 abstract=summary.abstract,
-                category="directory",
+                category=dir_node.category,
                 is_directory=True,
-                has_abstract=True,
+                has_abstract=bool(summary.abstract),
+                source_refs=source_refs(dir_node),
             )
 
         except Exception as e:
@@ -469,6 +469,26 @@ class DirectoryEventHandler:
             return
 
         await self._on_child_done(parent_uri, dir_uri, child_summary, ctx)
+
+    def _publish_directory(self, node, ctx):
+        with publication_guard(self._fs, node, ctx):
+            if callable(getattr(type(self._fs), "memory_identity_lock", None)):
+                try:
+                    current = self._fs.read_node(node.uri, ctx)
+                except NodeNotFoundError:
+                    current = None
+                if current is not None:
+                    metadata = {**node.metadata, "_expected_version": current.metadata.get("version", 0)}
+                    existing_created = current.metadata.get("created_at") or current.metadata.get("_storage_created_at")
+                    if existing_created and not metadata.get("created_at"):
+                        metadata["created_at"] = existing_created
+                    node = replace(node, metadata=metadata)
+            self._fs.write_node(node, ctx)
+            return self._fs.read_node(node.uri, ctx) if (self._projection is not None or source_refs(node)) else node
+
+    def _publish_vectors(self, node, records, ctx):
+        with publication_guard(self._fs, node, ctx, revision=node.metadata.get("version") if source_refs(node) else None):
+            self._projection.upsert(records)
 
     def _extract_owner_space_from_uri(self, uri: str, ctx: RequestContext) -> str:
         """Extract owner_space from URI.
@@ -493,131 +513,22 @@ class DirectoryEventHandler:
 
         return ctx.user_space_name()
 
-    def _generate_summary_with_fallback(
+    async def _index_directory(
         self,
-        dir_uri: str,
-        child_summaries: list[ChildSummary],
-    ) -> DirectorySummary:
-        """Generate summary with fallback when LLM fails.
-
-        Reuses DirectorySummarizer's fallback methods for consistency.
-
-        Args:
-            dir_uri: Directory URI
-            child_summaries: List of child summaries
-
-        Returns:
-            DirectorySummary (from LLM or fallback)
-        """
-        if not child_summaries:
-            return DirectorySummary(
-                abstract="空目录",
-                overview="",
-                child_count=0,
-                categories=[],
-            )
-
-        summaries_dict = [
-            {
-                "uri": s.uri,
-                "abstract": s.abstract,
-                "category": s.category,
-            }
-            for s in child_summaries
-        ]
-
-        try:
-            summary = self._summarizer._generate_summary(dir_uri, summaries_dict)
-            return summary
-        except Exception as e:
-            logger.warning("LLM failed for %s, using fallback: %s", dir_uri, e)
-            abstract = self._summarizer._fallback_abstract(summaries_dict)
-            overview = self._summarizer._fallback_overview(summaries_dict)
-            categories = list(set(s.category for s in child_summaries))
-            return DirectorySummary(
-                abstract=abstract[:200],
-                overview=overview,
-                child_count=len(child_summaries),
-                categories=categories,
-            )
-
-    async def _vectorize_directory(
-        self,
-        dir_uri: str,
         dir_node: ContextNode,
-        summary: DirectorySummary,
         ctx: RequestContext,
     ) -> None:
-        """Vectorize directory summary and upsert to index."""
-        owner_space = dir_node.owner_space
-        records: list[IndexRecord] = []
-
-        l0_record = build_single_record(
-            uri=dir_uri,
-            level=0,
-            text=summary.abstract,
-            account_id=ctx.account_id,
-            owner_space=owner_space,
-            category=dir_node.category,
-            context_type=dir_node.context_type,
-        )
-
-        new_metadata = dict(l0_record.metadata)
-        new_metadata["node_type"] = "directory"
-        new_metadata["parent_uri"] = dir_node.parent_uri
-        new_metadata["child_count"] = summary.child_count
-        new_metadata["categories"] = summary.categories
-        l0_record = IndexRecord(
-            id=l0_record.id,
-            uri=l0_record.uri,
-            level=l0_record.level,
-            text=l0_record.text,
-            filters=l0_record.filters,
-            metadata=new_metadata,
-        )
-        records.append(l0_record)
-
-        if summary.overview:
-            l1_record = build_single_record(
-                uri=dir_uri,
-                level=1,
-                text=summary.overview,
-                account_id=ctx.account_id,
-                owner_space=owner_space,
-                category=dir_node.category,
-                context_type=dir_node.context_type,
-            )
-
-            new_metadata = dict(l1_record.metadata)
-            new_metadata["node_type"] = "directory"
-            new_metadata["parent_uri"] = dir_node.parent_uri
-            new_metadata["child_count"] = summary.child_count
-            l1_record = IndexRecord(
-                id=l1_record.id,
-                uri=l1_record.uri,
-                level=l1_record.level,
-                text=l1_record.text,
-                filters=l1_record.filters,
-                metadata=new_metadata,
-            )
-            records.append(l1_record)
-
-        texts = [r.text for r in records]
-        embeddings = await asyncio.to_thread(self._embedder.embed_texts, texts)
-
-        augmented_records = []
-        for record, embedding in zip(records, embeddings):
-            new_metadata = dict(record.metadata)
-            new_metadata["_embedding"] = embedding
-            augmented_records.append(IndexRecord(
-                id=record.id,
-                uri=record.uri,
-                level=record.level,
-                text=record.text,
-                filters=record.filters,
-                metadata=new_metadata,
-            ))
-
-        await asyncio.to_thread(self._vector_index.upsert, augmented_records)
-        self._stats.record_ids.extend(r.id for r in augmented_records)
-        logger.info("Vectorized directory %s with %d records", dir_uri, len(records))
+        """Project the directory summary into the configured indexes."""
+        projection = self._projection
+        assert projection is not None
+        records = build_directory_index_records(dir_node, ctx.account_id)
+        if projection.has_embeddings:
+            embeddings = await asyncio.to_thread(projection.embed, records)
+            records = [
+                IndexRecord(record.id, record.uri, record.level, record.text, record.filters,
+                            {**record.metadata, "_embedding": embedding})
+                for record, embedding in zip(records, embeddings)
+            ]
+        await asyncio.to_thread(self._publish_vectors, dir_node, records, ctx)
+        self._stats.record_ids.extend(record.id for record in records)
+        logger.info("Indexed directory %s with %d records", dir_node.uri, len(records))

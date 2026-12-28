@@ -1,15 +1,3 @@
-/*
- * Copyright (c) 2026 Huawei Technologies Co., Ltd.
- * oGMemory is licensed under Mulan PSL v2.
- * You can use this software according to the terms and conditions of the Mulan PSL v2.
- * You may obtain a copy of Mulan PSL v2 at:
- *          http://license.coscl.org.cn/MulanPSL2
- * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
- * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
- * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
- * See the Mulan PSL v2 for more details.
- */
-
 export class OgMemoryHttpError extends Error {
   constructor(message, { status, retryable = false } = {}) {
     super(message)
@@ -101,13 +89,15 @@ export class OgMemoryClient {
     }, { timeoutMs: this.config.toolTimeoutMs })
   }
 
-  readMemory({ sessionId, uri, level, maxChars }) {
+  readMemory({ sessionId, uri, level, maxChars, ownerAgentId, ownerScope }) {
     return this.request('/api/v1/memories/read', {
       ...this.identity(),
       sessionId,
       uri,
       level,
       max_chars: maxChars,
+      owner_agent_id: ownerAgentId,
+      owner_scope: ownerScope,
     }, { timeoutMs: this.config.toolTimeoutMs })
   }
 
@@ -162,8 +152,17 @@ export class OgMemoryClient {
       'X-Agent-ID': this.config.agentId,
     }
     if (this.config.apiKeyEnv) {
-      const resolved = await this.ctx.credentials.resolve(this.config.apiKeyEnv)
-      if (resolved?.value) headers['X-API-Key'] = resolved.value
+      const ref = this.config.apiKeyEnv
+      const credentials = this.ctx.get ? this.ctx.get('credentials') : this.ctx.credentials
+      let key
+      if (credentials) {
+        key = (await credentials.resolve(ref))?.value
+      } else {
+        // Headless DSH can omit the credential store and supply its launch environment.
+        const launch = this.ctx.get?.('launchEnvironment')
+        key = launch ? launch.get(ref)?.value : process.env[ref]
+      }
+      if (key) headers['X-API-Key'] = key
     }
 
     const timeoutSignal = AbortSignal.timeout(timeoutMs)

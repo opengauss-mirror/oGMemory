@@ -1,13 +1,3 @@
-# Copyright (c) 2026 Huawei Technologies Co., Ltd.
-# oGMemory is licensed under Mulan PSL v2.
-# You can use this software according to the terms and conditions of the Mulan PSL v2.
-# You may obtain a copy of Mulan PSL v2 at:
-#          http://license.coscl.org.cn/MulanPSL2
-# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
-# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
-# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
-# See the Mulan PSL v2 for more details.
-
 """Authentication and RequestContext construction for V1."""
 
 from __future__ import annotations
@@ -17,6 +7,13 @@ from uuid import uuid4
 
 from core.models import RequestContext, Role
 from server.api_keys import APIKeyManager
+from service.admin_directory import (
+    list_account_agents,
+    list_account_users,
+    registered_agent_owners,
+    registered_user_ids,
+    require_admin_account,
+)
 
 
 @dataclass(frozen=True)
@@ -24,6 +21,8 @@ class ResolvedIdentity:
     role: Role
     account_id: str | None = None
     user_id: str | None = None
+    registered_user: bool = False
+    user_created_at: str | None = None
 
 
 class AuthenticationError(Exception):
@@ -42,19 +41,14 @@ def build_admin_target_context(service, actor, *, account_id, user_id, agent_id=
     """Resolve a registered user/agent within the actor's administrative scope."""
     if not user_id:
         raise ValueError("userId is required")
-    if Role(actor.role) != Role.ROOT and account_id != actor.account_id:
-        raise AuthorizationError("account access denied")
+    require_admin_account(actor, account_id, error_type=AuthorizationError)
     admin = service.get_tenant_admin_service()
-    users = admin.list_users(actor, account_id).get("users", [])
-    if user_id not in {str(user["user_id"]) for user in users}:
+    users = list_account_users(admin, actor, account_id)
+    if user_id not in registered_user_ids(users):
         raise FileNotFoundError("user not found")
     if agent_id:
-        agents = admin.list_agents(actor, account_id).get("agents", [])
-        owned_agents = {
-            str(agent["agent_id"])
-            for agent in agents
-            if str(agent.get("owner_user_id") or "") == user_id
-        }
+        agents = list_account_agents(admin, actor, account_id)
+        owned_agents = {identifier for _, identifier in registered_agent_owners({user_id}, agents)}
         if agent_id not in owned_agents:
             raise FileNotFoundError("agent not found under user")
     visible = [f"user:{user_id}"]
@@ -69,6 +63,12 @@ def build_admin_target_context(service, actor, *, account_id, user_id, agent_id=
         role=actor.role,
         visible_owner_spaces=tuple(visible),
     )
+
+
+def matches_root_key(cfg, api_key):
+    import hmac
+    return bool(cfg.role_control_enabled and cfg.root_api_key and api_key and
+                hmac.compare_digest(cfg.root_api_key.encode(), api_key.encode()))
 
 
 class AuthService:
@@ -94,21 +94,28 @@ class AuthService:
                 existing.add(account_id)
 
     def role_control_active(self) -> bool:
-        has_privileged = bool(self._cfg.root_api_key or self._cfg.admin_api_keys)
-        return bool(self._cfg.role_control_enabled and has_privileged)
+        return bool(self._cfg.role_control_enabled)
 
-    def resolve_identity(self, headers: dict | None) -> ResolvedIdentity | None:
+    def resolve_identity(
+        self, headers: dict | None, *, include_user_generation: bool = False,
+        allow_inactive_account: bool = False,
+    ) -> ResolvedIdentity | None:
         if not self.role_control_active():
             return None
         headers = {str(k).lower(): v for k, v in (headers or {}).items()}
-        api_key = self._extract_api_key(headers)
+        api_key = self.extract_api_key(headers)
         if not api_key:
             raise AuthenticationError("Missing API Key")
 
-        if self._cfg.root_api_key and api_key == self._cfg.root_api_key:
+        if matches_root_key(self._cfg, api_key):
+            target_account = headers.get("x-account-id") or self._cfg.account_id
+            account = self._key_manager.get_account(target_account)
+            if (not allow_inactive_account and account is not None
+                    and account.get("status", "active") != "active"):
+                raise AuthenticationError("Account is inactive")
             return ResolvedIdentity(
                 role=Role.ROOT,
-                account_id=headers.get("x-account-id") or self._cfg.account_id,
+                account_id=target_account,
                 user_id=headers.get("x-user-id") or "root",
             )
 
@@ -117,25 +124,39 @@ class AuthService:
             requested_account = headers.get("x-account-id") or admin_account
             if requested_account != admin_account:
                 raise AuthenticationError("Admin API Key account mismatch")
+            self._require_active_account(admin_account)
             return ResolvedIdentity(
                 role=Role.ADMIN,
                 account_id=admin_account,
-                user_id=headers.get("x-user-id") or "admin",
+                user_id="admin",
             )
 
         resolved = self._key_manager.resolve_user_key(
             api_key=api_key,
             account_hint=headers.get("x-account-id"),
+            **({"include_generation": True} if include_user_generation else {}),
         )
         if not resolved:
             raise AuthenticationError("Invalid API Key")
+
+        self._require_active_account(resolved["account_id"])
 
         role = Role.ADMIN if resolved["role"] == "admin" else Role.MEMBER
         return ResolvedIdentity(
             role=role,
             account_id=resolved["account_id"],
             user_id=resolved["user_id"],
+            registered_user=True,
+            user_created_at=resolved.get("created_at") if include_user_generation else None,
         )
+
+    def resolve_control_plane_identity(self, headers: dict | None) -> ResolvedIdentity | None:
+        return self.resolve_identity(headers, allow_inactive_account=True)
+
+    def _require_active_account(self, account_id: str) -> None:
+        account = self._key_manager.get_account(account_id)
+        if account is None or account.get("status", "active") != "active":
+            raise AuthenticationError("Account is inactive")
 
     def build_request_context(
         self,
@@ -173,7 +194,7 @@ class AuthService:
             )
 
     @staticmethod
-    def _extract_api_key(headers: dict) -> str | None:
+    def extract_api_key(headers: dict) -> str | None:
         api_key = headers.get("x-api-key")
         if api_key:
             return api_key.strip()

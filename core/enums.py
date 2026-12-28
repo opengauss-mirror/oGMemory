@@ -1,13 +1,3 @@
-# Copyright (c) 2026 Huawei Technologies Co., Ltd.
-# oGMemory is licensed under Mulan PSL v2.
-# You can use this software according to the terms and conditions of the Mulan PSL v2.
-# You may obtain a copy of Mulan PSL v2 at:
-#          http://license.coscl.org.cn/MulanPSL2
-# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
-# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
-# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
-# See the Mulan PSL v2 for more details.
-
 """Core enumerations for ContextEngine.
 
 Phase 0 frozen — these enums are used across all packages.
@@ -52,6 +42,9 @@ class EventType(str, Enum):
     MOVE_CONTEXT = "MOVE_CONTEXT"          # Rename/relocate a ContextNode
     UPSERT_RELATION = "UPSERT_RELATION"    # Add or update relation edges
     EXTRACT_AGENT_MEMORY = "EXTRACT_AGENT_MEMORY"
+    ASSESS_TRACE = "ASSESS_TRACE"
+    REBUILD_UTILITY = "REBUILD_UTILITY"
+    DREAM_MEMORY = "DREAM_MEMORY"
 
 
 class RetrievalIntent(str, Enum):

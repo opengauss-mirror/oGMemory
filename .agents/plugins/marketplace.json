@@ -8,7 +8,7 @@
       "name": "ogmemory",
       "source": {
         "source": "local",
-        "path": "./plugins/ogmemory"
+        "path": "./plugins/codex"
       },
       "policy": {
         "installation": "AVAILABLE",

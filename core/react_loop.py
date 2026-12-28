@@ -1,13 +1,3 @@
-# Copyright (c) 2026 Huawei Technologies Co., Ltd.
-# oGMemory is licensed under Mulan PSL v2.
-# You can use this software according to the terms and conditions of the Mulan PSL v2.
-# You may obtain a copy of Mulan PSL v2 at:
-#          http://license.coscl.org.cn/MulanPSL2
-# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
-# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
-# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
-# See the Mulan PSL v2 for more details.
-
 """Generic ReAct loop abstraction.
 
 Provides a template method for ReAct-style iterative tool use:
@@ -19,7 +9,7 @@ Subclasses implement 4 abstract methods for scene-specific behavior:
 - _execute_tool(): execute a single tool call
 - _parse_output(): parse LLM output to structured result
 """
- 
+
 from __future__ import annotations
 
 import json
@@ -30,11 +20,12 @@ from logging import getLogger
 from typing import Any
 from uuid import uuid4
 
-from core.errors import ExtractionIncompleteError
+from core.errors import ExtractionIncompleteError, LLMCallError, ToolCallProtocolError
 from core.interfaces import LLM
 from core.models import RequestContext
 from core.operation_deadline import check_deadline
-from core.errors import LLMCallError
+from core.tools.operational_tool_spec import OperationalToolSpec, call_with_injection
+from providers.token_tracker import UsagePersistenceError
 
 logger = getLogger(__name__)
 
@@ -80,7 +71,11 @@ class ReactLoopResult:
     trace: ReactTrace | None = None
     completed: bool = False
     finish_reason: str = ""  # "done" | "timeout" | "max_iterations" | "no_valid_output" | "llm_error"
-    # Original error for callers to surface the upstream status and message.
+    # Populated when ``finish_reason == "llm_error"`` — the original
+    # :class:`LLMCallError` raised by ``_call_llm``. Drivers like
+    # ``m3.qa.run_react_qa`` can read this to surface the upstream
+    # status code / message instead of the generic "loop terminated"
+    # text. None for non-LLM-error finish_reasons.
     llm_error: Exception | None = None
 
 
@@ -106,6 +101,7 @@ class ReactLoop(ABC):
         timeout_seconds: float = 30.0,
         internal_tool_usage_tracker: Any | None = None,
         pipeline_name: str = "",
+        operational_tools: list | None = None,
     ):
         self._llm = llm
         self._max_iterations = max_iterations
@@ -117,6 +113,12 @@ class ReactLoop(ABC):
 
         # Runtime state (reset per run())
         self._read_uris: set[str] = set()
+        self._operational_tool_specs: list[OperationalToolSpec] = [
+            fn._operational_tool_spec for fn in (operational_tools or [])
+        ]
+        self._operational_dispatch = {
+            spec.name: spec for spec in self._operational_tool_specs
+        }
 
     def run(
         self,
@@ -166,7 +168,14 @@ class ReactLoop(ABC):
             try:
                 tool_calls, content = self._call_llm(messages)
             except LLMCallError as e:
-                # Preserve the original transport failure for the caller.
+                # LLM transport failure (400, 500, network). Hard stop —
+                # do not fall through to _on_invalid_response's "disable
+                # tools and continue" path, because that turns a hard
+                # server error into garbage answers. Drivers (e.g.
+                # m3.qa.run_react_qa) detect ``finish_reason="llm_error"``
+                # and read ``result.llm_error`` to set ``error="..."``
+                # on the per-question record with the upstream's own
+                # message / status code.
                 iter_latency = time.monotonic() - iter_start
                 logger.error(
                     f"LLM call failed (iteration {iteration}/{max_iterations}): {e}"
@@ -202,7 +211,8 @@ class ReactLoop(ABC):
                     self._disable_tools_for_iteration = True
                     logger.info("Unknown tool called, disabling tools for next iteration")
 
-                if iteration >= max_iterations and max_iterations == self._max_iterations:
+                if (iteration >= max_iterations and max_iterations == self._max_iterations
+                        and self._allow_tool_iteration_extension()):
                     max_iterations += 1
                     self._disable_tools_for_iteration = True
                     logger.info(f"Extended max_iterations to {max_iterations} for tool call")
@@ -211,6 +221,11 @@ class ReactLoop(ABC):
                     tool_calls, messages, tools_used, ctx, iter_trace
                 )
                 trace.iterations.append(iter_trace)
+                tool_output = self._output_after_tools()
+                if tool_output is not None:
+                    final_output = tool_output
+                    finish_reason = "done"
+                    break
                 continue
 
             if content:
@@ -262,10 +277,32 @@ class ReactLoop(ABC):
             llm_error=last_llm_error,
         )
 
-    @abstractmethod
+    # ------------------------------------------------------------------
+    # Tool list and execution — base class handles operational tools
+    # ------------------------------------------------------------------
+
+    def _output_after_tools(self) -> list[Any] | None:
+        """Optional completion hook; default keeps the existing next-round flow."""
+        return None
+
+    def _allow_tool_iteration_extension(self) -> bool:
+        """Preserve legacy grace rounds unless a subclass enforces a hard budget."""
+        return True
+
     def _get_tools(self) -> list[dict]:
-        """Return available tool definitions."""
-        ...
+        """Compose operational and custom tools; legacy subclasses may override."""
+        return [
+            spec.tool_dict() for spec in self._operational_tool_specs
+        ] + self._get_custom_tools()
+
+    def _get_custom_tools(self) -> list[dict]:
+        return []
+
+    def _runtime_injection_values(self, ctx: RequestContext) -> dict:
+        return {"ctx": ctx}
+
+    def _execute_custom_tool(self, name: str, input: dict, ctx: RequestContext) -> dict | str:
+        return {"error": f"Unknown tool: {name}"}
 
     def _build_final_instruction(self) -> str:
         return (
@@ -282,15 +319,21 @@ class ReactLoop(ABC):
         """Build initial messages for the LLM."""
         ...
 
-    @abstractmethod
     def _execute_tool(
         self,
         name: str,
         input: dict,
         ctx: RequestContext,
     ) -> dict | str:
-        """Execute a single tool call."""
-        ...
+        """Dispatch operational tools first, then scene-specific custom tools."""
+        spec = self._operational_dispatch.get(name)
+        if spec is not None:
+            try:
+                return call_with_injection(spec, input, **self._runtime_injection_values(ctx))
+            except Exception as exc:
+                logger.exception("Operational tool execution failed for %s", name)
+                return {"error": str(exc)}
+        return self._execute_custom_tool(name, input, ctx)
 
     @abstractmethod
     def _parse_output(self, content: str) -> list[Any] | None:
@@ -411,7 +454,7 @@ class ReactLoop(ABC):
 
             return None, None
 
-        except (ExtractionIncompleteError, LLMCallError):
+        except (ExtractionIncompleteError, LLMCallError, ToolCallProtocolError, UsagePersistenceError):
             raise
         except Exception as e:
             # Unknown transport failure (e.g. socket error, JSON decode

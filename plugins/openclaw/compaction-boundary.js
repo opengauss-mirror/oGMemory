@@ -1,14 +1,26 @@
-/*
- * Copyright (c) 2026 Huawei Technologies Co., Ltd.
- * oGMemory is licensed under Mulan PSL v2.
- * You can use this software according to the terms and conditions of the Mulan PSL v2.
- * You may obtain a copy of Mulan PSL v2 at:
- *          http://license.coscl.org.cn/MulanPSL2
- * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
- * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
- * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
- * See the Mulan PSL v2 for more details.
- */
+import { realpathSync } from "node:fs";
+import { createRequire } from "node:module";
+import { pathToFileURL } from "node:url";
+
+async function loadHostSessionManager() {
+  const resolvers = [createRequire(import.meta.url)];
+  if (process.argv[1]) {
+    resolvers.push(createRequire(realpathSync(process.argv[1])));
+  }
+  for (const specifier of ["openclaw/plugin-sdk/agent-sessions", "@mariozechner/pi-coding-agent"]) {
+    for (const resolver of resolvers) {
+      let filename;
+      try {
+        filename = resolver.resolve(specifier);
+      } catch (error) {
+        if (["MODULE_NOT_FOUND", "ERR_PACKAGE_PATH_NOT_EXPORTED"].includes(error.code)) continue;
+        throw error;
+      }
+      return import(pathToFileURL(filename).href);
+    }
+  }
+  throw new Error("OpenClaw SessionManager unavailable: host SDK and legacy session package could not be resolved");
+}
 
 const TAKEOVER_COMPACTION_BOUNDARY_CUSTOM_TYPE =
   "og-memory:takeover-compaction-boundary";
@@ -291,7 +303,7 @@ export async function appendTakeoverCompactionBoundary({
   details,
   params,
   upstreamFirstKeptEntryId,
-  loadSessionManagerModule = async () => import("@mariozechner/pi-coding-agent"),
+  loadSessionManagerModule = loadHostSessionManager,
 } = {}) {
   const normalizedSessionFile =
     typeof sessionFile === "string" ? sessionFile.trim() : "";
@@ -300,19 +312,19 @@ export async function appendTakeoverCompactionBoundary({
     Number.isFinite(tokensBefore) && tokensBefore >= 0 ? Math.floor(tokensBefore) : null;
 
   if (!normalizedSessionFile || normalizedTokensBefore === null) {
-    return null;
+    throw new Error("Compaction boundary requires sessionFile and tokensBefore");
   }
 
   try {
     const mod = await loadSessionManagerModule();
     const SessionManager = mod?.SessionManager;
     if (!SessionManager || typeof SessionManager.open !== "function") {
-      return null;
+      throw new Error("Host SessionManager.open unavailable");
     }
 
     const sessionManager = SessionManager.open(normalizedSessionFile);
     if (typeof sessionManager.appendCompaction !== "function") {
-      return null;
+      throw new Error("Host SessionManager.appendCompaction unavailable");
     }
 
     const leafEntry =
@@ -326,7 +338,7 @@ export async function appendTakeoverCompactionBoundary({
     const branch = getBranch(sessionManager);
 
     if (!currentLeafId) {
-      return null;
+      throw new Error("Compaction session has no active leaf");
     }
 
     if (leafEntry?.type === "compaction") {
@@ -388,9 +400,6 @@ export async function appendTakeoverCompactionBoundary({
       reused: false,
     };
   } catch (err) {
-    console.warn(
-      `[og-memory] failed to persist takeover compaction boundary: ${String(err)}`,
-    );
-    return null;
+    throw new Error(`Failed to persist takeover compaction boundary: ${err.message}`, { cause: err });
   }
 }

@@ -9,7 +9,8 @@ from unittest.mock import ANY, MagicMock, Mock, patch
 import pytest
 
 from core.errors import NodeNotFoundError
-from core.models import IndexRecord, OutboxEvent, RequestContext
+from core.models import ContextNode, IndexRecord, OutboxEvent, RequestContext
+from index.index_record_builder import build_agfs_lexical_records, build_index_records
 from index.outbox_worker import (
     OutboxWorker,
     WorkerConfig,
@@ -31,7 +32,7 @@ class MockVectorIndex:
         for record in records:
             self.records[record.id] = record
 
-    def delete(self, ids: list[str]) -> None:
+    def delete(self, ids: list[str], *, account_id: str = "") -> None:
         for id_ in ids:
             if id_ in self.records:
                 del self.records[id_]
@@ -233,6 +234,66 @@ class TestOutboxWorkerProcessEvent:
         assert stored_record.uri == "ctx://test/users/u1/memories/profile"
         # Embedding should be added to metadata
         assert "_embedding" in stored_record.metadata
+
+
+@pytest.mark.parametrize("path", ["memories/events", "resources/docs"])
+def test_directory_move_projects_committed_creation_time(path):
+    node = ContextNode(f"ctx://test/users/u1/{path}/moved", "MEMORY", "event", 0, "user:u1",
+                       "Moved", "Overview", "", {"node_type": "directory"})
+    event = create_upsert_event(node.uri, build_index_records(node))
+    created = "2026-01-01T12:00:00+00:00"
+    node.metadata["_storage_created_at"] = created
+    fs, index = Mock(), MockVectorIndex()
+    fs.read_node.return_value = node
+    assert OutboxWorker(index, MockEmbedder(), fs=fs).process_event(event).success
+    assert {r.metadata["node_created_at"] for r in index.records.values()} == {created}
+
+
+@pytest.mark.parametrize("dreaming", [False, True])
+def test_skill_merge_projects_storage_creation_time(dreaming):
+    created = "2026-01-01T12:00:00+00:00"
+    node = ContextNode("ctx://test/agents/main/skills/deploy", "SKILL", "skill", 2, "agent:main",
+                       "Deploy", "", "Check release", {"version": 2, "created_at": "2026-02-01T12:00:00+00:00"})
+    event = create_upsert_event(node.uri, build_index_records(node))
+    node.metadata["_storage_created_at"] = created
+    fs, index = Mock(), MockVectorIndex()
+    fs.read_node.return_value = node
+    if dreaming:
+        event.payload.update(dreaming_visibility=True, expected_version=2)
+    worker = OutboxWorker(index, MockEmbedder(), fs=fs, dreaming=Mock() if dreaming else None)
+    assert worker.process_event(event).success
+    assert {r.metadata["node_created_at"] for r in index.records.values()} == {created}
+    assert {r["metadata"]["node_created_at"] for r in event.payload["records"]} == {created}
+
+
+def test_dreaming_retirement_and_restore_reconcile_lexical_projection():
+    uri = "ctx://test/users/u1/memories/patterns/deploy"
+    node = ContextNode(uri, "MEMORY", "pattern", 0, "user:u1", "Release process",
+                       "Deployment checks", "Confirm the release dashboard.", {"version": 1})
+    records = build_agfs_lexical_records(node)
+    vector_index = MockVectorIndex()
+    fs = Mock()
+    fs.read_node.return_value = node
+    worker = OutboxWorker(vector_index, None, fs=fs, dreaming=Mock())
+    assert worker.process_event(create_upsert_event(uri, records)).records_upserted == len(records)
+
+    node.metadata["dreaming_review"] = {"version": 1, "lifecycle": {"eligibility": "retired"}}
+    visibility = {"dreaming_visibility": True, "expected_version": 1}
+    retire = OutboxEvent("retire", "ARCHIVE_CONTEXT", uri, {
+        **visibility, "ids_to_delete": [record.id for record in records],
+    }, "PENDING")
+    assert worker.process_event(retire).success
+    assert set(vector_index.deleted_ids) >= {record.id for record in records}
+    assert worker.process_event(create_upsert_event(uri, records)).records_upserted == 0
+    assert vector_index.records == {}
+
+    node.metadata["dreaming_review"]["lifecycle"]["eligibility"] = "active"
+    node.overview = "Restored deployment checks"
+    restore = OutboxEvent("restore", "UPSERT_CONTEXT", uri, {
+        **visibility, "records": [],
+    }, "PENDING")
+    assert worker.process_event(restore).records_upserted == len(records)
+    assert vector_index.records[records[0].id].text == f"{node.abstract}\n{node.overview}"
 
 
 class TestOutboxWorkerFailureCases:
@@ -663,7 +724,7 @@ class TestOutboxWorkerRunOnce:
         outbox_store = Mock()
 
         # Create events for two accounts
-        def make_side_effect(account_id):
+        def make_side_effect(account_id, *, exclude_event_types=None):
             records = [
                 IndexRecord(
                     id=f"rec_{account_id}",
@@ -1261,7 +1322,9 @@ class TestEnsureTableRaisesOnFailure:
         """_ensure_table must raise on DDL failure, not swallow it silently."""
         from psycopg2.extensions import TRANSACTION_STATUS_IDLE
 
-        from fs.sql_adapter.schema import _SCHEMA_SQL
+        from fs.sql_adapter.schema import _SCHEMA_SQL, split_postgres_schema_statements
+
+        schema_statements = set(split_postgres_schema_statements(_SCHEMA_SQL))
 
         with patch("commit.sql_outbox_store.psycopg2"), \
              patch("commit.sql_outbox_store.Json", lambda x: x), \
@@ -1275,7 +1338,7 @@ class TestEnsureTableRaisesOnFailure:
             mock_cursor.fetchone.return_value = None
 
             def execute(statement):
-                if statement == _SCHEMA_SQL:
+                if statement in schema_statements:
                     raise RuntimeError("DDL failed")
 
             mock_cursor.execute.side_effect = execute
@@ -1294,4 +1357,4 @@ class TestEnsureTableRaisesOnFailure:
                 store._ensure_table()
 
             mock_conn.rollback.assert_called_once()
-            assert any(call.args[0] == _SCHEMA_SQL for call in mock_cursor.execute.call_args_list)
+            assert any(call.args[0] in schema_statements for call in mock_cursor.execute.call_args_list)

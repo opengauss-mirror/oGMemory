@@ -1,13 +1,3 @@
-# Copyright (c) 2026 Huawei Technologies Co., Ltd.
-# oGMemory is licensed under Mulan PSL v2.
-# You can use this software according to the terms and conditions of the Mulan PSL v2.
-# You may obtain a copy of Mulan PSL v2 at:
-#          http://license.coscl.org.cn/MulanPSL2
-# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
-# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
-# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
-# See the Mulan PSL v2 for more details.
-
 """Export client configuration for an existing Agent and oGMemory service.
 
 Only standard-library dependencies are needed. Exporting does not install
@@ -28,7 +18,7 @@ from urllib.parse import urlsplit
 from cli.lib.colors import fail, info, ok
 from cli.lib.prompt import input_masked, input_validated, select
 
-NATIVE_AGENTS = ("openclaw", "claude-code", "codex", "opencode", "deepseek-harness", "hermes", "deepagents")
+NATIVE_AGENTS = ("openclaw", "claude-code", "codex", "zcode", "opencode", "deepseek-harness", "hermes", "deepagents")
 ALIASES = {"claude": "claude-code", "claude_hooks": "claude-code", "dsh": "deepseek-harness", "deepagent": "deepagents"}
 
 
@@ -71,6 +61,12 @@ def _json(value: object) -> str:
     return json.dumps(value, indent=2, ensure_ascii=False) + "\n"
 
 
+def _require_https_outside_loopback(url: str, adapter_name: str) -> None:
+    parsed = urlsplit(url)
+    if parsed.scheme == "http" and parsed.hostname not in {"localhost", "127.0.0.1", "::1"}:
+        raise ValueError(f"The {adapter_name} requires HTTPS for non-loopback endpoints")
+
+
 def _environment_files(values: dict[str, str]) -> dict[str, str]:
     # Separate shell formats; never instruct users to source a dotenv file.
     shell = "# Source this file in the shell used to launch the Agent.\n"
@@ -88,8 +84,7 @@ def build_artifacts(adapter: str, connection: Connection) -> dict[str, str]:
     c = connection
     identity = {"accountId": c.account_id, "userId": c.user_id, "agentId": c.agent_id}
     if adapter == "agent-plugins":
-        if urlsplit(c.url).scheme == "http" and urlsplit(c.url).hostname not in {"localhost", "127.0.0.1", "::1"}:
-            raise ValueError("The Agent Plugin requires HTTPS for non-loopback endpoints")
+        _require_https_outside_loopback(c.url, "Agent Plugin")
         files = {"agent-plugin.json": _json({
             "mcp_url": c.url, "api_key": c.api_key or "<OGMEM_TENANT_API_KEY>",
             "account_id": c.account_id, "user_id": c.user_id,
@@ -106,7 +101,7 @@ def build_artifacts(adapter: str, connection: Connection) -> dict[str, str]:
             "4. Run node /absolute/path/plugins/agent-plugins/scripts/doctor.mjs. "
             "The expected tools are ogm_query_memory, ogm_read_memory and ogm_write_memory. "
             "The service must enable memory writes for the third tool.\n"
-            "5. Follow docs/integrations/agent-plugins.md for OpenClaw, DSH, Claude Code and Codex. "
+            "5. Follow docs/integrations/agents/agent-plugins.md for OpenClaw, DSH, Claude Code and Codex. "
             "This is model-driven memory, without lifecycle hooks.\n"
         )
     elif adapter == "openclaw":
@@ -159,9 +154,24 @@ def build_artifacts(adapter: str, connection: Connection) -> dict[str, str]:
             "or set OG_MEMORY_CODEX_CONFIG to its path on the Agent machine.\n"
             "2. If needed, install the repository's Codex plugin:\n\n"
             "       codex plugin marketplace add https://gitcode.com/opengauss/oGMemory.git "
-            "--ref dev --sparse .agents/plugins --sparse plugins/ogmemory\n"
+            "--ref dev --sparse .agents/plugins --sparse plugins/codex\n"
             "       codex plugin add ogmemory@ogmemory\n\n"
+            "   If upgrading an existing install added with --sparse plugins/ogmemory, "
+            "run 'codex plugin remove ogmemory@ogmemory' and 'codex plugin marketplace "
+            "remove ogmemory' before running the two commands above.\n"
             "3. Refresh Codex and trust its hooks in /hooks. Hook scripts require Python 3.\n"
+        )
+    elif adapter == "zcode":
+        _require_https_outside_loopback(c.url, "ZCode plugin")
+        files = {"zcode-plugin.json": _json({
+            "url": c.url, "api_key": c.api_key, "account_id": c.account_id,
+            "user_id": c.user_id, "agent_id": c.agent_id,
+        })}
+        steps = (
+            "1. Copy zcode-plugin.json to ~/.ogmemory/zcode-plugin.json or set "
+            "OG_MEMORY_ZCODE_CONFIG to its private path.\n"
+            "2. Follow docs/integrations/agents/zcode.md to load plugins/zcode and verify Python.\n"
+            "3. Open a new task after enabling plugin hooks.\n"
         )
     elif adapter == "opencode":
         host = urlsplit(c.url).hostname or ""
@@ -206,7 +216,7 @@ def build_artifacts(adapter: str, connection: Connection) -> dict[str, str]:
         })
         files["ogmemory_deepagents.py"] = (
             "from deepagents import create_deep_agent\n"
-            "from integrations.deepagents import OGMemoryMiddleware\n"
+            "from plugins.deepagents import OGMemoryMiddleware\n"
             "from langgraph.checkpoint.memory import InMemorySaver\n\n"
             "memory = OGMemoryMiddleware.from_env()\n"
             "agent = create_deep_agent(middleware=[memory], checkpointer=InMemorySaver())\n\n"

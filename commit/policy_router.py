@@ -1,13 +1,5 @@
-# Copyright (c) 2026 Huawei Technologies Co., Ltd.
-# oGMemory is licensed under Mulan PSL v2.
-# You can use this software according to the terms and conditions of the Mulan PSL v2.
-# You may obtain a copy of Mulan PSL v2 at:
-#          http://license.coscl.org.cn/MulanPSL2
-# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
-# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
-# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
-# See the Mulan PSL v2 for more details.
-
+# Copyright (c) 2026 Beijing Volcano Engine Technology Co., Ltd.
+# SPDX-License-Identifier: AGPL-3.0
 """Policy router for selecting the appropriate merge policy.
 
 Routes CandidateMemory to the correct MergePolicy based on schema properties
@@ -20,6 +12,7 @@ from logging import getLogger
 from typing import Optional
 
 from core.models import RequestContext, CandidateMemory, WritePlan
+from core.errors import MergePolicyError
 from core.interfaces import ContextFS, MergePolicy
 from core.uri_resolver import URIResolver
 from extraction.schemas.registry import SchemaRegistry
@@ -195,6 +188,18 @@ class PolicyRouter:
             )
 
         return policy.plan(candidate, ctx)
+
+    def plan_for_existing(self, candidate, ctx, existing):
+        """Plan a collision with an assigned identity; append-only policies may allocate a new one."""
+        policy = self.route(candidate)
+        if policy is None:
+            raise MergePolicyError(existing.uri, f"no policy for category {candidate.category}")
+        plan_existing = getattr(policy, "plan_existing", None)
+        plan = (plan_existing(candidate, existing.uri, existing) if callable(plan_existing)
+                else policy.plan(candidate, ctx))
+        if plan.action == "create" and not isinstance(policy, AppendOnlyPolicy):
+            raise MergePolicyError(existing.uri, "conflicting identity cannot be rerouted to another memory")
+        return plan
 
     def register_policy(self, category: str, policy: MergePolicy) -> None:
         """Register a custom policy for a category.

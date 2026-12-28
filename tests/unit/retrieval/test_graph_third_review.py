@@ -158,9 +158,9 @@ def test_all_memories_keeps_skill_hits_and_expands_only_memory_seeds():
     pipe = pipeline(reader, graph, lane, embedder, anchor)
     pipe._run_planner = RetrievalPipeline._run_planner.__get__(pipe)
     pipe.planner = QueryPlanner(pipe.cfg)
-    pipe._run_expand.side_effect = lambda tq, *args, **kwargs: (
-        [LeafHit(anchor, .8, category="entity")] if tq.context_type == "MEMORY" else
-        [LeafHit(skill, .95, category="tool")] if not tq.categories else []
+    pipe._run_expand.side_effect = lambda item, *args, **kwargs: (
+        [LeafHit(anchor, .8, category="entity")] if item.typed_query.context_type == "MEMORY" else
+        [LeafHit(skill, .95, category="tool")] if not item.typed_query.categories else []
     )
     request = {"hints": {"include_all_memories": True}, "collect_graph_supplement": True,
                "include_debug": True, "fill_content_for_top_k": 5}
@@ -282,8 +282,8 @@ def test_compose_rehydration_does_not_mix_old_edge_score_with_new_endpoint(chang
     service.get_read_api = Mock(return_value=api)
     original_search = service._search_working_set
 
-    def find_then_update(query, ctx):
-        result = original_search(query, ctx)
+    def find_then_update(query, ctx, **kwargs):
+        result = original_search(query, ctx, **kwargs)
         assert b in [item["uri"] for item in result[0]]
         uri = a if change.startswith("source") else b
         if change == "target_type":

@@ -1,18 +1,21 @@
-/*
- * Copyright (c) 2026 Huawei Technologies Co., Ltd.
- * oGMemory is licensed under Mulan PSL v2.
- * You can use this software according to the terms and conditions of the Mulan PSL v2.
- * You may obtain a copy of Mulan PSL v2 at:
- *          http://license.coscl.org.cn/MulanPSL2
- * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
- * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
- * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
- * See the Mulan PSL v2 for more details.
- */
-
-import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
-import { writeFileSync, mkdirSync, existsSync } from "node:fs";
+import { createHash, createHmac, randomUUID } from "node:crypto";
+import {
+  chmodSync,
+  closeSync,
+  constants as fsConstants,
+  existsSync,
+  fchmodSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import {
@@ -52,6 +55,28 @@ function resolveBoolean(value, fallback) {
 function resolveInteger(value, fallback) {
   const parsed = Number(value);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+const FIRST_VIEW_ACTIVE_TURN_MAX_AGE_MS = 30 * 60 * 1000;
+const FIRST_VIEW_SESSION_CONTEXTS_SYMBOL = Symbol.for(
+  "ogmemory.openclaw.first-view-session-contexts.v1",
+);
+
+function sharedFirstViewSessionContexts() {
+  if (!(globalThis[FIRST_VIEW_SESSION_CONTEXTS_SYMBOL] instanceof Map)) {
+    globalThis[FIRST_VIEW_SESSION_CONTEXTS_SYMBOL] = new Map();
+  }
+  return globalThis[FIRST_VIEW_SESSION_CONTEXTS_SYMBOL];
+}
+
+function userMessageSemanticTurnMode(value) {
+  const normalized = typeof value === "string" ? value.trim().toLowerCase() : "";
+  if (normalized && normalized !== "user_message") {
+    throw new Error(
+      "semanticTurnMode currently supports only 'user_message'",
+    );
+  }
+  return "user_message";
 }
 
 function resolveJsonObject(value, fallback = {}) {
@@ -102,6 +127,34 @@ export function resolveConfig(pluginConfig = {}) {
     prefetchTopK: resolveInteger(
       pluginConfig.prefetchTopK ?? process.env.OGMEM_PREFETCH_TOP_K,
       5,
+    ),
+    toolResultExternalizationEnabled: resolveBoolean(
+      pluginConfig.toolResultExternalizationEnabled ??
+        process.env.OGMEM_TOOL_RESULT_EXTERNALIZATION_ENABLED,
+      false,
+    ),
+    toolResultFirstViewExternalizationEnabled: resolveBoolean(
+      pluginConfig.toolResultFirstViewExternalizationEnabled ??
+        process.env.OGMEM_TOOL_RESULT_FIRST_VIEW_ENABLED,
+      true,
+    ),
+    toolResultFirstViewMinChars: resolveInteger(
+      pluginConfig.toolResultFirstViewMinChars ??
+        process.env.OGMEM_TOOL_RESULT_FIRST_VIEW_MIN_CHARS,
+      20_000,
+    ),
+    toolResultFirstViewStateDir:
+      pluginConfig.toolResultFirstViewStateDir
+      || process.env.OGMEM_TOOL_RESULT_FIRST_VIEW_STATE_DIR
+      || join(
+        process.env.OPENCLAW_STATE_DIR
+          || process.env.XDG_STATE_HOME
+          || join(process.env.HOME || "/tmp", ".openclaw"),
+        "ogmemory-first-view",
+      ),
+    semanticTurnMode: userMessageSemanticTurnMode(
+      pluginConfig.semanticTurnMode ??
+        process.env.OGMEM_TOOL_RESULT_SEMANTIC_TURN_MODE,
     ),
     // Identity
     accountId: pluginConfig.accountId || process.env.OGMEM_ACCOUNT_ID || "",
@@ -180,6 +233,150 @@ export function resolveConfig(pluginConfig = {}) {
   return resolved;
 }
 
+function secureFirstViewStateDirectory(directory) {
+  mkdirSync(directory, { recursive: true, mode: 0o700 });
+  const stat = lstatSync(directory);
+  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    throw new Error("first-view state path must be a real directory");
+  }
+  if (typeof process.getuid === "function" && stat.uid !== process.getuid()) {
+    throw new Error("first-view state directory is not owned by this process user");
+  }
+  chmodSync(directory, 0o700);
+  return directory;
+}
+
+function writePrivateFile(path, content) {
+  const noFollow = fsConstants.O_NOFOLLOW;
+  if (typeof noFollow !== "number") {
+    throw new Error("secure no-follow file writes are unavailable");
+  }
+  const fd = openSync(
+    path,
+    fsConstants.O_WRONLY
+      | fsConstants.O_CREAT
+      | fsConstants.O_TRUNC
+      | fsConstants.O_CLOEXEC
+      | noFollow,
+    0o600,
+  );
+  try {
+    fchmodSync(fd, 0o600);
+    writeFileSync(fd, content, "utf-8");
+  } finally {
+    closeSync(fd);
+  }
+}
+
+const FIRST_VIEW_LOCK_WAIT = new Int32Array(new SharedArrayBuffer(4));
+
+function firstViewStatePath(directory, sessionId) {
+  const digest = createHash("sha256").update(String(sessionId)).digest("hex");
+  return join(secureFirstViewStateDirectory(directory), `${digest}.json`);
+}
+
+function canonicalFirstViewStateMac(state, secret) {
+  const unsigned = { ...state };
+  delete unsigned.hmac_sha256;
+  return createHmac("sha256", secret)
+    .update(JSON.stringify(canonicalRuntimeValue(unsigned)))
+    .digest("hex");
+}
+
+function validateFirstViewDiskState(state, sessionId, secret) {
+  const expectedSessionHash = createHash("sha256")
+    .update(String(sessionId))
+    .digest("hex");
+  if (
+    typeof sessionId !== "string"
+    || !sessionId
+    || state?.schema_version !== 1
+    || state?.session_id !== sessionId
+    || state?.session_sha256 !== expectedSessionHash
+    || !Array.isArray(state?.leases)
+    || typeof state?.hmac_sha256 !== "string"
+    || canonicalFirstViewStateMac(state, secret) !== state.hmac_sha256
+  ) {
+    throw new Error("first-view state attestation is invalid");
+  }
+  return state;
+}
+
+function withFirstViewStateLock(path, operation) {
+  const lockPath = `${path}.lock`;
+  let fd = null;
+  for (let attempt = 0; attempt < 40; attempt += 1) {
+    try {
+      fd = openSync(
+        lockPath,
+        fsConstants.O_WRONLY
+          | fsConstants.O_CREAT
+          | fsConstants.O_EXCL
+          | fsConstants.O_CLOEXEC
+          | fsConstants.O_NOFOLLOW,
+        0o600,
+      );
+      break;
+    } catch (error) {
+      if (error?.code !== "EEXIST") throw error;
+      try {
+        if (Date.now() - statSync(lockPath).mtimeMs > 30_000) unlinkSync(lockPath);
+      } catch (statError) {
+        if (statError?.code !== "ENOENT") throw statError;
+      }
+      Atomics.wait(FIRST_VIEW_LOCK_WAIT, 0, 0, 5);
+    }
+  }
+  if (fd == null) throw new Error("first-view state lock timeout");
+  try {
+    return operation();
+  } finally {
+    closeSync(fd);
+    try {
+      unlinkSync(lockPath);
+    } catch (error) {
+      if (error?.code !== "ENOENT") throw error;
+    }
+  }
+}
+
+function readFirstViewDiskState(path, sessionId, secret) {
+  let raw;
+  try {
+    raw = readFileSync(path, "utf8");
+  } catch (error) {
+    if (error?.code === "ENOENT") return null;
+    throw error;
+  }
+  return validateFirstViewDiskState(JSON.parse(raw), sessionId, secret);
+}
+
+function readUnknownFirstViewDiskState(path, secret) {
+  const state = JSON.parse(readFileSync(path, "utf8"));
+  return validateFirstViewDiskState(state, state?.session_id, secret);
+}
+
+function writeFirstViewDiskState(path, state, secret) {
+  const signed = {
+    ...state,
+    hmac_sha256: canonicalFirstViewStateMac(state, secret),
+  };
+  const temporary = `${path}.${process.pid}.${randomUUID()}.tmp`;
+  try {
+    writePrivateFile(
+      temporary,
+      `${JSON.stringify(signed)}\n`,
+    );
+    renameSync(temporary, path);
+  } finally {
+    try {
+      unlinkSync(temporary);
+    } catch (error) {
+      if (error?.code !== "ENOENT") throw error;
+    }
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Service spawners
 // ---------------------------------------------------------------------------
@@ -248,6 +445,13 @@ export function spawnContextEngine(cfg, logger, deps = {}) {
       OPENAI_EMBEDDING_MODEL: cfg.embeddingModel,
       OGMEM_PREFETCH_ENABLED: String(Boolean(cfg.prefetchEnabled)),
       OGMEM_PREFETCH_TOP_K: String(cfg.prefetchTopK),
+      OGMEM_TOOL_RESULT_EXTERNALIZATION_ENABLED: String(
+        Boolean(cfg.toolResultExternalizationEnabled),
+      ),
+      OGMEM_TOOL_RESULT_FIRST_VIEW_ENABLED: String(
+        Boolean(cfg.toolResultFirstViewExternalizationEnabled),
+      ),
+      OGMEM_TOOL_RESULT_SEMANTIC_TURN_MODE: cfg.semanticTurnMode,
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -294,6 +498,15 @@ function degradedWriteSettled(result) {
   return degradedSourceArchived(result) && ["DONE", "NOT_REQUIRED"].includes(result.projection_status);
 }
 
+function isAfterTurnAcceptOnly(params) {
+  return params?.wait !== true;
+}
+
+function writeSourceAccepted(result) {
+  return result?.accepted === true && !((result.httpStatus ?? result.http_status) >= 400)
+    && ["BUFFERED", "CHECKPOINTED", "ARCHIVED", "RAW_ARCHIVED"].includes(result.source_status);
+}
+
 function writeRequestNeedsPoll(result) {
   return result.retry_action === "poll"
     || (degradedSourceArchived(result) && result.projection_status === "PENDING");
@@ -303,6 +516,7 @@ function writeReceiptSummary(result) {
   return Object.fromEntries([
     "request_id", "status", "request_status", "source_status", "semantic_status",
     "projection_status", "retry_action", "error_code", "error_type", "archive_id",
+    "observation_status", "observation_http_status", "observation_error_type",
   ].filter((key) => result[key] != null).map((key) => [key, result[key]]));
 }
 
@@ -367,14 +581,23 @@ export async function pollWriteRequest(baseUrl, params, cfg, initial, deadline) 
 }
 
 export async function callHttp(baseUrl, method, params, cfg = {}) {
-  const timeoutMs = cfg.requestTimeoutMs ?? (method === "after_turn" ? 300_000 : 120_000);
+  const acceptOnly = method === "after_turn" && isAfterTurnAcceptOnly(params);
+  const timeoutMs = cfg.requestTimeoutMs ?? (method === "after_turn" || method === "prepare_compaction" ? 300_000
+    : method === "govern_first_view_tool_result" ? 10_000 : 120_000);
   const deadline = performance.now() + timeoutMs;
+  if (method === "after_turn") {
+    params = { ...(params || {}), wait: !acceptOnly };
+  }
   if (method === "after_turn" && !params.clientRequestId) {
     const source = JSON.stringify([params.accountId || cfg.authAccountId, params.userId,
       params.agentId, params.sessionId, params.semanticTurnId,
       params.semanticTurnSourceNamespace, params.runtimeContext?.currentMessageId,
       params.prePromptMessageCount || 0, params.messages]);
     params = { ...params, clientRequestId: "oc-" + createHash("sha256").update(source).digest("hex") };
+  }
+  if (method === "after_turn" && params.timeoutSeconds === undefined) {
+    const confirmationMs = Math.min(10_000, timeoutMs / 10);
+    params = { ...params, timeoutSeconds: (timeoutMs - confirmationMs) / 1000 };
   }
   try {
     const headers = buildAuthHeaders(cfg, params, "application/json");
@@ -397,7 +620,7 @@ export async function callHttp(baseUrl, method, params, cfg = {}) {
       if (method === "after_turn") {
         parsed.http_observations = [writeHttpObservation("POST", `/api/v1/${method}`, resp, parsed, deadline - timeoutMs)];
       }
-      if (method === "after_turn" && parsed.retry_action === "poll") {
+      if (method === "after_turn" && !acceptOnly && parsed.retry_action === "poll") {
         return pollWriteRequest(baseUrl, params, cfg, parsed, deadline);
       }
       const safeErrorBody = parsedBody && parsed && typeof parsed === "object"
@@ -418,7 +641,9 @@ export async function callHttp(baseUrl, method, params, cfg = {}) {
         return {
           ...parsed,
           ok: false,
-          retryable: parsed?.retry_action ? parsed.retry_action === "retry_same_request" : (
+          retryable: parsed?.retry_action ? (
+            parsed.retry_action === "retry_same_request" || (acceptOnly && parsed.retry_action === "poll")
+          ) : (
             (
               retryableSessionConflict
               || [408, 425, 429].includes(resp.status)
@@ -437,6 +662,13 @@ export async function callHttp(baseUrl, method, params, cfg = {}) {
       if (["DEGRADED", "FAILED", "NEEDS_CONFIRMATION"].includes(result.request_status)) result.ok = false;
       if (result.retry_action) result.retryable = result.retry_action === "retry_same_request";
     }
+    if (acceptOnly) {
+      if (writeSourceAccepted(result) && result.request_id === params.clientRequestId) return result;
+      return {
+        ...result, ok: false, accepted: false, retryable: true,
+        observation_status: "OBSERVATION_RECEIPT_UNCONFIRMED",
+      };
+    }
     return (method === "after_turn" || method === "compact") && writeRequestNeedsPoll(result)
       ? pollWriteRequest(baseUrl, params, cfg, result, deadline) : result;
   } catch (err) {
@@ -452,6 +684,49 @@ export async function callHttp(baseUrl, method, params, cfg = {}) {
       };
     }
     return null;
+  }
+}
+
+async function deleteSessionHttp(baseUrl, sessionId, params, cfg = {}) {
+  try {
+    const headers = buildAuthHeaders(cfg, params, "application/json");
+    const resp = await fetch(
+      `${baseUrl}/api/v1/sessions/${encodeURIComponent(sessionId)}`,
+      {
+        method: "DELETE",
+        headers,
+        body: JSON.stringify(params),
+        signal: AbortSignal.timeout(120_000),
+      },
+    );
+    if (!resp.ok) {
+      const body = await resp.text();
+      console.error(
+        `[og-memory] HTTP ${resp.status} from delete_session, body: ${body}`,
+      );
+      let parsed = {};
+      try {
+        parsed = body ? JSON.parse(body) : {};
+      } catch {}
+      return {
+        ...parsed,
+        ok: false,
+        retryable: (
+          ([408, 409, 425, 429].includes(resp.status) || resp.status >= 500)
+          && parsed?.retryable !== false
+        ),
+        httpStatus: resp.status,
+      };
+    }
+    return await resp.json();
+  } catch (err) {
+    console.error(`[og-memory] HTTP delete_session error: ${err.message}`);
+    return {
+      ok: false,
+      retryable: true,
+      status: "transport_error",
+      error: err.message,
+    };
   }
 }
 
@@ -485,6 +760,8 @@ async function composeWithRetry(call, params) {
 
 const DISPOSE_MAX_ATTEMPTS = 3;
 const DISPOSE_RETRY_DELAY_MS = 250;
+const SESSION_DELETE_MAX_ATTEMPTS = 30;
+const SESSION_DELETE_RETRY_DELAY_MS = 250;
 
 async function disposeWithRetry(call, params) {
   for (let attempt = 1; attempt <= DISPOSE_MAX_ATTEMPTS; attempt += 1) {
@@ -505,6 +782,564 @@ async function disposeWithRetry(call, params) {
   );
 }
 
+async function deleteSessionWithRetry(callDelete, params) {
+  for (let attempt = 1; attempt <= SESSION_DELETE_MAX_ATTEMPTS; attempt += 1) {
+    const result = await callDelete(params);
+    if (result?.ok === true || result?.cleaned === true) return result;
+    if (result?.retryable === false) {
+      throw new Error(
+        `[og-memory] session delete permanently rejected: ${result?.error_code || result?.error || "unknown"}`,
+      );
+    }
+    if (attempt < SESSION_DELETE_MAX_ATTEMPTS) {
+      await new Promise((resolve) => {
+        setTimeout(
+          resolve,
+          Math.min(2_000, SESSION_DELETE_RETRY_DELAY_MS * attempt),
+        );
+      });
+    }
+  }
+  throw new Error(
+    `[og-memory] session delete failed after ${SESSION_DELETE_MAX_ATTEMPTS} attempts`,
+  );
+}
+
+function firstNonEmptyString(...values) {
+  for (const value of values) {
+    if (typeof value === "string" && value.trim()) return value.trim();
+  }
+  return "";
+}
+
+function canonicalRuntimeValue(value) {
+  if (Array.isArray(value)) return value.map(canonicalRuntimeValue);
+  if (value && typeof value === "object") {
+    return Object.fromEntries(
+      Object.keys(value).sort().map((key) => [key, canonicalRuntimeValue(value[key])]),
+    );
+  }
+  return value;
+}
+
+function runtimeMessageFingerprint(message) {
+  return createHash("sha256")
+    .update(JSON.stringify(canonicalRuntimeValue(message)))
+    .digest("hex");
+}
+
+function runtimeMessageVersion(message) {
+  if (!message || typeof message !== "object" || Array.isArray(message)) return null;
+  const seen = new WeakSet();
+  seen.add(message);
+  const capture = (value) => {
+    if (value == null || typeof value !== "object") {
+      return { kind: "primitive", value };
+    }
+    if (seen.has(value)) return { kind: "reference", value };
+    seen.add(value);
+    return {
+      kind: "object",
+      value,
+      entries: Object.keys(value).sort().map((key) => [key, capture(value[key])]),
+    };
+  };
+  return Object.keys(message).sort().map((key) => [key, capture(message[key])]);
+}
+
+function sameRuntimeMessageVersion(previous, message) {
+  if (!previous || previous.message !== message) return false;
+  const entries = previous.entries;
+  if (!Array.isArray(entries)) return false;
+  const keys = Object.keys(message).sort();
+  if (entries.length !== keys.length) return false;
+  const same = (version, value) => {
+    if (!version || typeof version !== "object") return false;
+    if (version.kind === "primitive" || version.kind === "reference") {
+      return version.value === value;
+    }
+    if (version.kind !== "object" || version.value !== value) return false;
+    const nestedEntries = version.entries;
+    if (!Array.isArray(nestedEntries)) return false;
+    const nestedKeys = Object.keys(value).sort();
+    if (nestedEntries.length !== nestedKeys.length) return false;
+    return nestedEntries.every(([key, child], index) => (
+      key === nestedKeys[index] && same(child, value[key])
+    ));
+  };
+  return entries.every(([key, version], index) => (
+    key === keys[index] && same(version, message[key])
+  ));
+}
+
+function messageProjectionRecord(message, { ignoreUserContent = false } = {}) {
+  if (!message || typeof message !== "object" || Array.isArray(message)) return message;
+  const record = {};
+  for (const key of Object.keys(message).sort()) {
+    if (key === "_ogmem_source" || key === "__openclawTranscriptPromptText") continue;
+    if (ignoreUserContent && message.role === "user" && key === "content") continue;
+    record[key] = message[key];
+  }
+  return record;
+}
+
+function messageProjectionFingerprint(message, options = {}) {
+  return createHash("sha256")
+    .update(JSON.stringify(canonicalRuntimeValue(messageProjectionRecord(message, options))))
+    .digest("hex");
+}
+
+function projectionSignatureFromFingerprints(fingerprints) {
+  return createHash("sha256")
+    .update(JSON.stringify(fingerprints))
+    .digest("hex");
+}
+
+function assistantHasToolCall(message) {
+  if (Array.isArray(message?.toolCalls) && message.toolCalls.length) return true;
+  if (Array.isArray(message?.tool_calls) && message.tool_calls.length) return true;
+  if (Array.isArray(message?.functionCall) && message.functionCall.length) return true;
+  if (Array.isArray(message?.function_call) && message.function_call.length) return true;
+  if (message?.toolCall && typeof message.toolCall === "object") return true;
+  if (message?.tool_call && typeof message.tool_call === "object") return true;
+  if (message?.functionCall && typeof message.functionCall === "object") return true;
+  if (message?.function_call && typeof message.function_call === "object") return true;
+  const stopReason = firstNonEmptyString(message?.stopReason, message?.stop_reason)
+    .toLowerCase()
+    .replace(/[\s-]+/gu, "_");
+  if ([
+    "function_call",
+    "function_calls",
+    "functioncall",
+    "functioncalls",
+    "tool_call",
+    "tool_calls",
+    "tooluse",
+    "tool_use",
+  ].includes(stopReason)) return true;
+  const blocks = Array.isArray(message?.content)
+    ? message.content
+    : message?.content && typeof message.content === "object"
+      ? [message.content]
+      : [];
+  return blocks.some((block) => {
+    if (!block || typeof block !== "object") return false;
+    const type = firstNonEmptyString(block.type)
+      .toLowerCase()
+      .replace(/[.\s-]+/gu, "_");
+    return [
+      "function_call",
+      "function_calls",
+      "functioncall",
+      "functioncalls",
+      "toolcall",
+      "tool_call",
+      "tool_calls",
+      "tooluse",
+      "tool_use",
+    ].includes(type);
+  });
+}
+
+function assistantHasTerminalContent(message) {
+  const content = message?.content;
+  if (typeof content === "string") return Boolean(content.trim());
+  if (!Array.isArray(content)) return false;
+  return content.some((block) => {
+    if (typeof block === "string") return Boolean(block.trim());
+    if (!block || typeof block !== "object") return false;
+    const type = firstNonEmptyString(block.type)
+      .toLowerCase()
+      .replace(/[.\s-]+/gu, "_");
+    if (["toolcall", "tool_call", "tool_calls", "tooluse", "tool_use"].includes(type)) {
+      return false;
+    }
+    if (typeof block.text === "string") return Boolean(block.text.trim());
+    return Boolean(type);
+  });
+}
+
+function semanticCheckpointComplete(messages, prePromptMessageCount, runtimeContext = {}) {
+  const delta = messages.slice(prePromptMessageCount);
+  if (!delta.length) return false;
+  const last = delta.at(-1);
+  if (!last || last.role !== "assistant") return false;
+  if (last.isError === true || last.error || last.errorMessage) return false;
+  if (assistantHasToolCall(last)) return false;
+  const stopReason = firstNonEmptyString(last.stopReason, last.stop_reason).toLowerCase();
+  if (stopReason && /(error|abort|cancel|tool|fail)/u.test(stopReason)) return false;
+  const currentTokenCount = Number(runtimeContext?.currentTokenCount);
+  return assistantHasTerminalContent(last) || (
+    Number.isFinite(currentTokenCount) && currentTokenCount > 0
+  );
+}
+
+function semanticTurnSourceNamespace(sessionKey, semanticTurnId, generation = 0) {
+  const digest = createHash("sha256")
+    .update(`${sessionKey}\0${semanticTurnId}\0${generation}`)
+    .digest("hex")
+    .slice(0, 24);
+  return `ogmem-openclaw-${digest}`;
+}
+
+function normalizedMessageCount(value, fallback = 0) {
+  const parsed = Number(value);
+  return Number.isInteger(parsed) && parsed >= 0 ? parsed : fallback;
+}
+
+export function updateSemanticTurnState(previous, params = {}, options = {}) {
+  const messages = Array.isArray(params.messages) ? params.messages : [];
+  const semanticTurnId = firstNonEmptyString(
+    params?.runtimeContext?.currentMessageId == null
+      ? ""
+      : String(params.runtimeContext.currentMessageId),
+  );
+  if (!semanticTurnId) return null;
+
+  const sessionKey = firstNonEmptyString(params.sessionId, params.sessionKey);
+  if (!sessionKey) return null;
+
+  const prePromptMessageCount = Math.min(
+    messages.length,
+    normalizedMessageCount(params.prePromptMessageCount, messages.length),
+  );
+  let start = prePromptMessageCount;
+  let previousFingerprints = [];
+  let previousVersions = [];
+  let generation = 0;
+  if (previous?.semanticTurnId === semanticTurnId) {
+    start = normalizedMessageCount(previous.semanticTurnStartMessageCount, prePromptMessageCount);
+    previousFingerprints = Array.isArray(previous.messageFingerprints)
+      ? previous.messageFingerprints
+      : [];
+    previousVersions = Array.isArray(previous.messageVersions)
+      ? previous.messageVersions
+      : [];
+    generation = normalizedMessageCount(previous.generation, 0);
+  }
+
+  const boundaryValid = start <= prePromptMessageCount && start <= messages.length;
+  const semanticMessages = boundaryValid ? messages.slice(start) : [];
+  const fingerprintMessage = options.fingerprintMessage || runtimeMessageFingerprint;
+  const currentFingerprints = semanticMessages.map((message, index) => (
+    sameRuntimeMessageVersion(previousVersions[index], message)
+      ? previousFingerprints[index]
+      : fingerprintMessage(message)
+  ));
+  const appendOnly = boundaryValid && previousFingerprints.every(
+    (fingerprint, index) => currentFingerprints[index] === fingerprint,
+  );
+  if (!appendOnly) {
+    // A rewritten/truncated transcript cannot safely reuse relative positions.
+    // Restart at this checkpoint, preserving only the bounded new batch.
+    start = prePromptMessageCount;
+    generation += 1;
+  }
+  const finalMessages = messages.slice(start);
+  const canReuseCurrentFingerprints = boundaryValid && start === (
+    previous?.semanticTurnId === semanticTurnId
+      ? normalizedMessageCount(previous.semanticTurnStartMessageCount, prePromptMessageCount)
+      : prePromptMessageCount
+  );
+  const messageFingerprints = canReuseCurrentFingerprints
+    ? currentFingerprints
+    : finalMessages.map(fingerprintMessage);
+  return {
+    semanticTurnId,
+    semanticTurnStartMessageCount: start,
+    semanticTurnSourceNamespace: semanticTurnSourceNamespace(
+      sessionKey,
+      semanticTurnId,
+      generation,
+    ),
+    semanticTurnAppendOnlyVerified: true,
+    semanticTurnComplete: semanticCheckpointComplete(
+      messages,
+      prePromptMessageCount,
+      params.runtimeContext,
+    ),
+    messageFingerprints,
+    messageVersions: finalMessages.map((message) => ({
+      message,
+      entries: runtimeMessageVersion(message),
+    })),
+    expectedMessageCount: messages.length,
+    generation,
+  };
+}
+
+function semanticTurnTransportFields(state) {
+  if (!state) return {};
+  return {
+    semanticTurnId: state.semanticTurnId,
+    semanticTurnStartMessageCount: state.semanticTurnStartMessageCount,
+    semanticTurnSourceNamespace: state.semanticTurnSourceNamespace,
+    semanticTurnAppendOnlyVerified: state.semanticTurnAppendOnlyVerified === true,
+    semanticTurnComplete: state.semanticTurnComplete === true,
+  };
+}
+
+export function withSemanticTurnParams(params, state, enabled = false) {
+  return enabled ? { ...params, ...semanticTurnTransportFields(state) } : params;
+}
+
+function normalizedRole(message) {
+  return firstNonEmptyString(message?.role)
+    .toLowerCase()
+    .replace(/[.\s-]+/gu, "_");
+}
+
+export function withExternalizationSemanticTurnModeParams(
+  params,
+  enabled = false,
+) {
+  if (!enabled) return params;
+  return {
+    ...params,
+    semanticTurnMode: "user_message",
+  };
+}
+
+export function createSemanticTurnTracker({
+  maxSessions = 1024,
+  fingerprintMessage = runtimeMessageFingerprint,
+} = {}) {
+  if (!Number.isInteger(maxSessions) || maxSessions < 1) {
+    throw new Error("semantic turn tracker maxSessions must be positive");
+  }
+  const semanticTurns = new Map();
+  const pendingSemanticAssembles = new Map();
+  const projectionFingerprintCache = new WeakMap();
+  const projectionFingerprints = (messages) => messages.map((message) => {
+    if (!message || typeof message !== "object" || Array.isArray(message)) {
+      const exact = messageProjectionFingerprint(message);
+      return { exact, compatible: exact };
+    }
+    const cached = projectionFingerprintCache.get(message);
+    if (cached && sameRuntimeMessageVersion(cached.version, message)) return cached;
+    const exact = messageProjectionFingerprint(message);
+    const compatible = message.role === "user"
+      ? messageProjectionFingerprint(message, { ignoreUserContent: true })
+      : exact;
+    const value = {
+      exact,
+      compatible,
+      version: { message, entries: runtimeMessageVersion(message) },
+    };
+    projectionFingerprintCache.set(message, value);
+    return value;
+  });
+  const resolveSessionKey = (params = {}) => firstNonEmptyString(
+    params.sessionId,
+    params.sessionKey,
+  );
+  const enforceCapacity = () => {
+    while (semanticTurns.size > maxSessions) {
+      const oldestKey = semanticTurns.keys().next().value;
+      semanticTurns.delete(oldestKey);
+      pendingSemanticAssembles.delete(oldestKey);
+    }
+  };
+  return {
+    update(params = {}) {
+      const key = resolveSessionKey(params);
+      if (!key) return null;
+      const next = updateSemanticTurnState(semanticTurns.get(key), params, { fingerprintMessage });
+      if (!next) {
+        semanticTurns.delete(key);
+        pendingSemanticAssembles.delete(key);
+        return null;
+      }
+      semanticTurns.delete(key);
+      const projection = projectionFingerprints(Array.isArray(params.messages) ? params.messages : []);
+      next.exactProjectionSignature = projectionSignatureFromFingerprints(
+        projection.map((item) => item.exact),
+      );
+      next.compatibleProjectionSignature = projectionSignatureFromFingerprints(
+        projection.map((item) => item.compatible),
+      );
+      next.exactProjectionFingerprints = projection.map((item) => item.exact);
+      next.compatibleProjectionFingerprints = projection.map((item) => item.compatible);
+      semanticTurns.set(key, next);
+      enforceCapacity();
+      return next;
+    },
+    enqueue(params = {}, state) {
+      if (!state) return;
+      const key = resolveSessionKey(params);
+      if (!key) return;
+      const queue = pendingSemanticAssembles.get(key) || [];
+      const logicalKey = [
+        state.semanticTurnId,
+        state.generation,
+        state.semanticTurnStartMessageCount,
+        state.semanticTurnSourceNamespace,
+        state.expectedMessageCount,
+        state.exactProjectionSignature,
+      ].join("\0");
+      const existing = queue.findIndex((candidate) => ([
+        candidate?.semanticTurnId,
+        candidate?.generation,
+        candidate?.semanticTurnStartMessageCount,
+        candidate?.semanticTurnSourceNamespace,
+        candidate?.expectedMessageCount,
+        candidate?.exactProjectionSignature,
+      ].join("\0") === logicalKey));
+      if (existing >= 0) queue[existing] = state;
+      else queue.push(state);
+      pendingSemanticAssembles.set(key, queue.slice(-8));
+    },
+    take(params = {}) {
+      const key = resolveSessionKey(params);
+      if (!key) return null;
+      const queue = pendingSemanticAssembles.get(key) || [];
+      const messages = Array.isArray(params.messages) ? params.messages : [];
+      const messageCount = messages.length;
+      const countMatches = queue
+        .map((candidate, index) => ({ candidate, index }))
+        .filter(({ candidate }) => candidate?.expectedMessageCount === messageCount);
+      const projection = projectionFingerprints(messages);
+      const exactSignature = projectionSignatureFromFingerprints(
+        projection.map((item) => item.exact),
+      );
+      const compatibleSignature = projectionSignatureFromFingerprints(
+        projection.map((item) => item.compatible),
+      );
+      const exactMatches = countMatches.filter(({ candidate }) => (
+        candidate?.exactProjectionSignature === exactSignature
+      ));
+      const lastUserIndex = messages.findLastIndex((message) => message?.role === "user");
+      const compatibleMatches = countMatches.filter(({ candidate }) => {
+        if (candidate?.compatibleProjectionSignature !== compatibleSignature) return false;
+        const candidateExact = candidate?.exactProjectionFingerprints;
+        const candidateCompatible = candidate?.compatibleProjectionFingerprints;
+        if (
+          !Array.isArray(candidateExact)
+          || !Array.isArray(candidateCompatible)
+          || candidateExact.length !== projection.length
+        ) return false;
+        const differing = projection
+          .map((item, index) => item.exact === candidateExact[index] ? -1 : index)
+          .filter((index) => index >= 0);
+        if (differing.length !== 1 || differing[0] !== lastUserIndex) return false;
+        const current = messages[lastUserIndex];
+        if (projection[lastUserIndex].compatible !== candidateCompatible[lastUserIndex]) {
+          return false;
+        }
+        // OpenClaw removes its private transcript marker before assemble. The
+        // remaining safe discriminator is the active user's stable runtime
+        // identity; compatibleProjectionFingerprint already proves every
+        // non-content field (including this identity) matches the candidate.
+        return [
+          current?.id,
+          current?.messageId,
+          current?.message_id,
+          current?.entryId,
+          current?.entry_id,
+          current?.timestamp,
+        ].some((value) => (
+          (typeof value === "string" && value.trim())
+          || (typeof value === "number" && Number.isFinite(value))
+        ));
+      });
+      const matches = exactMatches.length ? exactMatches : compatibleMatches;
+      const logicalKeys = new Set(matches.map(({ candidate }) => [
+        candidate?.semanticTurnId,
+        candidate?.generation,
+        candidate?.semanticTurnStartMessageCount,
+        candidate?.semanticTurnSourceNamespace,
+      ].join("\0")));
+      const selected = matches.length && logicalKeys.size === 1 ? matches[0] : null;
+      const state = selected ? queue.splice(selected.index, 1)[0] : null;
+      if (queue.length) pendingSemanticAssembles.set(key, queue);
+      else pendingSemanticAssembles.delete(key);
+      if (!state) return null;
+      const start = normalizedMessageCount(
+        state.semanticTurnStartMessageCount,
+        Number.MAX_SAFE_INTEGER,
+      );
+      return start <= messageCount ? state : null;
+    },
+    clear(params = {}) {
+      const key = resolveSessionKey(params);
+      if (!key) return;
+      semanticTurns.delete(key);
+      pendingSemanticAssembles.delete(key);
+    },
+    clearAll() {
+      semanticTurns.clear();
+      pendingSemanticAssembles.clear();
+    },
+  };
+}
+
+export function attachOgmemSource(messages, params = {}, enabled = false) {
+  if (!Array.isArray(messages)) return [];
+  if (!enabled) return messages;
+  const turnId = firstNonEmptyString(
+    params?.turnId,
+    params?.turn_id,
+    params?.runtimeTurnId,
+  );
+  const semanticTurnId = firstNonEmptyString(params?.semanticTurnId);
+  const semanticStart = normalizedMessageCount(
+    params?.semanticTurnStartMessageCount,
+    messages.length,
+  );
+  const semanticNamespace = firstNonEmptyString(params?.semanticTurnSourceNamespace);
+  const canSynthesizeSemanticIds = Boolean(
+    semanticTurnId
+      && semanticNamespace
+      && params?.semanticTurnAppendOnlyVerified === true
+      && semanticStart <= messages.length,
+  );
+  return messages.map((message, index) => {
+    if (!message || typeof message !== "object" || Array.isArray(message)) return message;
+    const { _ogmem_source: _untrustedSource, ...cleanMessage } = message;
+    const semanticIndex = index - semanticStart;
+    if (canSynthesizeSemanticIds && semanticIndex >= 0) {
+      return {
+        ...cleanMessage,
+        _ogmem_source: {
+          source_message_id: `${semanticNamespace}-${semanticIndex}`,
+          turn_id: semanticTurnId,
+          semantic_turn_attested: true,
+        },
+      };
+    }
+    const sourceMessageId = firstNonEmptyString(
+      message.id,
+      message.messageId,
+      message.message_id,
+      message.entryId,
+      message.entry_id,
+    );
+    const sourceTurnId = firstNonEmptyString(
+      turnId,
+    );
+    if (!sourceMessageId && !sourceTurnId) return cleanMessage;
+    return {
+      ...cleanMessage,
+      _ogmem_source: {
+        ...(sourceMessageId ? { source_message_id: sourceMessageId } : {}),
+        ...(sourceTurnId ? { turn_id: sourceTurnId } : {}),
+      },
+    };
+  });
+}
+
+function withOgmemSourceParams(params = {}, enabled = false) {
+  if (!enabled) return params;
+  const result = { ...params };
+  if (Array.isArray(params.messages)) {
+    result.messages = attachOgmemSource(params.messages, params, true);
+  }
+  if (params.message && typeof params.message === "object") {
+    result.message = attachOgmemSource([params.message], params, true)[0];
+  }
+  return result;
+}
+
 export async function loadRuntimeCompactionDelegate() {
   for (const specifier of ["openclaw/plugin-sdk", "openclaw/plugin-sdk/core"]) {
     try {
@@ -521,7 +1356,7 @@ export async function loadRuntimeCompactionDelegate() {
 
 function buildCompactionParams(params, cfg) {
   return {
-    ...params,
+    ...withOgmemSourceParams(params, cfg.toolResultExternalizationEnabled),
     accountId: params?.accountId || cfg.accountId,
     userId: params?.userId || cfg.userId,
     agentId: params?.agentId || cfg.agentId,
@@ -530,19 +1365,37 @@ function buildCompactionParams(params, cfg) {
   };
 }
 
-function requireSuccessfulTransportResult(method, result) {
-  if (!result) {
-    throw new Error(`og-memory ${method} failed: empty transport response`);
-  }
-  if (result.error && !degradedWriteSettled(result)) {
-    throw new Error(`og-memory ${method} failed: ${result.error}`);
-  }
-  return result;
+// OpenClaw quarantines the engine for the whole process if compact rejects.
+// Report backend failures as failed operations without replaying the write.
+function compactionFailure(method, result, reason) {
+  const { code, component } = result?.error_detail ?? {};
+  const errorDetail = typeof code === "string" && code
+    ? { code, ...(typeof component === "string" ? { component } : {}) }
+    : null;
+  const detail = reason || errorDetail?.code || result?.error_code || result?.error_type
+    || (result?.httpStatus ? `HTTP ${result.httpStatus}` : result?.status)
+    || result?.request_status || "invalid response";
+  return {
+    ...writeReceiptSummary(result ?? {}),
+    ...(errorDetail ? { error_detail: errorDetail } : {}),
+    ...(result?.httpStatus != null ? { httpStatus: result.httpStatus } : {}),
+    ...(typeof result?.retryable === "boolean" ? { retryable: result.retryable } : {}),
+    ok: false,
+    compacted: false,
+    reason: `og-memory ${method} failed: ${detail}`,
+  };
+}
+
+function compactionTransportFailed(result) {
+  return !result || typeof result !== "object" || Array.isArray(result)
+    || result.error || result.httpStatus >= 400 || result.status === "transport_error";
 }
 
 export async function prepareCompactionWithTransport({ call, params }) {
+  params.abortSignal?.throwIfAborted();
   const result = await call("prepare_compaction", params);
-  return requireSuccessfulTransportResult("prepare_compaction", result);
+  params.abortSignal?.throwIfAborted();
+  return result;
 }
 
 export async function delegateCompactionToRuntimeOrThrow({
@@ -572,7 +1425,11 @@ export async function runCompactControlFlow({
   const enhancedParams = buildCompactionParams(params, cfg);
   const prepared = await prepareCompactionWithTransport({ call, params: enhancedParams });
 
-  if (!cfg.compactTakeoverEnabled) {
+  const extractionPending = prepared?.reason === "agent_extraction_pending";
+  if (compactionTransportFailed(prepared) || (prepared.ok !== true && !extractionPending)) {
+    return compactionFailure("prepare_compaction", prepared);
+  }
+  if (!cfg.compactTakeoverEnabled || extractionPending) {
     return delegateCompactionToRuntimeOrThrow({
       params,
       runtimeDelegate,
@@ -580,32 +1437,45 @@ export async function runCompactControlFlow({
     });
   }
   if (!prepared.prepareToken) {
-    throw new Error("prepare_compaction failed: missing prepare token");
+    return compactionFailure("prepare_compaction", prepared, "missing prepare token");
   }
 
-  const result = await call("compact", {
+  const successfulResult = await call("compact", {
     ...enhancedParams,
     prepareToken: prepared.prepareToken,
   });
-  const successfulResult = requireSuccessfulTransportResult("compact", result);
+  params.abortSignal?.throwIfAborted();
   const degraded = degradedWriteSettled(successfulResult);
+  if (!degraded && (compactionTransportFailed(successfulResult) || successfulResult.ok !== true)) {
+    return compactionFailure("compact", successfulResult);
+  }
   const summary = successfulResult.result?.summary;
   if (successfulResult.compacted && degraded && (typeof summary !== "string" || !summary.trim())) {
     return delegateCompactionToRuntimeOrThrow({ params, runtimeDelegate, loadDelegate });
   }
   if ((successfulResult.ok || degraded) && successfulResult.compacted) {
-    const boundary = await persistTakeoverCompactionBoundary({
-      sessionFile: params?.sessionFile,
-      summary: successfulResult.result?.summary,
-      tokensBefore: successfulResult.result?.tokensBefore,
-      details: successfulResult.result?.details,
-      params,
-      upstreamFirstKeptEntryId: successfulResult.result?.firstKeptEntryId,
-    });
-    if (boundary?.firstKeptEntryId) {
+    try {
+      const boundary = await persistTakeoverCompactionBoundary({
+        sessionFile: params?.sessionFile,
+        summary: successfulResult.result?.summary,
+        tokensBefore: successfulResult.result?.tokensBefore,
+        details: successfulResult.result?.details,
+        params,
+        upstreamFirstKeptEntryId: successfulResult.result?.firstKeptEntryId,
+      });
+      if (!boundary?.firstKeptEntryId || !boundary?.compactionEntryId) {
+        throw new Error("Compaction boundary persistence was not confirmed");
+      }
       successfulResult.result = {
         ...(successfulResult.result ?? {}),
         firstKeptEntryId: boundary.firstKeptEntryId,
+      };
+    } catch (error) {
+      console.error("[og-memory] takeover compaction boundary failed:", error);
+      return {
+        ok: false,
+        compacted: false,
+        reason: `oGMemory backend compact completed; local compaction boundary failed: ${error.message}`,
       };
     }
   }
@@ -644,6 +1514,171 @@ export function buildLayeredComposeMessages(result, fallbackMessages = []) {
   return layeredMessages;
 }
 
+export function stripPrivateOgmemSource(messages, enabled = false) {
+  if (!Array.isArray(messages) || !enabled) return messages;
+  return messages.map((message) => {
+    if (!message || typeof message !== "object" || Array.isArray(message)) return message;
+    if (!Object.hasOwn(message, "_ogmem_source")) return message;
+    const { _ogmem_source: _privateSource, ...publicMessage } = message;
+    return publicMessage;
+  });
+}
+
+export function toolResultModelTextChars(result) {
+  const content = Array.isArray(result?.content) ? result.content : [];
+  return content.reduce((total, block) => (
+    block?.type === "text" && typeof block.text === "string"
+      ? total + block.text.length
+      : total
+  ), 0);
+}
+
+export function createFirstViewToolResultMiddleware({
+  cfg,
+  call,
+  rankingPromptForSession = () => "",
+  sessionContextForSession = () => ({}),
+  soleActiveSessionContext = () => ({}),
+  logger = console,
+}) {
+  return async (event, context = {}) => {
+    if (
+      !cfg.toolResultExternalizationEnabled
+      || !cfg.toolResultFirstViewExternalizationEnabled
+      || toolResultModelTextChars(event?.result) < cfg.toolResultFirstViewMinChars
+    ) {
+      return undefined;
+    }
+    // OpenClaw 2026.6.10 constructs the middleware runner with only
+    // `{ runtime: "openclaw" }`; the trusted session identity is carried by
+    // the host-produced event.threadId. Keep the richer context fields first
+    // for forward compatibility, then use that real runtime shape.
+    const contextSessionId = firstNonEmptyString(
+      context.sessionId,
+      context.sessionKey,
+    );
+    const eventSessionId = firstNonEmptyString(event?.threadId);
+    if (
+      contextSessionId
+      && eventSessionId
+      && contextSessionId !== eventSessionId
+    ) {
+      logger.warn?.(
+        "og-memory: first-view externalization skipped because trusted "
+          + "session identities conflict",
+      );
+      return undefined;
+    }
+    let sessionId = firstNonEmptyString(contextSessionId, eventSessionId);
+    let trustedSession = sessionId
+      ? sessionContextForSession(sessionId) || {}
+      : soleActiveSessionContext() || {};
+    if (!sessionId) sessionId = firstNonEmptyString(trustedSession.sessionId);
+    if (trustedSession.ambiguous === true) {
+      logger.warn?.(
+        "og-memory: first-view externalization skipped because trusted "
+          + "session owner identity is ambiguous",
+      );
+      return undefined;
+    }
+    if (trustedSession.stale === true) {
+      logger.warn?.(
+        "og-memory: first-view externalization skipped because trusted "
+          + "session Turn identity is stale",
+      );
+      return undefined;
+    }
+    const runtimeAgentId = firstNonEmptyString(context.agentId);
+    if (
+      runtimeAgentId
+      && trustedSession.agentId
+      && runtimeAgentId !== trustedSession.agentId
+    ) {
+      logger.warn?.(
+        "og-memory: first-view externalization skipped because trusted "
+          + "agent identities conflict",
+      );
+      return undefined;
+    }
+    const turnId = firstNonEmptyString(
+      event?.turnId,
+      context.runId,
+      trustedSession.adapterTurnNonce,
+    );
+    const toolCallId = firstNonEmptyString(event?.toolCallId);
+    const toolName = firstNonEmptyString(event?.toolName);
+    if (!sessionId || !turnId || !toolCallId || !toolName) {
+      logger.warn?.(
+        "og-memory: first-view externalization skipped because trusted "
+          + "session/turn/tool identity is incomplete",
+      );
+      return undefined;
+    }
+
+    const response = await call("govern_first_view_tool_result", {
+      sessionId,
+      adapterId: "openclaw",
+      turnId,
+      toolCallId,
+      toolName,
+      content: event.result.content,
+      rankingPrompt: firstNonEmptyString(
+        trustedSession.rankingPrompt,
+        rankingPromptForSession(sessionId),
+      ),
+      userId: firstNonEmptyString(trustedSession.userId, cfg.userId),
+      accountId: firstNonEmptyString(trustedSession.accountId, cfg.accountId),
+      agentId: firstNonEmptyString(
+        runtimeAgentId,
+        trustedSession.agentId,
+        cfg.agentId,
+      ),
+    });
+    if (
+      !response
+      || response.ok === false
+      || Number(response.externalized || 0) < 1
+      || !Array.isArray(response.content)
+    ) {
+      if (response?.ok === false || Number(response?.failed || 0) > 0) {
+        logger.warn?.(
+          "og-memory: first-view externalization failed open; using raw tool result",
+        );
+      }
+      return undefined;
+    }
+    return {
+      result: {
+        ...event.result,
+        content: response.content,
+      },
+    };
+  };
+}
+
+const ARTIFACT_RECALL_TOOL_NAMES = new Set([
+  "list_tool_result_artifacts",
+  "read_tool_result_artifact",
+  "search_tool_result_artifacts",
+  "ogmemory__list_tool_result_artifacts",
+  "ogmemory__read_tool_result_artifact",
+  "ogmemory__search_tool_result_artifacts",
+]);
+
+export function bindTrustedArtifactRecallSession(toolName, params, sessionId) {
+  if (!ARTIFACT_RECALL_TOOL_NAMES.has(String(toolName || ""))) return null;
+  const trustedSessionId = firstNonEmptyString(sessionId);
+  if (!trustedSessionId) return null;
+  const source = params && typeof params === "object" && !Array.isArray(params)
+    ? params
+    : {};
+  const { sessionId: _untrustedCamelSessionId, ...rest } = source;
+  return {
+    ...rest,
+    session_id: trustedSessionId,
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Plugin entry
 // ---------------------------------------------------------------------------
@@ -661,6 +1696,19 @@ export default {
     api.logger.info(
       `og-memory: mode=${isLocal ? "local" : "remote"}, url=${cfg.memoryApiBaseUrl}`,
     );
+    if (
+      cfg.toolResultExternalizationEnabled
+      && cfg.toolResultFirstViewExternalizationEnabled
+    ) {
+      api.logger.info(
+        "og-memory: first-view Turn state="
+          + `${cfg.authApiKey ? "hmac" : "memory-only"}, dir_sha256=`
+          + createHash("sha256")
+            .update(String(cfg.toolResultFirstViewStateDir || ""))
+            .digest("hex")
+            .slice(0, 16),
+      );
+    }
 
     // =======================================================================
     // Service lifecycle — start/stop AGFS + ContextEngine
@@ -790,7 +1838,10 @@ export default {
     };
 
     function call(method, params) {
-      return callHttp(ogmemUrl, method, params, authCfg);
+      return callHttp(ogmemUrl, method, params, {
+        ...authCfg,
+        structuredFailures: method === "prepare_compaction" || method === "compact",
+      });
     }
 
     function callAsync(method, params, requestTimeoutMs) {
@@ -801,39 +1852,289 @@ export default {
       });
     }
 
-    function extractContentText(content) {
-      if (typeof content === "string") return content;
-      if (Array.isArray(content)) {
-        return content
-          .map((b) => (typeof b === "string" ? b : b?.text || ""))
-          .join(" ")
-          .trim();
-      }
-      return String(content || "");
+    function deleteSession(params) {
+      return deleteSessionHttp(
+        ogmemUrl,
+        params.sessionId,
+        params,
+        authCfg,
+      );
     }
 
-    function extractUserIdFromTag(content) {
-      if (typeof content !== "string") return null;
-      const match = content.match(/^\[ogmem-user:\s*([^\]]+)\]/i);
-      return match ? match[1].trim() : null;
-    }
+    // OpenClaw 2026.6.10 can register the context engine and the agent
+    // tool-result middleware through separate plugin registry passes. Keep
+    // their small trusted identity ledger process-global so assemble and the
+    // post-tool middleware see the same active user-message Turn.
+    const firstViewSessionContexts = sharedFirstViewSessionContexts();
+    const firstViewDiskStateEnabled = Boolean(
+      cfg.authApiKey
+      && cfg.toolResultFirstViewStateDir,
+    );
+    const firstViewBucketFromState = (state) => ({
+      leases: new Map(
+        Array.isArray(state?.leases)
+          ? state.leases
+            .filter((value) => (
+              value
+              && typeof value.leaseKey === "string"
+              && value.leaseKey
+            ))
+            .map((value) => [value.leaseKey, value])
+          : [],
+      ),
+    });
+    const firstViewStateFromBucket = (sessionKey, bucket) => ({
+      schema_version: 1,
+      session_id: sessionKey,
+      session_sha256: createHash("sha256")
+        .update(String(sessionKey))
+        .digest("hex"),
+      leases: [...bucket.leases.entries()].map(([leaseKey, value]) => ({
+        ...value,
+        leaseKey,
+      })),
+    });
+    const loadFirstViewDiskBucket = (sessionKey) => {
+      if (!firstViewDiskStateEnabled || !sessionKey) return null;
+      const path = firstViewStatePath(cfg.toolResultFirstViewStateDir, sessionKey);
+      const state = readFirstViewDiskState(path, sessionKey, cfg.authApiKey);
+      return state ? firstViewBucketFromState(state) : null;
+    };
+    const mutateFirstViewDiskBucket = (sessionKey, operation) => {
+      if (!firstViewDiskStateEnabled || !sessionKey) return null;
+      const path = firstViewStatePath(cfg.toolResultFirstViewStateDir, sessionKey);
+      return withFirstViewStateLock(path, () => {
+        const current = readFirstViewDiskState(path, sessionKey, cfg.authApiKey);
+        const bucket = current
+          ? firstViewBucketFromState(current)
+          : { leases: new Map() };
+        const result = operation(bucket);
+        if (!bucket.leases.size) {
+          try {
+            unlinkSync(path);
+          } catch (error) {
+            if (error?.code !== "ENOENT") throw error;
+          }
+        } else {
+          writeFirstViewDiskState(
+            path,
+            firstViewStateFromBucket(sessionKey, bucket),
+            cfg.authApiKey,
+          );
+        }
+        return { bucket, result };
+      });
+    };
+    const firstViewOwnerIdentity = (params = {}) => ({
+      accountId: firstNonEmptyString(params?.accountId, cfg.accountId),
+      userId: firstNonEmptyString(params?.userId, cfg.userId),
+      agentId: firstNonEmptyString(params?.agentId, cfg.agentId),
+    });
+    const firstViewOwnerKey = (identity) => createHash("sha256")
+      .update([
+        identity.accountId,
+        identity.userId,
+        identity.agentId,
+      ].join("\0"))
+      .digest("hex");
+    const touchFirstViewSessionBucket = (sessionKey, bucket) => {
+      firstViewSessionContexts.delete(sessionKey);
+      firstViewSessionContexts.set(sessionKey, bucket);
+      while (firstViewSessionContexts.size > 1024) {
+        firstViewSessionContexts.delete(firstViewSessionContexts.keys().next().value);
+      }
+    };
+    const rememberFirstViewSessionContext = (
+      sessionKey,
+      params = {},
+      leaseKey = "",
+    ) => {
+      if (
+        !sessionKey
+        || !leaseKey
+        || !cfg.toolResultExternalizationEnabled
+        || !cfg.toolResultFirstViewExternalizationEnabled
+      ) return null;
+      const now = Date.now();
+      const identity = firstViewOwnerIdentity(params);
+      const ownerKey = firstViewOwnerKey(identity);
+      const mutate = (bucket) => {
+        const previous = bucket.leases.get(leaseKey);
+        if (previous) {
+          if (previous.ownerKey !== ownerKey) previous.ambiguous = true;
+          if (
+            !Number.isFinite(previous.lastActiveAt)
+            || now - previous.lastActiveAt > FIRST_VIEW_ACTIVE_TURN_MAX_AGE_MS
+          ) {
+            // Without a host Turn id it is unsafe to replace an expired lease:
+            // a delayed afterTurn for the old Turn could otherwise delete the
+            // newly armed identity. Stay fail-open until that lifecycle closes.
+            previous.stale = true;
+          } else if (!previous.ambiguous) {
+            previous.rankingPrompt = typeof params?.prompt === "string"
+              ? params.prompt.slice(0, 32_768)
+              : previous.rankingPrompt;
+            previous.lastActiveAt = now;
+          }
+        } else {
+          bucket.leases.set(leaseKey, {
+            rankingPrompt: typeof params?.prompt === "string"
+              ? params.prompt.slice(0, 32_768)
+              : "",
+            ...identity,
+            ownerKey,
+            adapterTurnNonce: firstNonEmptyString(
+              params?.turnId,
+              params?.runtimeContext?.currentMessageId == null
+                ? ""
+                : String(params.runtimeContext.currentMessageId),
+              `ogmfv-host-${randomUUID()}`,
+            ),
+            lastActiveAt: now,
+            stale: false,
+            ambiguous: false,
+          });
+        }
+        return { leaseKey, ownerKey };
+      };
+      try {
+        if (firstViewDiskStateEnabled) {
+          const persisted = mutateFirstViewDiskBucket(sessionKey, mutate);
+          touchFirstViewSessionBucket(sessionKey, persisted.bucket);
+          return persisted.result;
+        }
+        const bucket = firstViewSessionContexts.get(sessionKey) || { leases: new Map() };
+        const result = mutate(bucket);
+        touchFirstViewSessionBucket(sessionKey, bucket);
+        return result;
+      } catch (error) {
+        api.logger.warn?.(
+          `og-memory: first-view Turn state failed open during assemble: ${error.message}`,
+        );
+        return null;
+      }
+    };
+    const projectFirstViewBucket = (bucket) => {
+      if (!bucket || !(bucket.leases instanceof Map)) return {};
+      const now = Date.now();
+      for (const value of bucket.leases.values()) {
+        if (
+          !Number.isFinite(value?.lastActiveAt)
+          || now - value.lastActiveAt > FIRST_VIEW_ACTIVE_TURN_MAX_AGE_MS
+        ) {
+          value.stale = true;
+        }
+      }
+      if (bucket.leases.size !== 1) return { ambiguous: true };
+      const value = bucket.leases.values().next().value;
+      if (value.stale === true) return { stale: true };
+      if (value.ambiguous === true) return { ambiguous: true };
+      return value;
+    };
+    const firstViewSessionContext = (sessionKey) => {
+      let bucket;
+      try {
+        bucket = firstViewDiskStateEnabled
+          ? loadFirstViewDiskBucket(sessionKey)
+          : firstViewSessionContexts.get(sessionKey);
+      } catch (error) {
+        api.logger.warn?.(
+          `og-memory: first-view Turn state failed open during middleware: ${error.message}`,
+        );
+        return {};
+      }
+      if (bucket) touchFirstViewSessionBucket(sessionKey, bucket);
+      const projected = projectFirstViewBucket(bucket);
+      return projected && !projected.ambiguous && !projected.stale
+        ? { ...projected, sessionId: sessionKey }
+        : projected;
+    };
+    const soleActiveFirstViewSessionContext = () => {
+      if (!firstViewDiskStateEnabled) return {};
+      try {
+        const directory = secureFirstViewStateDirectory(
+          cfg.toolResultFirstViewStateDir,
+        );
+        const candidates = [];
+        for (const name of readdirSync(directory)) {
+          if (!/^[a-f0-9]{64}\.json$/u.test(name)) continue;
+          const state = readUnknownFirstViewDiskState(
+            join(directory, name),
+            cfg.authApiKey,
+          );
+          const projected = projectFirstViewBucket(
+            firstViewBucketFromState(state),
+          );
+          if (projected.ambiguous || projected.stale) continue;
+          if (projected.adapterTurnNonce) {
+            candidates.push({ ...projected, sessionId: state.session_id });
+          }
+        }
+        if (candidates.length === 1) return candidates[0];
+        return candidates.length > 1 ? { ambiguous: true } : {};
+      } catch (error) {
+        api.logger.warn?.(
+          `og-memory: first-view active Turn discovery failed open: ${error.message}`,
+        );
+        return {};
+      }
+    };
+    const clearFirstViewSessionContext = (sessionKey, leaseKey) => {
+      if (!sessionKey || !leaseKey) return;
+      try {
+        if (firstViewDiskStateEnabled) {
+          const persisted = mutateFirstViewDiskBucket(sessionKey, (bucket) => {
+            bucket.leases.delete(leaseKey);
+          });
+          if (persisted.bucket.leases.size) {
+            touchFirstViewSessionBucket(sessionKey, persisted.bucket);
+          } else {
+            firstViewSessionContexts.delete(sessionKey);
+          }
+          return;
+        }
+        const bucket = firstViewSessionContexts.get(sessionKey);
+        if (!bucket || !(bucket.leases instanceof Map)) return;
+        bucket.leases.delete(leaseKey);
+        if (!bucket.leases.size) {
+          firstViewSessionContexts.delete(sessionKey);
+          return;
+        }
+        touchFirstViewSessionBucket(sessionKey, bucket);
+      } catch (error) {
+        firstViewSessionContexts.delete(sessionKey);
+        api.logger.warn?.(
+          `og-memory: first-view Turn state cleanup failed open: ${error.message}`,
+        );
+      }
+    };
 
-    function extractUserIdFromMessages(messages) {
-      if (!Array.isArray(messages)) return null;
-      // Search user messages first
-      for (const msg of messages) {
-        if (msg?.role !== "user") continue;
-        const content = extractContentText(msg.content || "");
-        const userId = extractUserIdFromTag(content);
-        if (userId) return userId;
+    if (
+      cfg.toolResultExternalizationEnabled
+      && cfg.toolResultFirstViewExternalizationEnabled
+    ) {
+      if (typeof api.registerAgentToolResultMiddleware !== "function") {
+        api.logger.warn?.(
+          "og-memory: OpenClaw host lacks agent tool-result middleware; "
+            + "first-view externalization is unavailable",
+        );
+      } else {
+        api.registerAgentToolResultMiddleware(
+          createFirstViewToolResultMiddleware({
+            cfg,
+            call: callAsync,
+            rankingPromptForSession: (sessionId) => (
+              firstViewSessionContext(sessionId)?.rankingPrompt || ""
+            ),
+            sessionContextForSession: (sessionId) => (
+              firstViewSessionContext(sessionId)
+            ),
+            soleActiveSessionContext: soleActiveFirstViewSessionContext,
+            logger: api.logger,
+          }),
+          { runtimes: ["openclaw"] },
+        );
       }
-      // Fallback: search all messages
-      for (const msg of messages) {
-        const content = extractContentText(msg?.content || "");
-        const userId = extractUserIdFromTag(content);
-        if (userId) return userId;
-      }
-      return null;
     }
 
     function isHeartbeatContextRun(params) {
@@ -869,12 +2170,36 @@ export default {
     });
     registerOpenClawTraceHooks(api, cfg, { sessionAgents });
 
+    if (cfg.toolResultExternalizationEnabled) {
+      api.on("before_tool_call", (event, ctx) => {
+        const toolName = event?.toolName || ctx?.toolName || "";
+        if (!ARTIFACT_RECALL_TOOL_NAMES.has(String(toolName))) return;
+        const trustedSessionId = firstNonEmptyString(ctx?.sessionId);
+        if (!trustedSessionId) {
+          return {
+            block: true,
+            blockReason: "oGMemory Artifact recall requires a trusted OpenClaw session ID",
+          };
+        }
+        return {
+          params: bindTrustedArtifactRecallSession(
+            toolName,
+            event?.params,
+            trustedSessionId,
+          ),
+        };
+      });
+    }
+
+    const sessionFlushers = new Map();
     api.on("session_end", async (event, ctx) => {
       const sessionId = event?.sessionId || ctx?.sessionId || "";
       if (!sessionId) {
         sessionAgents.forget(event, ctx);
         return;
       }
+      const reason = event?.reason || "unknown";
+      const deleteRequested = reason === "deleted";
 
       const savedIdentity = sessionIdentities.get(sessionId);
       const identity = {
@@ -885,55 +2210,318 @@ export default {
       };
       sessionAgents.forget(event, ctx);
       console.log(
-        `[og-memory] session_end dispose called, sessionId=${sessionId}, reason=${event?.reason || "unknown"}`,
+        `[og-memory] session_end dispose called, sessionId=${sessionId}, reason=${reason}`,
       );
+      let disposeResult;
       try {
-        const result = await disposeWithRetry(call, { sessionId, ...identity });
-        return result;
+        const flush = sessionFlushers.get(sessionId);
+        if (flush) {
+          const flushResult = await flush();
+          if (flushResult?.ok === false && flushResult?.retryable !== false) {
+            throw new Error(
+              `pending externalization checkpoints remain for session=${sessionId}`,
+            );
+          }
+        }
+        disposeResult = await disposeWithRetry(call, { sessionId, ...identity });
       } catch (err) {
         console.error(
           `[og-memory] session_end dispose failed, sessionId=${sessionId}: ${err.message}`,
         );
+      }
+      try {
+        if (deleteRequested) {
+          const deleteResult = await deleteSessionWithRetry(deleteSession, {
+            sessionId,
+            ...identity,
+          });
+          return { dispose: disposeResult, sessionDelete: deleteResult };
+        }
+        return disposeResult;
+      } catch (err) {
+        console.error(
+          `[og-memory] session delete cleanup failed, sessionId=${sessionId}: ${err.message}`,
+        );
       } finally {
         sessionIdentities.delete(sessionId);
+        sessionFlushers.delete(sessionId);
       }
     });
 
     api.registerContextEngine("og-memory-context-engine", () => {
-      const pendingWriteReceipts = new Map();
-      const afterTurnChains = new Map();
-      const submitAfterTurn = async (params) => {
-        const sessionKey = params.sessionId || params.sessionKey;
-        const previous = afterTurnChains.get(sessionKey) || Promise.resolve();
-        const run = previous.then(async () => {
-          const pending = pendingWriteReceipts.get(sessionKey);
-          if (pending) {
-            const receipt = await pollWriteRequest(
-              ogmemUrl, pending.params, authCfg, pending.receipt,
-              performance.now() + (cfg.requestTimeoutMs ?? 300_000),
+      const instanceSessionIds = new Set();
+      const instanceSessionFlushers = new Map();
+      const engineFirstViewLeaseId = randomUUID();
+      const instanceFirstViewLeases = new Map();
+      const semanticTurnTracker = createSemanticTurnTracker();
+      const semanticTrackingEnabled = Boolean(
+        cfg.toolResultExternalizationEnabled,
+      );
+      const pendingAfterTurns = new Map();
+      const maxPendingAfterTurnsPerSession = 8;
+      const maxAfterTurnGovernanceRetries = 1;
+      const afterTurnFlushChains = new Map();
+
+      const afterTurnSessionKey = (params = {}) => firstNonEmptyString(
+        params.sessionId,
+        params.sessionKey,
+      );
+      const afterTurnCheckpointKey = (params = {}) => firstNonEmptyString(
+        params.semanticTurnSourceNamespace,
+        params.semanticTurnId,
+      );
+      const afterTurnConfirmed = (result, params) => isAfterTurnAcceptOnly(params)
+        ? writeSourceAccepted(result)
+        : degradedWriteSettled(result) || Boolean(result && result.ok !== false
+          && !["DEGRADED", "FAILED", "NEEDS_CONFIRMATION"].includes(result.request_status));
+      const enqueuePendingAfterTurn = (params) => {
+        const sessionKey = afterTurnSessionKey(params);
+        if (!sessionKey) return false;
+        let snapshot;
+        try {
+          // Retry the exact JSON Turn snapshot that was append-only attested.
+          // OpenClaw can mutate nested content blocks in place after this hook.
+          snapshot = JSON.parse(JSON.stringify(params));
+        } catch (error) {
+          console.error(
+            `[og-memory] cannot queue non-JSON after_turn Turn snapshot for `
+              + `session=${sessionKey}: ${error.message}`,
+          );
+          return false;
+        }
+        const queue = pendingAfterTurns.get(sessionKey) || [];
+        const checkpointKey = afterTurnCheckpointKey(snapshot);
+        const existing = checkpointKey
+          ? queue.findIndex((item) => item.checkpointKey === checkpointKey)
+          : -1;
+        const previousAttempts = existing >= 0
+          ? Number(queue[existing]?.attempts || 0)
+          : 0;
+        const item = {
+          checkpointKey,
+          params: snapshot,
+          attempts: previousAttempts,
+          fallbackToken: "",
+          receipt: existing >= 0 && JSON.stringify(queue[existing].params) === JSON.stringify(snapshot)
+            ? queue[existing].receipt : null,
+        };
+        if (existing >= 0) queue[existing] = item;
+        else queue.push(item);
+        while (queue.length > maxPendingAfterTurnsPerSession) {
+          queue.shift();
+          console.error(
+            `[og-memory] after_turn retry queue overflow for session=${sessionKey}; `
+              + "dropped oldest Turn snapshot",
+          );
+        }
+        pendingAfterTurns.set(sessionKey, queue);
+        return true;
+      };
+      const flushPendingAfterTurns = async (sessionKey) => {
+        const queue = pendingAfterTurns.get(sessionKey) || [];
+        let lastResult = null;
+        while (queue.length) {
+          const attempted = queue[0];
+          attempted.attempts = Number(attempted.attempts || 0) + 1;
+          const acceptOnly = isAfterTurnAcceptOnly(attempted.params);
+          lastResult = !acceptOnly && attempted.receipt?.retry_action === "poll"
+            ? await pollWriteRequest(ogmemUrl, attempted.params, authCfg, attempted.receipt, performance.now() + 300_000)
+            : await callAsync("after_turn", attempted.params);
+          if (!acceptOnly && lastResult?.retry_action === "poll") {
+            attempted.receipt = lastResult;
+            break;
+          }
+          attempted.fallbackToken = firstNonEmptyString(
+            lastResult?.toolResultGovernanceFallbackToken,
+            attempted.fallbackToken,
+          );
+          if (afterTurnConfirmed(lastResult, attempted.params)) {
+            // A concurrent Turn snapshot can supersede the same semantic-turn
+            // slot while this request is in flight. Never remove that newer
+            // snapshot merely because the older request succeeded.
+            if (queue[0] !== attempted) break;
+            queue.shift();
+            continue;
+          }
+          if (acceptOnly && lastResult?.observation_status) break;
+          if (lastResult?.retryable === false) {
+            if (queue[0] !== attempted) break;
+            queue.shift();
+            console.error(
+              `[og-memory] ending after_turn Turn retry for session=${sessionKey}, `
+                + `checkpoint=${attempted.checkpointKey || "unknown"}, `
+                + `receipt=${JSON.stringify(writeReceiptSummary(lastResult))}`,
             );
-            if (writeRequestNeedsPoll(receipt)) {
-              pending.receipt = receipt;
-              return receipt;
+            continue;
+          }
+          if (attempted.attempts > maxAfterTurnGovernanceRetries) {
+            if (queue[0] !== attempted) break;
+            const fallbackToken = firstNonEmptyString(
+              lastResult?.toolResultGovernanceFallbackToken,
+              attempted.fallbackToken,
+            );
+            if (fallbackToken) {
+              const fallbackResult = await callAsync("after_turn", {
+                ...attempted.params,
+                toolResultGovernanceFallbackToken: fallbackToken,
+              });
+              if (queue[0] !== attempted) break;
+              if (afterTurnConfirmed(fallbackResult, attempted.params)) {
+                queue.shift();
+                lastResult = fallbackResult;
+                console.error(
+                  `[og-memory] persisted original Turn snapshot after `
+                    + `${maxAfterTurnGovernanceRetries} externalization retries `
+                    + `for session=${sessionKey}, `
+                    + `checkpoint=${attempted?.checkpointKey || "unknown"}; `
+                    + "later checkpoints remain eligible for externalization",
+                );
+                continue;
+              }
+              if (acceptOnly && fallbackResult?.observation_status) {
+                lastResult = fallbackResult;
+                break;
+              }
+              queue.shift();
+              lastResult = {
+                ok: false,
+                retryable: false,
+                status: "tool_result_governance_fallback_failed",
+                abandoned: true,
+                abandonedCheckpoints: 1,
+                attempts: attempted.attempts,
+                retries: maxAfterTurnGovernanceRetries,
+                lastStatus: fallbackResult?.status || "fallback_unavailable",
+              };
+              console.error(
+                `[og-memory] original-Turn-snapshot fallback failed after `
+                  + `${maxAfterTurnGovernanceRetries} externalization retries `
+                  + `for session=${sessionKey}, `
+                  + `checkpoint=${attempted?.checkpointKey || "unknown"}`,
+              );
+              continue;
             }
-            pendingWriteReceipts.delete(sessionKey);
+            queue.shift();
+            const abandonedStatus = lastResult?.status || "store_unavailable";
+            lastResult = {
+              ok: false,
+              retryable: false,
+              status: "tool_result_governance_abandoned",
+              abandoned: true,
+              abandonedCheckpoints: 1,
+              attempts: attempted.attempts,
+              retries: maxAfterTurnGovernanceRetries,
+              lastStatus: abandonedStatus,
+            };
+            console.error(
+              `[og-memory] abandoning after_turn Turn snapshot after `
+                + `${maxAfterTurnGovernanceRetries} retries `
+                + `(${attempted.attempts} total attempts) for session=${sessionKey}, `
+                + `checkpoint=${attempted?.checkpointKey || "unknown"}; `
+                + "server did not authorize original-Turn-snapshot fallback",
+            );
+            continue;
           }
-          const result = await callAsync("after_turn", params);
-          if (result && writeRequestNeedsPoll(result)) {
-            pendingWriteReceipts.set(sessionKey, { params, receipt: result });
-          }
-          if (result && ["DEGRADED", "FAILED", "NEEDS_CONFIRMATION", "UNKNOWN"].includes(result.request_status)) {
-            console.error(`[og-memory] after_turn receipt: ${JSON.stringify(writeReceiptSummary(result))}`);
-          }
-          return result;
-        });
+          break;
+        }
+        if (queue.length) pendingAfterTurns.set(sessionKey, queue);
+        else pendingAfterTurns.delete(sessionKey);
+        return lastResult;
+      };
+      const serializeAfterTurnFlush = (sessionKey, operation) => {
+        const previous = afterTurnFlushChains.get(sessionKey) || Promise.resolve();
+        const run = previous.then(operation, operation);
         const tail = run.catch(() => null);
-        afterTurnChains.set(sessionKey, tail);
+        afterTurnFlushChains.set(sessionKey, tail);
         void tail.then(() => {
-          if (afterTurnChains.get(sessionKey) === tail) afterTurnChains.delete(sessionKey);
+          if (afterTurnFlushChains.get(sessionKey) === tail) {
+            afterTurnFlushChains.delete(sessionKey);
+          }
         });
         return run;
       };
+      const clearFirstViewLeasesForSession = (sessionKey) => {
+        const leases = instanceFirstViewLeases.get(sessionKey);
+        if (!leases) return;
+        for (const leaseKey of leases.values()) {
+          clearFirstViewSessionContext(sessionKey, leaseKey);
+        }
+        instanceFirstViewLeases.delete(sessionKey);
+      };
+      const flushAndClearSession = async (sessionKey) => {
+        let pendingResult = null;
+        if (sessionKey && pendingAfterTurns.has(sessionKey)) {
+          // afterTurn already made the initial request. Cleanup consumes the
+          // remaining bounded retry budget in one call so dispose/session_end
+          // cannot remain pending forever when the Artifact store stays down.
+          for (
+            let retry = 1;
+            retry <= maxAfterTurnGovernanceRetries
+              && pendingAfterTurns.has(sessionKey);
+            retry += 1
+          ) {
+            pendingResult = await serializeAfterTurnFlush(
+              sessionKey,
+              () => flushPendingAfterTurns(sessionKey),
+            );
+            if (
+              pendingAfterTurns.has(sessionKey)
+              && pendingResult?.retryable !== true
+            ) break;
+          }
+          if (pendingAfterTurns.has(sessionKey) && pendingResult?.observation_status
+              && isAfterTurnAcceptOnly(pendingAfterTurns.get(sessionKey)[0].params)) {
+            return pendingResult;
+          }
+          if (pendingAfterTurns.has(sessionKey)) {
+            const abandonedCheckpoints = (
+              pendingAfterTurns.get(sessionKey) || []
+            ).length;
+            pendingAfterTurns.delete(sessionKey);
+            console.error(
+              `[og-memory] abandoning ${abandonedCheckpoints} after_turn `
+                + `Turn snapshot(s) after cleanup exhausted its retry budget `
+                + `for session=${sessionKey}; an authorized original-Turn-snapshot `
+                + "fallback could not be completed",
+            );
+          }
+        }
+        semanticTurnTracker.clear({ sessionId: sessionKey });
+        pendingAfterTurns.delete(sessionKey);
+        clearFirstViewLeasesForSession(sessionKey);
+        const ownedFlusher = instanceSessionFlushers.get(sessionKey);
+        if (ownedFlusher && sessionFlushers.get(sessionKey) === ownedFlusher) {
+          sessionFlushers.delete(sessionKey);
+        }
+        instanceSessionFlushers.delete(sessionKey);
+        instanceSessionIds.delete(sessionKey);
+        return { ok: true };
+      };
+      const registerInstanceSession = (sessionKey) => {
+        if (!sessionKey) return;
+        instanceSessionIds.add(sessionKey);
+        let flusher = instanceSessionFlushers.get(sessionKey);
+        if (!flusher) {
+          flusher = () => flushAndClearSession(sessionKey);
+          instanceSessionFlushers.set(sessionKey, flusher);
+        }
+        sessionFlushers.set(sessionKey, flusher);
+      };
+      const clearAllInstanceState = () => {
+        semanticTurnTracker.clearAll();
+        pendingAfterTurns.clear();
+        for (const sessionKey of instanceFirstViewLeases.keys()) {
+          clearFirstViewLeasesForSession(sessionKey);
+        }
+        for (const [sessionKey, flusher] of instanceSessionFlushers.entries()) {
+          if (sessionFlushers.get(sessionKey) === flusher) {
+            sessionFlushers.delete(sessionKey);
+          }
+        }
+        instanceSessionFlushers.clear();
+        instanceSessionIds.clear();
+      };
+
       return ({
       info: {
         id: "og-memory-context-engine",
@@ -946,23 +2534,69 @@ export default {
         params = withSessionAgent(params);
         if (!cfg.autoCapture) return { ingested: false };
         if (isHeartbeatContextRun(params)) return { ingested: false };
-        return call("ingest", params);
+        return call(
+          "ingest",
+          withOgmemSourceParams(params, cfg.toolResultExternalizationEnabled),
+        );
       },
 
       async assemble(params) {
         params = withSessionAgent(params);
         const messages = params?.messages || [];
+        const sessionKey = afterTurnSessionKey(params);
+        if (sessionKey) {
+          registerInstanceSession(sessionKey);
+        }
+        if (
+          cfg.toolResultExternalizationEnabled
+          && sessionKey
+          && pendingAfterTurns.has(sessionKey)
+        ) {
+          await serializeAfterTurnFlush(
+            sessionKey,
+            () => flushPendingAfterTurns(sessionKey),
+          );
+        }
+        if (
+          sessionKey
+          && !pendingAfterTurns.has(sessionKey)
+        ) {
+          const ownerKey = firstViewOwnerKey(firstViewOwnerIdentity(params));
+          const leases = instanceFirstViewLeases.get(sessionKey) || new Map();
+          const leaseKey = leases.get(ownerKey)
+            || `${engineFirstViewLeaseId}:${randomUUID()}`;
+          const remembered = rememberFirstViewSessionContext(
+            sessionKey,
+            params,
+            leaseKey,
+          );
+          if (remembered) {
+            leases.set(ownerKey, leaseKey);
+            instanceFirstViewLeases.set(sessionKey, leases);
+          }
+        }
+        // First-view tool externalization needs session context even without recall.
         if (!cfg.autoRecall) {
           return { messages, estimatedTokens: 0, systemPromptAddition: "" };
         }
+        const semanticTurn = semanticTrackingEnabled
+          ? semanticTurnTracker.take(params)
+          : null;
+        const semanticParams = withSemanticTurnParams(
+          params,
+          semanticTurn,
+          semanticTrackingEnabled,
+        );
+        const externalizationParams = withExternalizationSemanticTurnModeParams(
+          semanticParams,
+          cfg.toolResultExternalizationEnabled,
+        );
 
-        const taggedUserId = extractUserIdFromMessages(messages);
-        if (taggedUserId) {
-          console.log(`[og-memory] assemble: extracted userId from tag: ${taggedUserId}`);
-        }
         const enhancedParams = {
-          ...params,
-          userId: params?.userId || cfg.userId || taggedUserId,
+          ...withOgmemSourceParams(externalizationParams, cfg.toolResultExternalizationEnabled),
+          // Identity must come from the trusted host/configuration boundary.
+          // Conversation text is untrusted and must never select an owner.
+          userId: params?.userId || cfg.userId,
           accountId: params?.accountId || cfg.accountId,
           agentId: params?.agentId || cfg.agentId,
         };
@@ -993,37 +2627,6 @@ export default {
           };
         }
 
-        // Full compose snapshot for tests/e2e/eval.py (one JSON per session key, every assemble)
-        // ALWAYS write snapshot, even if empty, for debugging
-        try {
-          const wsDir = "/tmp/ogmem_ws";
-          mkdirSync(wsDir, { recursive: true });
-          const wsKey = params?.sessionKey || params?.sessionId || "unknown";
-          const composeSnapshot = {
-            estimatedTokens: result.estimatedTokens ?? 0,
-            archiveCount: result.archiveCount ?? 0,
-            archiveIncluded: result.archiveIncluded ?? false,
-            stats: result.stats ?? {},
-            budgetUsedBySlot: result.budgetUsedBySlot ?? {},
-            openLoops: result.openLoops ?? [],
-            uncertainties: result.uncertainties ?? [],
-            identityContext: result.identityContext ?? "",
-            episodicContext: result.episodicContext ?? "",
-            sessionContext: result.sessionContext ?? "",
-            taskContext: result.taskContext ?? "",
-            retrievedEvidence: result.retrievedEvidence ?? "",
-            composeMessagesCount: Array.isArray(result.messages) ? result.messages.length : 0,
-            systemPromptAddition: result.systemPromptAddition ?? "",
-            systemPromptSuffix: result.systemPromptSuffix ?? "",
-            memoryUserMessage: result.memoryUserMessage ?? "",
-          };
-          const snapshotPath = `${wsDir}/${wsKey}.compose.json`;
-          writeFileSync(snapshotPath, JSON.stringify(composeSnapshot, null, 2), "utf-8");
-          console.log(`[og-memory] Wrote compose snapshot: ${snapshotPath}`);
-        } catch (e) {
-          console.error(`[og-memory] Failed to write snapshot: ${e.message}`);
-        }
-
         // All context layers as "user" role messages for KV-cache efficiency.
         // systemPromptAddition is empty — profile in user msg avoids invalidating
         // the stable system prompt KV-cache when profile updates.
@@ -1033,27 +2636,23 @@ export default {
         // Build layered messages for KV-cache efficiency:
         // Stable prefix (profile, episodic) -> conversation history -> dynamic suffix (session, WS)
         // This maximizes KV-cache reuse: stable prefix + conversation prefix cached across turns.
-        const layeredMessages = buildLayeredComposeMessages(result, params.messages ?? []);
+        const publicResult = cfg.toolResultExternalizationEnabled
+          ? {
+              ...result,
+              // _ogmem_source is an oGMemory transport envelope. Even if an
+              // older/misconfigured server echoes it, it must not become part
+              // of OpenClaw's model-facing transcript. Trusted source and
+              // attestation fields remain intact.
+              messages: stripPrivateOgmemSource(result.messages, true),
+            }
+          : result;
+        const layeredMessages = buildLayeredComposeMessages(
+          publicResult,
+          params.messages ?? [],
+        );
 
         console.log(`[og-memory] assemble return: ${layeredMessages.length} msgs, ws_injected=${!!result.retrievedEvidence}, first_3_roles=${layeredMessages.slice(0,3).map(m=>m.role).join(',')}`);
         console.log(`[og-memory] assemble params keys: ${Object.keys(params || {}).join(',')}, sessionKey=${params?.sessionKey}, sessionId=${params?.sessionId}`);
-
-        // Write WS to temp file for eval.py (backward compat: working-set text only)
-        // ALWAYS write WS file, even if empty, for debugging
-        try {
-          const wsDir = "/tmp/ogmem_ws";
-          mkdirSync(wsDir, { recursive: true });
-          const wsKey = params?.sessionKey || params?.sessionId || "unknown";
-          const wsPath = `${wsDir}/${wsKey}.txt`;
-          writeFileSync(wsPath, result.retrievedEvidence || "", "utf-8");
-          if (result.retrievedEvidence) {
-            console.log(`[og-memory] Wrote working set: ${wsPath} (${result.retrievedEvidence.length} chars)`);
-          } else {
-            console.log(`[og-memory] Wrote empty working set: ${wsPath}`);
-          }
-        } catch (e) {
-          console.error(`[og-memory] Failed to write working set: ${e.message}`);
-        }
 
         return {
           messages: layeredMessages,
@@ -1090,6 +2689,21 @@ export default {
               messages: filtered.messages,
               prePromptMessageCount: filtered.prefixCount,
             };
+        if (
+          cfg.toolResultExternalizationEnabled
+          && cfg.toolResultFirstViewExternalizationEnabled
+        ) {
+          const completedSessionKey = afterTurnSessionKey(lifecycleParams);
+          if (completedSessionKey) {
+            const leases = instanceFirstViewLeases.get(completedSessionKey);
+            if (leases) {
+              for (const leaseKey of leases.values()) {
+                clearFirstViewSessionContext(completedSessionKey, leaseKey);
+              }
+              instanceFirstViewLeases.delete(completedSessionKey);
+            }
+          }
+        }
         // Session cleanup still needs the host identity when capture is disabled.
         const identity = {
           accountId: lifecycleParams?.accountId || cfg.accountId,
@@ -1101,28 +2715,84 @@ export default {
           sessionIdentities.set(lifecycleParams.sessionId, identity);
         }
         // Only capture work is skipped; local lifecycle bookkeeping remains active.
-        if (!cfg.autoCapture) return;
+        if (!cfg.autoCapture || !filtered.messages.length) return;
+        const semanticTurn = semanticTrackingEnabled
+          ? semanticTurnTracker.update(lifecycleParams)
+          : null;
+        const semanticParams = withSemanticTurnParams(
+          lifecycleParams,
+          semanticTurn,
+          semanticTrackingEnabled,
+        );
+        const externalizationParams = withExternalizationSemanticTurnModeParams(
+          semanticParams,
+          cfg.toolResultExternalizationEnabled,
+        );
 
-        // EXTRACT userId from tagged message
-        const taggedUserId = extractUserIdFromMessages(filtered.messages);
-        if (taggedUserId) {
-          console.log(`[og-memory] afterTurn: extracted userId from tag: ${taggedUserId}`);
+        const currentSessionKey = (
+          cfg.toolResultExternalizationEnabled
+        )
+          ? afterTurnSessionKey(lifecycleParams)
+          : firstNonEmptyString(lifecycleParams?.sessionId);
+        if (currentSessionKey) {
+          registerInstanceSession(currentSessionKey);
         }
 
-        console.log(`[og-memory] afterTurn called, sessionId=${params?.sessionId || "unknown"}, messages=${messages.length}, userId=${taggedUserId || params?.userId || "(none)"}`);
+        console.log(`[og-memory] afterTurn called, sessionId=${lifecycleParams?.sessionId || "unknown"}, messages=${filtered.messages.length}, userId=${lifecycleParams?.userId || cfg.userId || "(none)"}`);
 
         // Always route through server's after_turn endpoint
         // It handles: session buffer → memory extraction → write AGFS → index → archive
         const enhancedParams = {
-          ...lifecycleParams,
+          ...withOgmemSourceParams(externalizationParams, cfg.toolResultExternalizationEnabled),
           ...identity,
           commitTokenThreshold: cfg.commitTokenThreshold,
+          wait: !isAfterTurnAcceptOnly(lifecycleParams),
         };
 
-        return submitAfterTurn(enhancedParams);
+        if (cfg.toolResultExternalizationEnabled) {
+          semanticTurnTracker.enqueue(lifecycleParams, semanticTurn);
+        }
+        if (cfg.toolResultExternalizationEnabled || isAfterTurnAcceptOnly(enhancedParams)) {
+          const sessionKey = afterTurnSessionKey(enhancedParams);
+          if (sessionKey && enqueuePendingAfterTurn(enhancedParams)) {
+            return serializeAfterTurnFlush(
+              sessionKey,
+              () => flushPendingAfterTurns(sessionKey),
+            );
+          }
+          if (sessionKey) {
+            return {
+              ok: false,
+              retryable: false,
+              status: "invalid_after_turn_payload",
+            };
+          }
+        }
+        return call("after_turn", enhancedParams);
       },
 
       async dispose() {
+        const sessionIds = [...instanceSessionIds];
+        let deferredResult = null;
+        let cleanupError = null;
+        for (const sessionId of sessionIds) {
+          console.log(`[og-memory] dispose called, sessionId=${sessionId}`);
+          try {
+            const cleanupResult = await flushAndClearSession(sessionId);
+            if (cleanupResult?.ok === false && deferredResult == null) {
+              console.error(
+                `[og-memory] dispose deferred for session=${sessionId}; `
+                  + "retryable after_turn checkpoints remain",
+              );
+              deferredResult = cleanupResult;
+            }
+          } catch (error) {
+            cleanupError ||= error;
+          }
+        }
+        if (instanceSessionIds.size === 0) clearAllInstanceState();
+        if (cleanupError) throw cleanupError;
+        if (deferredResult) return deferredResult;
         return { disposed: true, flushed: false, reason: "run_cleanup" };
       },
     })});

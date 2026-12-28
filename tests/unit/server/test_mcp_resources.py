@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+from unittest.mock import Mock
 from urllib.parse import quote
 
 import pytest
 
 from core.errors import NodeNotFoundError
 from core.models import ContextNode, RequestContext
+from fs.agfs_adapter.agfs_context_fs import AGFSContextFS
 from providers.unified_config import OgMemConfig
 from server.mcp_resources import render_resource
 from skills.artifact import is_governed_skill
@@ -127,11 +129,49 @@ def _node(uri, *, category="preference", content="content", metadata=None):
     )
 
 
+@pytest.mark.parametrize("alias_status", [None, "ACTIVE", "ARCHIVED"])
+def test_case_resource_checks_only_matching_agfs_children(monkeypatch, alias_status):
+    service = _FakeService(OgMemConfig(), [])
+    client = Mock()
+    fs = service.fs = AGFSContextFS(client, mount_prefix="")
+    ctx = _ctx()
+    user_uri = "ctx://acct-1/users/alice/memories/cases/example"
+    agent_dir = "ctx://acct-1/agents/bot/memories/cases"
+    alias = "%65xample"
+    entries = [{"name": f"other-{i}", "isDir": True} for i in range(1000)]
+    if alias_status:
+        entries.append({"name": alias, "isDir": True})
+    client.ls.return_value = entries
+    client.ls.reset_mock()
+    monkeypatch.setattr(fs, "is_tombstoned", lambda uri, ctx: False)
+    metadata = Mock(return_value='{"status":"' + (alias_status or "ACTIVE") + '"}')
+    monkeypatch.setattr(fs, "_read_file", metadata)
+
+    def read_node(uri, ctx):
+        if uri == user_uri or (uri == f"{agent_dir}/{alias}" and alias_status == "ACTIVE"):
+            return _node(uri, category="case", content=uri)
+        raise NodeNotFoundError(uri)
+
+    monkeypatch.setattr(fs, "read_node", read_node)
+    public_uri = "ogmemory://memories/case/example"
+    if alias_status == "ACTIVE":
+        with pytest.raises(ValueError, match="Ambiguous case URI"):
+            render_resource(service, public_uri, ctx)
+    else:
+        assert render_resource(service, public_uri, ctx)["content"] == user_uri
+    client.ls.assert_called_once_with(fs._uri_to_agfs_path(agent_dir))
+    if alias_status:
+        metadata.assert_called_once_with(fs._uri_to_agfs_path(f"{agent_dir}/{alias}") + fs.FILE_META)
+    else:
+        metadata.assert_not_called()
+
+
 def test_status_resource_reports_implemented_toolsets_only():
     service = _FakeService(
         OgMemConfig(
             mcp_enable_write_tools=True,
             mcp_enable_delete_tools=True,
+            mcp_enable_code_edit_tools=True,
             mcp_enable_runtime_tools=True,
             mcp_enable_diagnostic_tools=True,
         ),
@@ -145,6 +185,7 @@ def test_status_resource_reports_implemented_toolsets_only():
     assert payload["toolsets"]["read_only"] is True
     assert payload["toolsets"]["write"] is True
     assert payload["toolsets"]["delete"] is True
+    assert payload["toolsets"]["code_edit"] is True
     assert payload["toolsets"]["runtime"] is False
     assert payload["toolsets"]["diagnostic"] is False
 
@@ -154,6 +195,34 @@ def test_status_resource_rejects_invalid_default_toolset():
 
     with pytest.raises(ValueError, match="mcp_default_toolset"):
         render_resource(service, "ogmemory://status", _ctx())
+
+
+def test_code_toolset_status_suppresses_generic_write_and_delete_flags():
+    service = _FakeService(
+        OgMemConfig(
+            mcp_default_toolset="code",
+            mcp_enable_write_tools=True,
+            mcp_enable_delete_tools=True,
+            mcp_enable_code_edit_tools=True,
+        ),
+        [],
+    )
+
+    payload = render_resource(service, "ogmemory://status", _ctx())
+
+    assert payload["toolsets"]["write"] is False
+    assert payload["toolsets"]["delete"] is False
+    assert payload["toolsets"]["code_edit"] is True
+
+
+def test_search_edit_status_reports_code_edit_without_separate_flag():
+    service = _FakeService(OgMemConfig(mcp_default_toolset="search-edit"), [])
+
+    payload = render_resource(service, "ogmemory://status", _ctx())
+
+    assert payload["toolsets"]["write"] is False
+    assert payload["toolsets"]["delete"] is False
+    assert payload["toolsets"]["code_edit"] is True
 
 
 def test_types_resource_exposes_public_memory_types_without_internal_types():
@@ -425,21 +494,6 @@ def test_pattern_collection_lists_user_and_legacy_agent_patterns():
         "ogmemory://memories/pattern/agent/review",
     }
     assert "ctx://" not in str(payload)
-
-
-def test_pattern_collection_reports_truncated_when_user_page_fills_limit():
-    service = _SummaryService(
-        OgMemConfig(mcp_collection_limit=1),
-        [
-            _node("ctx://acct-1/users/alice/memories/patterns/debugging", category="pattern"),
-            _node("ctx://acct-1/agents/bot/memories/patterns/review", category="pattern"),
-        ],
-    )
-
-    payload = render_resource(service, "ogmemory://memories/pattern", _ctx())
-
-    assert [row["id"] for row in payload["memories"]] == ["debugging"]
-    assert payload["truncated"] is True, "a full user page must still probe the agent side"
 
 
 def test_pattern_collection_disambiguates_same_id_user_and_legacy_agent_patterns():

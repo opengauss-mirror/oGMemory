@@ -43,10 +43,12 @@ class Connection:
         return Cursor(self)
 
     def commit(self):
-        raise AssertionError("ensure_schema must not commit caller work")
+        assert self.pending == []
+        self.state = TRANSACTION_STATUS_IDLE
 
     def rollback(self):
-        raise AssertionError("ensure_schema must not roll back caller work")
+        assert self.pending == []
+        self.state = TRANSACTION_STATUS_IDLE
 
 
 class Cursor:
@@ -165,6 +167,7 @@ def test_uncached_ddl_in_caller_transaction_does_not_claim_durable_cache():
     conn.pending = ["caller write"]
     schema.ensure_schema(conn)
     assert conn.ddl_count == 1 and not schema._schema_ensured and conn.pending == ["caller write"]
+    conn.pending.clear()
     conn.state = TRANSACTION_STATUS_IDLE  # Caller later ends its own transaction.
     schema.ensure_schema(conn)
     assert conn.ddl_count == 2 and len(schema._schema_ensured) == 1

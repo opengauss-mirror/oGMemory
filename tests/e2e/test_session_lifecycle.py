@@ -10,12 +10,13 @@ Run:
 """
 
 import json
+import os
 import sys
 import time
 import urllib.error
 import urllib.request
 
-BASE = "http://localhost:8090/api/v1"
+BASE = os.environ.get("OGMEM_TEST_HTTP_BASE_URL", "http://localhost:8090/api/v1")
 SESSION_ID = "e2e-session-001"
 
 
@@ -250,12 +251,15 @@ def test_session_lifecycle():
 
     from providers.unified_config import OgMemConfig
     from server.memory_service import MemoryService
+    from tests.fast_summary_llm import FastSummaryLLM
 
     http_server = importlib.import_module("server.app")
     service = MemoryService(config=OgMemConfig(
         provider="mock", embedding_provider="mock", vector_db_type="memory",
+        agfs_base_url=os.environ.get("AGFS_BASE_URL", "http://localhost:1833"),
         after_turn_threshold=100_000,
     ))
+    service._llm = FastSummaryLLM()
     server = make_server("127.0.0.1", 0, http_server.app, threaded=True)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     with patch.object(http_server, "_service", service), patch.dict(

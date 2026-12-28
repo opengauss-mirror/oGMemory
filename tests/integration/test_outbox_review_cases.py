@@ -4,6 +4,7 @@ import json
 import os
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from contextvars import copy_context
 from uuid import uuid4
 
 import pytest
@@ -35,7 +36,7 @@ def test_sql_active_claim_completes_after_queue_timeout(sql_runtime):
         assert owned
         independent, _ = publish(store, ctx, "other", "Second receiver ready.")
         with ThreadPoolExecutor(1) as pool:
-            rows = pool.submit(successor.claim_batch, "successor", 1, 0).result()
+            rows = pool.submit(copy_context().run, successor.claim_batch, "successor", 1, 0).result()
         emit("RESPONSE independent claim", [row[1].event_id for row in rows])
         assert [row[1].event_id for row in rows] == [independent.event_id]
         claimed = [row[1].event_id for row in rows if row[1].event_id == event.event_id]
@@ -189,11 +190,11 @@ def test_late_projection_keeps_latest_published_text(native_agfs, monkeypatch, p
                 emit("REQUEST move", {"from": node.uri, "to": node.uri + "-moved"})
                 fs.move_node(node.uri, node.uri + "-moved", ctx)
 
-        def delayed_delete(ids):
+        def delayed_delete(ids, **kwargs):
             emit("REQUEST rollback delete", ids)
             entered.set()
             assert resume.wait(45)
-            delete(ids)
+            delete(ids, **kwargs)
 
         monkeypatch.setattr(index, "upsert", move_after_upsert)
         monkeypatch.setattr(target, "delete", delayed_delete)
@@ -253,7 +254,7 @@ def test_late_projection_keeps_latest_published_text(native_agfs, monkeypatch, p
             )
             emit("RESPONSE successor projection", newer)
             successor_texts = [
-                index.get_record(row["id"]).text for row in latest.payload["records"]
+                index.get_record(row["id"], account_id=ctx.account_id).text for row in latest.payload["records"]
             ]
             emit("RESPONSE before late write", successor_texts)
             assert successor_texts and all("Friday" in text for text in successor_texts)
@@ -264,7 +265,7 @@ def test_late_projection_keeps_latest_published_text(native_agfs, monkeypatch, p
         except RuntimeError as exc:
             late_result = {"error": str(exc)}
         emit("RESPONSE late projection", late_result)
-    saved = [index.get_record(record["id"]) for record in latest.payload["records"]]
+    saved = [index.get_record(record["id"], account_id=ctx.account_id) for record in latest.payload["records"]]
     texts = [record.text if record else None for record in saved]
     remaining = successor.count_unfinished(ctx.account_id)
     emit("RESPONSE final state", {"texts": texts, "unfinished": remaining})

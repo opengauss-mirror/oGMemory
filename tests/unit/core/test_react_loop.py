@@ -303,6 +303,17 @@ class TestTimeout:
 
 class TestLLMException:
 
+    def test_run_propagates_tool_protocol_failure(self):
+        from core.errors import ToolCallProtocolError
+
+        original = ToolCallProtocolError("invalid tool arguments")
+        llm = Mock()
+        llm.complete_with_tools_messages = Mock(side_effect=original)
+        with pytest.raises(ToolCallProtocolError) as caught:
+            MockReactLoop(llm=llm).run(_ctx(), _task_ctx())
+        assert caught.value is original
+        llm.complete_with_tools_messages.assert_called_once()
+
     def test_llm_exception_returns_empty(self):
         """LLM throws on first call → empty result, no crash.
 

@@ -56,8 +56,42 @@ claude
 关闭自动写入时不创建或推进 `.ingest-offset`，也不会发起 after-turn 重试；
 重新开启后，从上次成功写入的偏移继续同步，因此关闭期间的对话可能被补录。
 这些开关控制自动记忆流程：Trace 仍会上传（包括消息内容，可通过
-`OGMEM_TRACE_CAPTURE_CONTENT=0` 仅保留元数据）。
-显式 `/og-add-history`、`/og-compose` 和 MCP 工具保持可用。
+`OGMEM_TRACE_CAPTURE_CONTENT=0` 仅保留元数据），Read/Bash 输出过滤仍遵循自身配置。
+显式 `/og-add-history`、`/og-compose` 和 MCP 工具不受这两个开关影响；
+`OGMEM_CODE_MEMORY_ONLY=true` 仍优先跳过通用 Trace 和会话写入。
+
+### 原文恢复的 MCP 前置条件（可选）
+
+Read/Bash 输出过滤通过 oGMemory HTTP API 工作；过滤后的原文恢复需要 Claude
+另外连接 oGMemory MCP。插件不会自动启动 MCP，也不会把用户的地址或密钥写入插件包。
+
+1. 启动 oGMemory MCP（或使用已经运行的服务），例如：
+
+   ```bash
+   ogmem mcp --transport streamable-http --config /absolute/path/ogmem.yaml
+   ```
+
+2. 使用 Claude Code 的 MCP 命令添加 `ogmemory`。地址使用实际的 MCP 地址，
+   并让 `X-Agent-ID` 与插件的 Agent 身份保持一致：
+
+   ```bash
+   claude mcp add --transport http --scope user ogmemory \
+     http://127.0.0.1:8091/mcp \
+     --header "X-API-Key: <tenant-key>" \
+     --header "X-Account-ID: acct-1" \
+     --header "X-User-ID: user-1" \
+     --header "X-Agent-ID: claude-code"
+   ```
+
+3. 运行 `claude mcp list` 确认 `ogmemory` 已连接，再进入 Claude 会话通过
+   `/mcp` 确认 `ogm_read_memory` 可用。随后在启动 Claude 的同一进程环境中设置：
+
+   ```bash
+   export OGMEM_CLAUDE_MCP_RECOVERY_ENABLED=true
+   ```
+
+未设置该变量时，过滤仍可使用，但 Hook 不会输出要求调用
+`ogm_read_memory(..., recover_original=true)` 的恢复提示。
 
 ## Skills
 

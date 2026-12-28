@@ -152,6 +152,17 @@ def test_scope_delete_pages_at_provider_limit():
     assert index._collection.delete_sizes == [2, 2, 1]
 
 
+@pytest.mark.parametrize("has_close,capability", [(False, "close"), (True, "metadata-only")])
+def test_chroma_preflight_preserves_actionable_sdk_error(has_close, capability):
+    index = _index()
+    index._collection.name = "adapter_contract"
+    index._client.get_collection = Mock(return_value=index._collection)
+    if has_close:
+        index._client.close = Mock()
+    with pytest.raises(ValueError, match=r"chromadb>=1\.5\.2.*" + capability):
+        index.check_migration_target(empty=False, include_embedding=False)
+
+
 def test_real_chroma_round_trip_when_provider_is_installed(tmp_path):
     pytest.importorskip("chromadb")
     index = ChromaVectorIndex(

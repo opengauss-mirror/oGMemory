@@ -150,4 +150,4 @@ def test_orphan_scrub_does_not_visit_complete_projection_history():
     assert store.claim_pending(CTX.account_id) == []
     cleanup = next(call.args[0] for call in cur.execute.call_args_list
                    if "DELETE FROM edge_projection_jobs" in call.args[0])
-    assert "j.status IN ('PENDING', 'FAILED', 'PROCESSING')" in cleanup
+    assert "status IN ('PENDING', 'FAILED', 'PROCESSING')" in cleanup

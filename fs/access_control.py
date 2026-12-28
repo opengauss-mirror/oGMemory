@@ -1,13 +1,3 @@
-# Copyright (c) 2026 Huawei Technologies Co., Ltd.
-# oGMemory is licensed under Mulan PSL v2.
-# You can use this software according to the terms and conditions of the Mulan PSL v2.
-# You may obtain a copy of Mulan PSL v2 at:
-#          http://license.coscl.org.cn/MulanPSL2
-# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
-# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
-# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
-# See the Mulan PSL v2 for more details.
-
 """Unified access control for ContextFS implementations.
 
 Provides single permission check supporting:
@@ -58,15 +48,17 @@ def check_uri_access(
     # Step 2: Extract owner info
     owner_id = components.get("owner_id", "")
     owner_type = components.get("owner_type", "")
+    if owner_type == "spaces":
+        return False
 
     # No owner restriction (e.g., session-level URIs, resources)
     if not owner_id:
         return True
 
-    # Session URIs are account-scoped, but state URIs require matching session_id
+    # Session state and its checkpoint artifacts share the session boundary.
     if owner_type == "sessions":
         category = components.get("category", "")
-        if category == "state":
+        if category in {"state", "stage_result"}:
             return owner_id == ctx.session_id
         return True
 

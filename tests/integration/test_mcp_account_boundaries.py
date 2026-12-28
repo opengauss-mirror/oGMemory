@@ -1,6 +1,7 @@
 """Exercise authenticated tenant boundaries through each MCP transport."""
 from __future__ import annotations
 
+import hashlib
 import json
 import subprocess
 import sys
@@ -23,6 +24,7 @@ from server.api_keys import APIKeyManager
 from server.audit import AuditService
 from server.sql_control_plane_store import SQLControlPlaneStore
 from server.tenant_admin import TenantAdminService
+from service.tool_output import ToolOutputRepository
 from tests.integration.test_mcp_streamable_http_protocol import (
     ROOT,
     _clean_subprocess_env,
@@ -37,7 +39,7 @@ from tests.integration.test_mcp_streamable_http_protocol import (
 @pytest.fixture
 def tenant_data():
     dsn = _required_sql_dsn()
-    pool = SharedConnectionPool(connection_string=dsn, pool_size=2)
+    pool = SharedConnectionPool(connection_string=dsn, pool_size=2, dialect="auto")
     fs = SQLContextFS(pool=pool)
     store = SQLControlPlaneStore(pool=pool)
     keys = APIKeyManager(store)
@@ -62,8 +64,11 @@ def tenant_data():
                 fs.write_node(ContextNode(uri, "MEMORY", "preference", 2, f"user:{user}",
                                           secret, secret, secret), ctx)
                 uris[name] = uri
+            original = ToolOutputRepository(fs).store_original(
+                ctx, slug="shared", content_digest=hashlib.sha256(secret.encode()).hexdigest(),
+                original=secret, filtered="summary", tool_name="Read", strategy="head_tail")
             rows.append({"ctx": ctx, "key": users[user]["key"], "secret": secret,
-                         "uris": uris})
+                         "uris": uris, "original": original})
     try:
         yield {"dsn": dsn, "fs": fs, "rows": rows, "run": run}
     finally:
@@ -75,7 +80,7 @@ def _env(dsn):
     env.update({
         "VECTOR_DB_TYPE": "memory", "CONTEXTENGINE_PROVIDER": "mock",
         "INDEX_WORKERS": "0",
-        "STORAGE_BACKEND": "sql", "SQL_CONNECTION_STRING": dsn,
+        "STORAGE_BACKEND": "sql", "SQL_CONNECTION_STRING": dsn, "SQL_DIALECT": "auto",
         "OGMEM_MCP_ENABLED": "true", "OGMEM_MCP_DEFAULT_TOOLSET": "all",
         "OGMEM_MCP_ENABLE_WRITE_TOOLS": "true", "OGMEM_MCP_ENABLE_DELETE_TOOLS": "true",
         "OG_ROLE_CONTROL_ENABLED": "true", "OG_ROOT_API_KEY": "account-test-root",
@@ -161,10 +166,15 @@ async def _exercise_boundaries(data, transport):
                 read = await session.call_tool("ogm_read_memory", {"uri": shared_uri, **agent})
                 assert not read.is_error
                 assert _tool_json(read)["content"] == row["secret"]
-                denied = await session.call_tool("ogm_read_memory", {
-                    "uri": other["uris"]["shared"], **agent})
-                assert denied.is_error
-                assert other["secret"] not in str(denied)
+                own_original = await session.call_tool("ogm_read_memory", {
+                    "uri": row["original"], "recover_original": True, **agent})
+                assert not own_original.is_error
+                assert row["secret"] in json.dumps(_tool_json(own_original))
+                for uri, recover in ((other["uris"]["shared"], False), (other["original"], True)):
+                    denied = await session.call_tool("ogm_read_memory", {
+                        "uri": uri, "recover_original": recover, **agent})
+                    assert denied.is_error
+                    assert other["secret"] not in str(denied)
                 denied = await session.call_tool("ogm_delete_memory", {
                     "uri": other["uris"]["shared"], **agent})
                 assert denied.is_error

@@ -1,13 +1,3 @@
-# Copyright (c) 2026 Huawei Technologies Co., Ltd.
-# oGMemory is licensed under Mulan PSL v2.
-# You can use this software according to the terms and conditions of the Mulan PSL v2.
-# You may obtain a copy of Mulan PSL v2 at:
-#          http://license.coscl.org.cn/MulanPSL2
-# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
-# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
-# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
-# See the Mulan PSL v2 for more details.
-
 """One-hop semantic retrieval over the existing GraphService relation reader.
 
 Only stored compatible edge vectors are scored. No LLM, graph database copy,
@@ -25,6 +15,7 @@ from datetime import datetime
 from enum import StrEnum
 from typing import Any
 
+from core.interfaces import BatchRelationNeighborsReader
 from core.models import RelationNeighbor, RequestContext, SeedHit
 from core.uri_parser import strip_l2_suffix
 from core.vector_math import cosine_similarity
@@ -86,6 +77,47 @@ class GraphRetrievalReport:
 # ============================================================================
 # Base Graph Retriever
 # ============================================================================
+
+
+def normalize_relation_neighbors(values) -> list[RelationNeighbor]:
+    return [
+        value
+        if isinstance(value, RelationNeighbor)
+        else RelationNeighbor(
+            uri=value.get("uri", ""),
+            abstract=value.get("abstract", ""),
+            overview=value.get("overview", ""),
+            category=value.get("category", ""),
+            relation_type=value.get("relation_type", ""),
+            weight=float(value.get("weight", 0.0)),
+            reason=value.get("reason", ""),
+            edge_projection=value.get("edge_projection"),
+            source_revision=value.get("source_revision"),
+            target_revision=value.get("target_revision"),
+        )
+        for value in values
+    ]
+
+
+def read_neighbor_groups(reader, uris, ctx, *, limit, min_weight) -> dict[str, list[RelationNeighbor]] | None:
+    """Canonicalize provider groups, retaining explicit empty lists for successful reads."""
+    if not isinstance(reader, BatchRelationNeighborsReader):
+        return None
+    sources = dict.fromkeys(strip_l2_suffix(uri) for uri in uris)
+    groups = reader.get_relation_neighbors_many(list(sources), ctx, limit=limit, min_weight=min_weight)
+    if groups is None:
+        return None
+    result: dict[str, list[RelationNeighbor]] = {}
+    for uri, values in groups.items():
+        source = strip_l2_suffix(uri)
+        if source in sources and isinstance(values, (list, tuple)):
+            try:
+                neighbors = normalize_relation_neighbors(values)
+            except (AttributeError, TypeError, ValueError):
+                continue
+            if all(isinstance(n.uri, str) and n.uri for n in neighbors):
+                result.setdefault(source, []).extend(neighbors)
+    return result
 
 
 class BaseGraphRetriever(ABC):
@@ -154,23 +186,7 @@ class BaseGraphRetriever(ABC):
             values = self._graph_store.get_one_hop(
                 uri, ctx, limit=limit, min_weight=min_weight
             )
-        return [
-            value
-            if isinstance(value, RelationNeighbor)
-            else RelationNeighbor(
-                uri=value.get("uri", ""),
-                abstract=value.get("abstract", ""),
-                overview=value.get("overview", ""),
-                category=value.get("category", ""),
-                relation_type=value.get("relation_type", ""),
-                weight=float(value.get("weight", 0.0)),
-                reason=value.get("reason", ""),
-                edge_projection=value.get("edge_projection"),
-                source_revision=value.get("source_revision"),
-                target_revision=value.get("target_revision"),
-            )
-            for value in values
-        ]
+        return normalize_relation_neighbors(values)
 
     async def search_with_report(self, *args, **kwargs):
         hits = await self.search(*args, **kwargs)
@@ -323,9 +339,20 @@ class OneHopRetriever(BaseGraphRetriever):
             report.outcome = GraphExpansionOutcome.QUERY_EMBEDDING_FAILURE
             return anchors, report
 
-        for hit in seed_hits[: self._expansion_limit]:
+        seeds = seed_hits[: self._expansion_limit]
+        sources = [strip_l2_suffix(hit.uri) for hit in seeds]
+        grouped = None
+        if len(sources) > 1:
             try:
-                neighbors = self._relation_neighbors(strip_l2_suffix(hit.uri), ctx)
+                grouped = read_neighbor_groups(
+                    self._graph_store, sources, ctx, limit=self._candidate_limit, min_weight=self._min_weight,
+                )
+            except Exception as exc:
+                logger.debug("Using per-anchor reads (%s)", type(exc).__name__)
+        for hit, source in zip(seeds, sources, strict=True):
+            try:
+                neighbors = (grouped[source] if grouped is not None and source in grouped
+                             else self._relation_neighbors(source, ctx))
             except Exception as exc:
                 logger.debug("graph expansion failed for %s: %s", hit.uri, exc)
                 report.graph_lookup_failure_count += 1

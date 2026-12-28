@@ -94,6 +94,7 @@ def test_parse_openclaw_probe_json_ignores_bundle_logs():
     "ogmemory__ogm_list_skills",
     "ogmemory__ogm_read_skill",
     "ogmemory__ogm_list_skill_candidates",
+    "ogmemory__ogm_search_code",
     "ogmemory__ogm_install_skill",
     "ogmemory__ogm_update_skill",
     "ogmemory__ogm_delete_skill",

@@ -1,13 +1,3 @@
-# Copyright (c) 2026 Huawei Technologies Co., Ltd.
-# oGMemory is licensed under Mulan PSL v2.
-# You can use this software according to the terms and conditions of the Mulan PSL v2.
-# You may obtain a copy of Mulan PSL v2 at:
-#          http://license.coscl.org.cn/MulanPSL2
-# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
-# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
-# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
-# See the Mulan PSL v2 for more details.
-
 """Service API layer - write operations for ContextEngine.
 
 This is the ONLY layer where RequestContext is mandatory and account_id is injected.
@@ -20,22 +10,58 @@ See CLAUDE.md §7 for tool interface spec and §8 for multi-tenant rules.
 import threading
 import uuid
 from contextlib import nullcontext
-from dataclasses import replace
+from copy import copy, deepcopy
+from dataclasses import asdict, replace
+from datetime import datetime
 from providers.llm_observation import correlate_extraction_calls
 
-from typing import Optional
+from typing import Optional, Protocol
 
 from commit import CandidatePipeline, ContextWriter, OutboxStore
+from commit.context_writer import ArchivePreparationRequired
 from commit.write_receipts import WriteDeadlineExceededError, WriteNotStartedError, receipt_plan
-from core.errors import ConcurrentModificationError, ExtractionIncompleteError, MemoryCardFormatError
+from core.errors import (
+    ConcurrentModificationError, ExtractionBudgetError, ExtractionIncompleteError, MemoryCardFormatError,
+    OperationDeadlineExceededError, WriteRejectedBeforePersistenceError,
+)
+from core.evidence_query import MessageEvidenceResult
 from core.interfaces import LLM, CandidateExtractor, ContextFS
 from core.logging_config import get_logger
+from core.model_stage import stage_digest
 from core.models import CandidateMemory, RequestContext, WritePlan
+from providers.token_tracker import UsagePersistenceError
 from core.operation_deadline import check_deadline, remaining_seconds
+from service.fast_resume import FastCommitInterrupted, FastCommitReceipt, FastPartRejected, accumulate_commit_writes
+from extraction.prefetch import ProfileBudgetError
 from extraction import Extractor
-from extraction.node_processing import NodeProcessor, serialized_topics
+from extraction.node_processing import NodeProcessor, NodeProcessingPartialError, serialized_topics, topic_directory_scope
+from retrieval.evidence_selector import FATAL_READ_ERRORS
+from retrieval.trace import collect_search_spans, search_phase, search_phase_metrics
 
 logger = get_logger(__name__)
+
+
+def _commit_result(archive_id, extracted_count, filtered_count, candidate_count, plans):
+    writes_completed = sum(1 for p in plans if p.action != "skip")
+    writes_skipped = sum(1 for p in plans if p.action == "skip")
+    writes_failed = candidate_count - writes_completed - writes_skipped
+
+    return {
+        "archive_id": archive_id,
+        "candidates_extracted": extracted_count,
+        "candidates_filtered": filtered_count,
+        "writes_completed": writes_completed,
+        "writes_skipped": writes_skipped,
+        "writes_failed": writes_failed,
+        "plans": [
+            {
+                "action": p.action,
+                "target_uri": p.target_uri,
+                "merged_fields": p.merged_fields,
+            }
+            for p in plans
+        ],
+    }
 
 
 class MemoryWriteAPI:
@@ -69,6 +95,9 @@ internal_tool_usage_tracker=None,
         graph_enabled: bool = False,
         relation_store=None,
         relation_candidate_service=None,
+        extraction_engine: str = "llm",
+        deterministic_config=None,
+        decision_client=None,
     ):
         """Initialize the API with required dependencies.
 
@@ -81,9 +110,10 @@ internal_tool_usage_tracker=None,
             embedder: Optional Embedder for prefetching existing memories
             uri_resolver: Optional URIResolver for prefetching existing memories
 internal_tool_usage_tracker: Optional tracker for oGMem internal tool calls
-            extraction_mode: Extraction mode — "eager" or "lazy". Defaults to "eager".
+            extraction_mode: Extraction mode — "eager", "lazy", or "fast". Defaults to "eager".
             directory_summary_enabled: Whether to register directory summary events
         """
+        self._decision_client = decision_client
         self._fs = fs
         self._llm = llm
         self._outbox_store = outbox_store
@@ -92,13 +122,24 @@ internal_tool_usage_tracker: Optional tracker for oGMem internal tool calls
         self._uri_resolver = uri_resolver
         self._internal_tool_usage_tracker = internal_tool_usage_tracker
         self._extraction_mode = extraction_mode
+        if extraction_engine not in {"llm", "deterministic"}:
+            raise ValueError("extraction_engine must be llm or deterministic")
+        from extraction.deterministic.nlp import DeterministicConfig
+        self._extraction_engine = extraction_engine
+        self._deterministic_config = deterministic_config or DeterministicConfig()
+        self._deterministic_extractors = {}
         if type(source_occurrence_reconciliation_enabled) is not bool:
             raise ValueError("source_occurrence_reconciliation_enabled must be a boolean")
         self._source_occurrence_reconciliation_enabled = source_occurrence_reconciliation_enabled
         self._card_format_enabled = card_format_enabled
-        self._dual_pass_enabled = dual_pass_enabled
-        self._node_processing_enabled = node_processing_enabled
+        self._fast_extraction = extraction_engine == "llm" and extraction_mode == "fast"
+        self._dual_pass_enabled = dual_pass_enabled and not self._fast_extraction
+        self._node_processing_enabled = node_processing_enabled and not self._fast_extraction
         self._graph_enabled = graph_enabled
+        self._defer_semantic = (
+            not graph_enabled and getattr(fs, "dreaming_enabled", False) is True
+            and callable(getattr(type(fs), "dreaming_candidates", None))
+        )
         self._relation_store = relation_store
         self._relation_candidate_service = relation_candidate_service
         if graph_enabled and relation_store is None:
@@ -118,22 +159,63 @@ internal_tool_usage_tracker: Optional tracker for oGMem internal tool calls
         policy_router = PolicyRouter(fs, registry=schema_registry, uri_resolver=write_uris)
         from commit.archive_builder import ArchiveBuilder
 
+        dreaming_enabled = getattr(fs, "dreaming_enabled", False) is True
         self._writer = ContextWriter(
             fs,
             llm=self._llm,
             outbox_store=outbox_store,
             policy_router=policy_router,
             archive_builder=ArchiveBuilder(self._llm, schema_registry=schema_registry,
-                                          card_format_enabled=card_format_enabled),
+                                          card_format_enabled=card_format_enabled,
+                                          dreaming_enabled=dreaming_enabled),
             directory_summary_enabled=directory_summary_enabled,
             identity_resolver=MemoryIdentityResolver(
                 fs, write_uris, schema_registry=schema_registry, policy_router=policy_router,
             ),
         )
-        self._pipeline = CandidatePipeline()
+        self._fast_writer = None
+        if self._fast_extraction:
+            self._fast_writer = copy(self._writer)
+            self._fast_writer._archive_builder = ArchiveBuilder(
+                self._llm, schema_registry=schema_registry, card_format_enabled=card_format_enabled,
+                allow_model_merge=False,
+                dreaming_enabled=dreaming_enabled,
+            )
+            self._fast_writer._directory_summary_enabled = False
+        self._pipeline = CandidatePipeline(allow_session_summary=self._fast_extraction)
         self._pipeline.set_extractors(self._create_extractors())
         self._tasks: dict[str, dict] = {}
         self._tasks_lock = threading.Lock()
+
+    @property
+    def _session_writer(self):
+        return self._fast_writer or self._writer
+
+    def fast_source_parts(self, messages, checkpoint, session_time, session_summary, tool_stats_text):
+        """Freeze oversized semantic slices independently of the original archive."""
+        if checkpoint.record is None and self._fast_extraction:
+            journal, slot = checkpoint.journal, checkpoint.slot
+            extractor = self._fast_extractor
+            ctx = getattr(journal, "ctx", None)
+
+            def range_tree(key, batch, part=None, bound=None):
+                stored = journal.batch.get("fast_source_ranges", {}).get(key)
+                if stored is None and key not in journal.batch.get("slots", {}):
+                    required = extractor.profile_context(ctx)
+                    if bound is None or required:
+                        stored = extractor.source_ranges(messages, session_time, session_summary, tool_stats_text,
+                                                         required=required, bound=bound, batch=batch)
+                        if stored:
+                            journal.mutate(lambda data: data.setdefault("fast_source_ranges", {}).update({key: stored}))
+                if stored:
+                    for index, (child, source) in enumerate(extractor.source_parts(messages, stored, parent=part)):
+                        yield from range_tree(f"{key}/{index}", child, source, stored[index])
+                else:
+                    yield key, batch, part
+
+            yield from range_tree(slot, messages)
+            return
+        yield checkpoint.slot, messages, None
 
     def _create_extractors(self) -> list[CandidateExtractor]:
         """Create default extractors for the pipeline.
@@ -141,14 +223,30 @@ internal_tool_usage_tracker: Optional tracker for oGMem internal tool calls
         Returns:
             List of CandidateExtractor instances (single tool-use Extractor)
         """
+        if self._fast_extraction:
+            from extraction.fast import FastExtractor
+
+            self._fast_extractor = FastExtractor(
+                self._llm,
+                schema_registry=self._schema_registry,
+                fs=self._fs,
+                vector_index=self._vector_index,
+                embedder=self._embedder,
+                uri_resolver=self._writer._identity_resolver.uris,
+                activation_enabled=self._graph_enabled,
+                card_format_enabled=self._card_format_enabled,
+            )
+            return [self._fast_extractor]
         try:
             from extraction.prompts import PromptManager
             pm = PromptManager()
             return [Extractor(
                 self._llm,
+                decision_client=self._decision_client,
                 prompt_manager=pm,
                 mode=self._extraction_mode,
                 source_occurrence_reconciliation_enabled=self._source_occurrence_reconciliation_enabled,
+                defer_semantic=self._defer_semantic,
                 dual_pass_enabled=self._dual_pass_enabled,
                 node_processing_enabled=self._node_processing_enabled,
                 schema_registry=self._schema_registry,
@@ -167,8 +265,10 @@ internal_tool_usage_tracker: Optional tracker for oGMem internal tool calls
             # Fall back to default prompt construction if the template system is unavailable.
             return [Extractor(
                 self._llm,
+                decision_client=self._decision_client,
                 mode=self._extraction_mode,
                 source_occurrence_reconciliation_enabled=self._source_occurrence_reconciliation_enabled,
+                defer_semantic=self._defer_semantic,
                 dual_pass_enabled=self._dual_pass_enabled,
                 node_processing_enabled=self._node_processing_enabled,
                 schema_registry=self._schema_registry,
@@ -198,6 +298,12 @@ internal_tool_usage_tracker: Optional tracker for oGMem internal tool calls
         archive_id: str | None = None,
         candidate_checkpoint=None,
         before_write=None,
+        *,
+        publication_scope=None,
+        fast_source_part=None,
+        resume_id: str | None = None,
+        _on_fast_write_start=None,
+        _fast_pending=None,
     ) -> dict:
         """Commit a conversation session to memory.
 
@@ -216,6 +322,7 @@ internal_tool_usage_tracker: Optional tracker for oGMem internal tool calls
             session_summary: Optional summary of previously extracted content.
             tool_stats_text: Optional tool usage statistics text.
             archive_id: Optional archive_id for provenance tracking.
+            resume_id: Receipt from FastCommitInterrupted. Resubmit the same messages and extraction options.
 
         Returns:
             Dict with write results:
@@ -230,6 +337,10 @@ internal_tool_usage_tracker: Optional tracker for oGMem internal tool calls
                 "status": "processing" (only if wait=False)
             }
         """
+        from service.deterministic_ingest import commit_deterministic, extraction_configuration
+        from service.extraction_checkpoint import checkpoint_extraction_config
+        frozen = (checkpoint_extraction_config(candidate_checkpoint)
+                  if candidate_checkpoint is not None else extraction_configuration(self))
         if candidate_checkpoint is not None:
             from service.extraction_checkpoint import RecoveryNeedsConfirmationError
 
@@ -237,14 +348,107 @@ internal_tool_usage_tracker: Optional tracker for oGMem internal tool calls
             if archive_id is not None and archive_id != checkpoint_archive_id:
                 raise RecoveryNeedsConfirmationError("archive_id differs from the extraction checkpoint")
             archive_id = checkpoint_archive_id
-        if archive_id is None:
+        if resume_id is not None and (not self._fast_extraction or candidate_checkpoint is not None or fast_source_part is not None):
+            raise ValueError("resume_id requires a direct Fast commit")
+        if archive_id is None and resume_id is None:
             from session.session_manager import generate_archive_id
             archive_id = generate_archive_id()
+
+        if frozen["engine"] == "deterministic":
+            extracted, filtered, candidate_count, plans, diagnostics = commit_deterministic(
+                self, messages, ctx, frozen, checkpoint=candidate_checkpoint,
+                before_write=before_write, confidence_threshold=confidence_threshold,
+                archive_id=archive_id, publication_scope=publication_scope)
+            result = _commit_result(archive_id, extracted, filtered, candidate_count, plans)
+            result["evidence"] = diagnostics
+            return self._complete_commit_result(result, wait)
+
+        def signature(requested_time):
+            return stage_digest([messages, confidence_threshold, str(requested_time), session_summary, tool_stats_text,
+                                 self._card_format_enabled, self._graph_enabled])
+
+        def commit_parts(receipt, effective_time):
+            bounds, combined = receipt.bounds, receipt.result
+            index = receipt.next_part
+            parts = self._fast_extractor.source_parts(messages, bounds[index:])
+            while index < len(bounds):
+                batch, part = next(parts)
+                publishing = False
+
+                def begin_write():
+                    nonlocal publishing
+                    check_deadline()
+                    if not publishing:
+                        receipt.save("publishing")
+                        check_deadline()
+                    publishing = True
+
+                try:
+                    result = self.commit_session(
+                        batch, ctx, confidence_threshold, session_time=effective_time,
+                        session_summary=session_summary, tool_stats_text=tool_stats_text,
+                        archive_id=combined["archive_id"], before_write=before_write, _on_fast_write_start=begin_write,
+                        publication_scope=publication_scope, fast_source_part=part,
+                        _fast_pending=receipt.pending)
+                except FastCommitInterrupted:
+                    raise
+                except Exception as exc:
+                    if isinstance(exc, ProfileBudgetError) and not publishing and receipt.pending is None:
+                        try:
+                            children = self._fast_extractor.source_ranges(
+                                messages, effective_time, session_summary, tool_stats_text, bound=bounds[index],
+                                batch=batch, required=exc.required)
+                        except ExtractionBudgetError as budget_error:
+                            raise FastCommitInterrupted(str(budget_error), receipt) from budget_error
+                        if children:
+                            receipt.refine(children)
+                            parts = self._fast_extractor.source_parts(messages, bounds[index:], parent=part)
+                            continue
+                    if isinstance(exc, FastPartRejected):
+                        receipt.pending = exc.pending
+                        publishing = False
+                    receipt.next_part = index
+                    receipt.save("publishing" if publishing else "ready")
+                    raise FastCommitInterrupted(str(exc), receipt) from exc
+                receipt.complete_part(result)
+                index = receipt.next_part
+            return self._complete_commit_result(combined, wait)
+
+        if resume_id is not None:
+            receipt = FastCommitReceipt(self._fs, ctx, resume_id)
+            with receipt.lock():
+                receipt.load()
+                if archive_id is not None and archive_id != receipt.result["archive_id"]:
+                    raise ValueError("archive_id differs from the interrupted commit")
+                legacy_time = receipt.session_time is None and receipt.signature == signature(None)
+                if not legacy_time and receipt.signature != signature(session_time):
+                    raise ValueError("Fast recovery messages or extraction options changed")
+                if receipt.cursor_recovered:
+                    receipt.save(receipt.state)
+                if receipt.state == "completed":
+                    return self._complete_commit_result(receipt.result, wait)
+                if receipt.state != "ready":
+                    raise FastCommitInterrupted("Fast write outcome requires confirmation", receipt)
+                effective_time = datetime.fromisoformat(receipt.session_time) if receipt.session_time else session_time
+                if effective_time is None:
+                    raise ValueError("supply the original session_time for this older Fast receipt")
+                receipt.session_time = effective_time.isoformat()
+                return commit_parts(receipt, effective_time)
+
+        fast_diagnostics: dict = {}
 
         def extract():
             thread_bound = getattr(type(self._fs), "requires_thread_bound_access", None)
             execution_options = {"parallel": False} if (
-                self._node_processing_enabled or remaining_seconds() is not None or callable(thread_bound) and thread_bound(self._fs)) else {}
+                self._fast_extraction or self._node_processing_enabled or remaining_seconds() is not None
+                or callable(thread_bound) and thread_bound(self._fs)) else {}
+            if self._fast_extraction:
+                execution_options["extractor_options"] = {
+                    "confidence_threshold": confidence_threshold,
+                    "diagnostics": fast_diagnostics,
+                }
+                if fast_source_part is not None:
+                    execution_options["extractor_options"]["source_part"] = fast_source_part
             return self._pipeline.extract(
                 messages, ctx, session_time=session_time,
                 session_summary=session_summary,
@@ -253,7 +457,7 @@ internal_tool_usage_tracker: Optional tracker for oGMem internal tool calls
                 **execution_options,
             )
 
-        def refresh_profile(candidate):
+        def reextract_profile(candidate):
             refreshed = [entry for entry in self._pipeline.filter_by_confidence(extract(), confidence_threshold)
                          if entry.category == "profile" and entry.owner_scope == candidate.owner_scope
                          and entry.target_uri in ("", candidate.target_uri)]
@@ -261,15 +465,60 @@ internal_tool_usage_tracker: Optional tracker for oGMem internal tool calls
                 raise ExtractionIncompleteError("profile refresh requires one complete source candidate")
             return refreshed[0]
 
+        refresh_profile = None if self._fast_extraction else reextract_profile
+
+        def preflight(candidates):
+            resolver = self._writer._identity_resolver
+            if resolver is not None:
+                prepared = [candidate for candidate in candidates
+                            if self._writer.prewrite_skip(candidate, ctx) is None]
+                try:
+                    resolver.preflight_new_batch(prepared, ctx)
+                except ExtractionIncompleteError as exc:
+                    candidate_checkpoint.invalidate_unaccepted_preparation()
+                    raise MemoryCardFormatError(str(exc)) from exc
+
+        publish = publication_scope or nullcontext
+
+        def topic_scope():
+            return topic_directory_scope(self, ctx) if publication_scope is not None else nullcontext()
+
         check_deadline()
+        partial_candidates, partial_plans = [], []
+        partial_extracted = partial_filtered = 0
+        others_complete = False
+        partial_error = None
+        fast_failures = []
+        fast_deferred = []
+        partial_checkpoints = candidate_checkpoint.partial_checkpoints() if candidate_checkpoint is not None else []
+        for partial in partial_checkpoints:
+            stored, extracted, filtered_count = partial.load()
+            if before_write is not None:
+                before_write()
+            completed = self._write_checkpointed_candidates(stored, ctx, partial, refresh_profile=refresh_profile,
+                                                             publication_scope=publication_scope)
+            if len(completed) != len(stored):
+                raise ExtractionIncompleteError("accepted partial writes require recovery")
+            partial_plans.extend(completed)
+            partial_candidates.extend(partial.load()[0])
+            partial_extracted += extracted
+            partial_filtered += filtered_count
+            others_complete |= partial.record["others_complete"]
         accepted = candidate_checkpoint.load() if candidate_checkpoint is not None else None
+        completed_plans = []
+        if _fast_pending:
+            accepted = ([CandidateMemory(**c) for c in _fast_pending["candidates"]],
+                        _fast_pending["extracted"], _fast_pending["filtered"])
+            completed_plans = [WritePlan(**p) for p in _fast_pending["plans"]]
+            fast_failures = _fast_pending["failures"]
+            fast_deferred = _fast_pending["deferred"]
         if accepted is None:
             # Extraction must finish before the first accepted candidate is written.
             from extraction.tools import ExtractionRuntime
             runtime = ExtractionRuntime(candidate_checkpoint)
             candidates = (candidate_checkpoint.load_drafts() if self._node_processing_enabled
                           and candidate_checkpoint is not None
-                          and not candidate_checkpoint.has_stage("native_extraction") else None)
+                          and (others_complete or not candidate_checkpoint.has_stage("native_extraction")) else None)
             if candidates is None:
                 if self._node_processing_enabled:
                     with runtime.activate():
@@ -277,6 +526,35 @@ internal_tool_usage_tracker: Optional tracker for oGMem internal tool calls
                     candidates = sorted(candidates, key=lambda c: c.category not in {"entity", "preference"})
                     candidates = [replace(c, node_draft_indices=[i]) if c.category in {"entity", "preference"}
                                   else c for i, c in enumerate(candidates)]
+                elif self._fast_extraction:
+                    from extraction.fast import FastPartialError
+
+                    try:
+                        candidates = extract()
+                    except ExtractionBudgetError:
+                        if candidate_checkpoint is not None or fast_source_part is not None:
+                            raise
+                        effective_time = session_time or datetime.now()
+                        bounds = self._fast_extractor.source_ranges(
+                            messages, effective_time, session_summary, tool_stats_text,
+                            required=self._fast_extractor.profile_context(ctx))
+                        if not bounds:
+                            raise
+                        receipt = FastCommitReceipt(self._fs, ctx)
+                        receipt.bounds = bounds
+                        receipt.signature = signature(session_time)
+                        receipt.session_time = effective_time.isoformat()
+                        receipt.result = _commit_result(archive_id, 0, 0, 0, [])
+                        with receipt.lock():
+                            receipt.start()
+                            return commit_parts(receipt, effective_time)
+                    except FastPartialError as exc:
+                        candidates = self._pipeline._validate_candidates(
+                            exc.candidates, ctx, allow_session_summary=True)
+                        fast_failures = list(exc.failures)
+                        fast_deferred = list(exc.deferred)
+                    else:
+                        fast_deferred = list(fast_diagnostics.get("deferred_items", []))
                 else:
                     candidates = extract()
                 if self._node_processing_enabled and candidate_checkpoint is not None and not runtime.entries:
@@ -284,9 +562,16 @@ internal_tool_usage_tracker: Optional tracker for oGMem internal tool calls
             check_deadline()
             filtered = self._pipeline.filter_by_confidence(candidates, confidence_threshold)
             extracted_count, filtered_count = len(candidates), len(candidates) - len(filtered)
+            if not self._fast_extraction and (self._defer_semantic or not self._node_processing_enabled):
+                from commit.topic_aliases import reconcile_topic_aliases
+
+                filtered = reconcile_topic_aliases(
+                    filtered, messages, ctx, self._writer._identity_resolver, self._llm)
             if self._node_processing_enabled:
                 def reconcile():
                     nonlocal extracted_count, filtered_count
+                    if others_complete:
+                        return []
                     others = runtime.reconcile(messages, ctx, archive_id)
                     drafts = [c for c in candidates if c.category in {"entity", "preference"}]
                     complete = self._pipeline._validate_candidates([*drafts, *others], ctx)
@@ -296,48 +581,86 @@ internal_tool_usage_tracker: Optional tracker for oGMem internal tool calls
                         candidate_checkpoint.save_drafts(complete, messages)
                     return [c for c in selected if c.category not in {"entity", "preference"}]
 
-                filtered = self._node_processor().process(
-                    filtered, messages, ctx, checkpoint=candidate_checkpoint,
-                    reconcile=reconcile if runtime.entries else None)
-            else:
-                from commit.topic_aliases import reconcile_topic_aliases
-                filtered = reconcile_topic_aliases(
-                    filtered, messages, ctx, self._writer._identity_resolver, self._llm)
+                completed_drafts = {index for candidate in partial_candidates
+                                    for index in candidate.node_draft_indices}
+                filtered = [candidate for candidate in filtered
+                            if not completed_drafts.intersection(candidate.node_draft_indices)
+                            and (not others_complete or candidate.category in {"entity", "preference"})]
+                try:
+                    filtered = self._node_processor().process(
+                        filtered, messages, ctx, checkpoint=candidate_checkpoint,
+                        reconcile=reconcile if runtime.entries else None,
+                        protected_targets=[plan.target_uri for plan in partial_plans if plan.target_uri])
+                except NodeProcessingPartialError as exc:
+                    if candidate_checkpoint is None:
+                        if not exc.candidates:
+                            raise
+                        filtered, partial_error = exc.candidates, exc
+                    else:
+                        prepared = sorted(self._deferred_candidates(exc.candidates),
+                                          key=lambda candidate: not bool(candidate.target_uri))
+                        if publication_scope is None:
+                            preflight(prepared)
+                        if before_write is not None:
+                            before_write()
+                        with publish(), topic_scope():
+                            if publication_scope is not None:
+                                preflight(prepared)
+                            partial = candidate_checkpoint.accept_partial(
+                                prepared, extracted_count, filtered_count, exc.failures,
+                                others_complete=exc.others_complete or others_complete)
+                        self._write_checkpointed_candidates(partial.load()[0], ctx, partial,
+                                                            refresh_profile=refresh_profile,
+                                                            publication_scope=publication_scope)
+                        raise
             # Read-bound snapshots must consume their observed versions before
             # unbound source facts can merge into those nodes. Freeze this order
             # with the new checkpoint; accepted batches retain their exact order.
-            filtered = sorted(filtered, key=lambda candidate: not bool(candidate.target_uri))
+            filtered = sorted(self._deferred_candidates(filtered),
+                              key=lambda candidate: not bool(candidate.target_uri))
             if self._card_format_enabled:
                 from extraction.card_format import validate_memory_card
                 for candidate in filtered:
                     validate_memory_card(candidate)
-            if self._node_processing_enabled:
+            if self._node_processing_enabled or self._fast_extraction:
                 targets = [c.target_uri for c in filtered if c.target_uri]
                 if len(targets) != len(set(targets)):
                     raise ExtractionIncompleteError("memory decisions require one update per target")
-                for candidate in filtered:
-                    if candidate.target_uri:
-                        current = self._fs.read_node(candidate.target_uri, ctx)
-                        version = current.metadata.get("version", 0)
-                        if version != candidate.expected_version:
-                            raise ConcurrentModificationError(candidate.target_uri, candidate.expected_version, version)
+                if publication_scope is None:
+                    if self._fast_extraction:
+                        if candidate_checkpoint is None:
+                            filtered = self._reconcile_fast_targets(filtered, ctx, fast_failures)
+                    else:
+                        for candidate in filtered:
+                            if candidate.target_uri:
+                                current = self._fs.read_node(candidate.target_uri, ctx)
+                                version = current.metadata.get("version", 0)
+                                if version != candidate.expected_version:
+                                    raise ConcurrentModificationError(
+                                        candidate.target_uri, candidate.expected_version, version)
             if before_write is not None:
                 before_write()
             if candidate_checkpoint is not None:
-                resolver = self._writer._identity_resolver
-                if resolver is not None:
-                    prepared = [candidate for candidate in filtered
-                                if self._writer.prewrite_skip(candidate, ctx) is None]
-                    try:
-                        resolver.preflight_new_batch(prepared, ctx)
-                    except ExtractionIncompleteError as exc:
-                        candidate_checkpoint.invalidate_unaccepted_preparation()
-                        raise MemoryCardFormatError(str(exc)) from exc
-                check_deadline()
-                filtered = candidate_checkpoint.accept(filtered, extracted_count, filtered_count)
+                with publish(), topic_scope():
+                    if self._fast_extraction:
+                        filtered = self._reconcile_fast_targets(filtered, ctx, fast_failures)
+                    preflight(filtered)
+                    check_deadline()
+                    if partial_checkpoints:
+                        extracted_count = filtered_count = 0
+                    checkpoint_options = {}
+                    if fast_failures:
+                        checkpoint_options["node_failures"] = fast_failures
+                    if fast_deferred:
+                        checkpoint_options["deferred_items"] = fast_deferred
+                    filtered = candidate_checkpoint.accept(filtered, extracted_count, filtered_count,
+                                                           **checkpoint_options)
         else:
             filtered, extracted_count, filtered_count = accepted
-            if self._graph_enabled:
+            if candidate_checkpoint is not None and self._fast_extraction:
+                fast_failures = list(candidate_checkpoint.record.get("node_failures", []))
+                fast_deferred = list(candidate_checkpoint.record.get("deferred_items", []))
+            if candidate_checkpoint is not None and self._graph_enabled:
                 candidate_checkpoint.restore_relation_tracking()
             if before_write is not None:
                 before_write()
@@ -347,21 +670,50 @@ internal_tool_usage_tracker: Optional tracker for oGMem internal tool calls
 
         # Proposals are transient ingestion inputs, never persisted as node metadata.
         from extraction.relation_proposals import take
-        extraction_proposals = take(deduplicated)
+        extraction_proposals = _fast_pending["proposals"] if _fast_pending else take(deduplicated)
         # Step 4: Write candidates (ContextWriter handles outbox registration internally)
         graph_batch = nullcontext()
-        if self._graph_enabled:
+        if self._graph_enabled and publication_scope is None:
             from fs.sql_adapter.session_mutation import active_session_guard
             from providers.relation_store.projection_batch import graph_projection_batch
 
             graph_batch = graph_projection_batch(active_session_guard())
         with graph_batch:
-            plans = (self._write_checkpointed_candidates(
-                         deduplicated, ctx, candidate_checkpoint, refresh_profile=refresh_profile)
-                     if candidate_checkpoint is not None else self._writer.write_candidates(deduplicated, ctx))
+            if candidate_checkpoint is not None:
+                plans = self._write_checkpointed_candidates(
+                    deduplicated, ctx, candidate_checkpoint, refresh_profile=refresh_profile,
+                    publication_scope=publication_scope)
+            elif self._fast_extraction:
+                with publish(), topic_scope():
+                    if _on_fast_write_start is not None:
+                        _on_fast_write_start()
+                    try:
+                        plans = self._write_fast_uncheckpointed_candidates(
+                            deduplicated, ctx, completed_plans if _on_fast_write_start else None)
+                    except FastPartRejected as exc:
+                        exc.pending = {"candidates": [asdict(c) for c in deduplicated],
+                                       "plans": [{"action": p.action, "target_uri": p.target_uri,
+                                                  "merged_fields": p.merged_fields} for p in exc.completed_plans],
+                                       "extracted": extracted_count, "filtered": filtered_count,
+                                       "failures": fast_failures, "deferred": fast_deferred,
+                                       "proposals": extraction_proposals}
+                        raise
+            else:
+                with publish(), topic_scope():
+                    plans = self._session_writer.write_candidates(deduplicated, ctx)
+
+        deduplicated = [*partial_candidates, *deduplicated]
+        plans = [*partial_plans, *plans]
+        extracted_count += partial_extracted
+        filtered_count += partial_filtered
+        extraction_proposals.extend(take(partial_candidates))
 
         graph_diagnostics = None
-        if self._graph_enabled:
+        if self._graph_enabled and self._fast_extraction:
+            with publish():
+                graph_diagnostics = self.finish_partial_relations(
+                    deduplicated, plans, ctx, checkpoint=candidate_checkpoint, proposals=extraction_proposals)
+        elif self._graph_enabled and partial_error is None:
             from extraction.cross_prompt_relations import run_integrated_relations
             from extraction.relation_proposals import resolve_edges, union_edges
             native_edges, native_rejections = resolve_edges(
@@ -384,47 +736,190 @@ internal_tool_usage_tracker: Optional tracker for oGMem internal tool calls
                                      native_relation_rejections=native_rejections)
             if lookup_error:
                 graph_diagnostics["historical_recommendation_failure"] = lookup_error
-            tracking_relation_write = (
-                bool(edges) and candidate_checkpoint is not None
-                and candidate_checkpoint.begin_relation_write()
-            )
-            try:
-                self._relation_store.upsert_edges(edges,ctx)
-            except Exception as exc:
-                graph_diagnostics.update(status="persistence_failed",relation_persisted=0,
-                                         persistence_error=type(exc).__name__)
-                logger.exception("Graph relation persistence failed")
-            else:
-                if tracking_relation_write:
-                    candidate_checkpoint.complete_relation_write()
-                graph_diagnostics["relation_persisted"] = len(edges)
+            with publish():
+                graph_diagnostics.update(self._store_relations(edges, ctx, candidate_checkpoint))
+        elif self._graph_enabled:
+            with publish():
+                graph_diagnostics = self.finish_partial_relations(
+                    deduplicated, plans, ctx, proposals=extraction_proposals)
 
-        # Compile results
-        writes_completed = sum(1 for p in plans if p.action != "skip")
-        writes_skipped = sum(1 for p in plans if p.action == "skip")
-        writes_failed = len(deduplicated) - writes_completed - writes_skipped
-
-        result = {
-            "archive_id": archive_id,
-            "candidates_extracted": extracted_count,
-            "candidates_filtered": filtered_count,
-            "writes_completed": writes_completed,
-            "writes_skipped": writes_skipped,
-            "writes_failed": writes_failed,
-            "plans": [
-                {
-                    "action": p.action,
-                    "target_uri": p.target_uri,
-                    "merged_fields": p.merged_fields,
-                }
-                for p in plans
-            ],
-        }
+        result = _commit_result(archive_id, extracted_count, filtered_count, len(deduplicated), plans)
 
         if graph_diagnostics is not None:
             result["graph"] = graph_diagnostics
+        if partial_error is not None:
+            result.update(degraded=True, recovery_mode="partial",
+                          failed_nodes=partial_error.failures,
+                          reason=str(partial_error))
+        for plan in plans:
+            failure = plan.merged_fields.get("fast_failure")
+            if isinstance(failure, dict) and failure not in fast_failures:
+                fast_failures.append(failure)
+        if fast_failures:
+            result.update(degraded=True, fast_partial=result["writes_completed"] > 0, recovery_mode="partial",
+                          failed_nodes=fast_failures, reason="fast extraction partial candidate degradation")
+        if fast_deferred:
+            result["deferred_items"] = fast_deferred
 
-        # For async mode, return task_id
+        return self._complete_commit_result(result, wait)
+
+    def _reconcile_fast_targets(self, candidates, ctx, fast_failures):
+        """Reconcile stale or out-of-scope Fast targets via 0-LLM replay or per-candidate isolation."""
+        from core.errors import NodeNotFoundError
+
+        resolver = self._writer._identity_resolver
+        reconciled = []
+        reconcile_failures = []
+        first_conflict = None
+        for candidate in candidates:
+            if not candidate.target_uri:
+                reconciled.append(candidate)
+                continue
+            try:
+                current = self._fs.read_node(candidate.target_uri, ctx)
+            except NodeNotFoundError:
+                current = None
+            version = current.metadata.get("version", 0) if current is not None else 0
+            in_scope = current is not None
+            if in_scope and resolver is not None:
+                normalized = resolver._normalize_subject(candidate, ctx)
+                try:
+                    dir_matches = (
+                        not resolver.handles(normalized)
+                        or candidate.target_uri.rsplit("/", 1)[0] == resolver._directory(normalized, ctx)
+                    )
+                    in_scope = dir_matches and resolver._in_scope(current, normalized, ctx)
+                except ValueError:
+                    in_scope = False
+            if current is not None and version == candidate.expected_version and in_scope:
+                reconciled.append(candidate)
+                continue
+            revised = (
+                self._replay_fast_candidate(candidate, current, ctx)
+                if current is not None and in_scope
+                else None
+            )
+            if revised is not None:
+                reconciled.append(revised)
+                continue
+            conflict = ConcurrentModificationError(
+                candidate.target_uri, candidate.expected_version, version,
+            )
+            if len(candidates) > 1:
+                if first_conflict is None:
+                    first_conflict = conflict
+                reason = "Concurrent modification" if in_scope else "Target identity or scope changed"
+                error = f"{reason} on {candidate.target_uri}: expected v{candidate.expected_version}, found v{version}"
+                reconcile_failures.append(self._fast_failure(candidate, error))
+                continue
+            raise conflict
+        if not reconciled and first_conflict is not None:
+            raise first_conflict
+        fast_failures.extend(reconcile_failures)
+        return reconciled
+
+    @staticmethod
+    def _is_fast_target_conflict(candidate, exc) -> bool:
+        if not candidate.target_uri or exc is None:
+            return False
+        if isinstance(exc, ConcurrentModificationError):
+            return True
+        if isinstance(exc, ValueError):
+            msg = str(exc)
+            return (
+                "memory changed since extraction" in msg
+                or "update target must exist in the candidate scope" in msg
+            )
+        return False
+
+    def _try_replay_stale_fast_target(self, candidate, ctx):
+        from core.errors import NodeNotFoundError
+
+        try:
+            current = self._fs.read_node(candidate.target_uri, ctx)
+        except NodeNotFoundError:
+            return None
+        if current.metadata.get("version") == candidate.expected_version:
+            return None
+        return self._replay_fast_candidate(candidate, current, ctx)
+
+    def _replay_fast_candidate(self, candidate, current, ctx):
+        from extraction.incremental_edit import replay_fast_incremental_candidate
+
+        return replay_fast_incremental_candidate(
+            candidate, current, self._schema_registry, ctx,
+            card_format_enabled=self._card_format_enabled,
+            activation_enabled=self._graph_enabled,
+        )
+
+    @staticmethod
+    def _fast_failure(candidate, error: object) -> dict:
+        from extraction.incremental_edit import INCREMENTAL_REPLAY_KEY, INCREMENTAL_TOOLS
+
+        steps = candidate.metadata.get(INCREMENTAL_REPLAY_KEY)
+        tool = "edit_memory"
+        if isinstance(steps, list):
+            for step in reversed(steps):
+                if isinstance(step, dict) and step.get("tool") in INCREMENTAL_TOOLS:
+                    tool = step["tool"]
+                    break
+        return {"tool": tool, "target_uri": candidate.target_uri, "error": str(error)[:300]}
+
+    @classmethod
+    def _fast_degraded_plan(cls, candidate, error: object) -> WritePlan:
+        return WritePlan(
+            action="skip",
+            target_uri=candidate.target_uri,
+            merged_fields={"status": "fast_partial_degraded", "fast_failure": cls._fast_failure(candidate, error)},
+        )
+
+    def _write_fast_uncheckpointed_candidates(self, candidates, ctx, completed_plans=None):
+        from core.errors import OperationDeadlineExceededError
+
+        plans = list(completed_plans or ())
+        for candidate in candidates[len(plans):]:
+            for attempt in range(3):
+                try:
+                    plans.append(self._session_writer.write_candidate(candidate, ctx))
+                    break
+                except (ConcurrentModificationError, ValueError) as exc:
+                    if not self._is_fast_target_conflict(candidate, exc):
+                        if completed_plans is not None:
+                            raise
+                        logger.error(
+                            "Failed to write candidate %s/%s: %s",
+                            candidate.category, candidate.routing_key, exc,
+                            exc_info=True,
+                        )
+                        break
+                    if attempt < 2:
+                        revised = self._try_replay_stale_fast_target(candidate, ctx)
+                        if revised is not None:
+                            candidate = revised
+                            logger.info(
+                                "Replayed Fast incremental update on refreshed target: %s v%s",
+                                candidate.target_uri, candidate.expected_version,
+                            )
+                            continue
+                    plans.append(self._fast_degraded_plan(candidate, exc))
+                    break
+                except Exception as exc:
+                    if completed_plans is not None:
+                        if isinstance(exc, (WriteNotStartedError, WriteRejectedBeforePersistenceError)):
+                            raise FastPartRejected(str(exc), plans) from exc
+                        raise
+                    if isinstance(exc, OperationDeadlineExceededError):
+                        raise
+                    logger.error(
+                        "Failed to write candidate %s/%s: %s",
+                        candidate.category, candidate.routing_key, exc,
+                        exc_info=True,
+                    )
+                    break
+        return plans
+
+    def _complete_commit_result(self, result, wait):
+        # Both engines preserve the existing completed-task contract.
         if not wait:
             task_id = str(uuid.uuid4())
             with self._tasks_lock:
@@ -434,18 +929,55 @@ internal_tool_usage_tracker: Optional tracker for oGMem internal tool calls
 
         return result
 
+    def _store_relations(self, edges, ctx, checkpoint=None):
+        tracking = bool(edges) and checkpoint is not None and checkpoint.begin_relation_write()
+        try:
+            self._relation_store.upsert_edges(edges, ctx)
+        except Exception as exc:
+            logger.exception("Graph relation persistence failed")
+            return {"status": "persistence_failed", "relation_persisted": 0,
+                    "persistence_error": type(exc).__name__}
+        if tracking:
+            checkpoint.complete_relation_write()
+        return {"relation_persisted": len(edges)}
+
+    def finish_partial_relations(self, candidates, plans, ctx, *, checkpoint=None, proposals=None):
+        if not self._graph_enabled:
+            return {}
+        from extraction.relation_proposals import resolve_edges, take
+        proposals = take(candidates) if proposals is None else proposals
+        edges, rejected = resolve_edges(proposals, candidates, plans, ctx, fs=self._fs)
+        return {"native_relation_accepted": len(edges), "native_relation_rejections": rejected,
+                **self._store_relations(edges, ctx, checkpoint)}
+
+    def _can_defer(self, candidate):
+        return (
+            self._defer_semantic and not candidate.target_uri and bool(candidate.provenance_ids)
+            and candidate.category in {"entity", "preference", "pattern", "event", "case"}
+            and self._writer._identity_resolver.handles(candidate)
+        )
+
+    def _deferred_candidates(self, candidates):
+        return [
+            replace(candidate, metadata={**candidate.metadata, "dreaming_deferred": True})
+            if self._can_defer(candidate) else candidate
+            for candidate in candidates
+        ]
+
     def _node_processor(self):
         from extraction.prefetch import MemoryPrefetcher
         resolver = self._writer._identity_resolver
         prefetcher = (MemoryPrefetcher(self._fs, self._vector_index, self._embedder,
                                      self._schema_registry, resolver.uris)
                       if self._vector_index is not None and self._embedder is not None else None)
-        return NodeProcessor(resolver, self._llm, prefetcher)
+        return NodeProcessor(resolver, self._llm, prefetcher,
+                             defer_existing=self._can_defer if self._defer_semantic else None)
 
     def _write_checkpointed_candidates(self, candidates, ctx, checkpoint, *, refresh_profile=None,
-                                       source_only=False):
+                                       source_only=False, publication_scope=None):
         """Reuse durable drafts and receipts; never guess whether a write committed."""
         from service.extraction_checkpoint import RecoveryNeedsConfirmationError
+        publish = publication_scope or nullcontext
         plans = []
         for index, candidate in enumerate(candidates):
             check_deadline()
@@ -457,48 +989,70 @@ internal_tool_usage_tracker: Optional tracker for oGMem internal tool calls
             # including old checkpoints that marked them 'writing' before skip.
             skipped = self._writer.prewrite_skip(candidate, ctx)
             if skipped is not None:
-                checkpoint.complete(index, skipped)
+                with publish():
+                    checkpoint.complete(index, skipped)
                 plans.append(skipped)
                 continue
             if checkpoint.outcome_uncertain(index):
-                resolver = self._writer._identity_resolver
-                normalized = resolver._normalize_subject(candidate, ctx)
-                committed = receipt_plan(self._fs, resolver.uris, normalized, ctx,
-                                         outbox_store=self._outbox_store)
-                if committed is None:
-                    raise RecoveryNeedsConfirmationError(
-                        f"write outcome needs confirmation for operation {candidate.write_operation_id}")
-                checkpoint.complete(index, committed)
+                with publish():
+                    resolver = self._writer._identity_resolver
+                    normalized = resolver._normalize_subject(candidate, ctx)
+                    committed = receipt_plan(self._fs, resolver.uris, normalized, ctx,
+                                             outbox_store=self._outbox_store)
+                    if committed is None:
+                        raise RecoveryNeedsConfirmationError(
+                            f"write outcome needs confirmation for operation {candidate.write_operation_id}")
+                    checkpoint.complete(index, committed)
                 plans.append(committed)
                 continue
             if source_only:
                 plan = WritePlan(action="skip", target_uri=candidate.target_uri,
                                  merged_fields={"status": "source_preserved"})
-                checkpoint.complete(index, plan)
+                with publish():
+                    checkpoint.complete(index, plan)
                 plans.append(plan)
                 continue
             for attempt in range(3):
                 check_deadline()
-                checkpoint.begin(index)
                 try:
-                    plan = self._writer.write_candidate(candidate, ctx)
-                except WriteDeadlineExceededError as exc:
-                    checkpoint.reject(index, str(exc))
-                    raise
+                    plan = self._persist_checkpointed_candidate(candidate, ctx, checkpoint, index, publication_scope)
                 except WriteNotStartedError as exc:
-                    checkpoint.reject(index, str(exc))
                     from core.errors import LLMTransientError, MemoryCardFormatError
                     from fs.sql_adapter.session_mutation import SessionMutationBusyError
+                    if (publication_scope is not None and not candidate.target_uri and attempt < 2
+                            and isinstance(exc.__cause__, ConcurrentModificationError)):
+                        continue
+                    if (self._fast_extraction
+                            and self._is_fast_target_conflict(candidate, exc.__cause__)):
+                        if attempt < 2:
+                            revised = self._try_replay_stale_fast_target(candidate, ctx)
+                            if revised is not None:
+                                with publish():
+                                    candidate = checkpoint.revise_unwritten(index, revised)
+                                logger.info("Replayed Fast incremental update on refreshed target: %s v%s",
+                                            candidate.target_uri, candidate.expected_version)
+                                continue
+                        if len(candidates) > 1 and (
+                            any(plan.action != "skip" for plan in plans) or index < len(candidates) - 1
+                        ):
+                            degraded_plan = self._fast_degraded_plan(candidate, exc.__cause__)
+                            with publish():
+                                checkpoint.complete(index, degraded_plan)
+                            plans.append(degraded_plan)
+                            break
                     if (refresh_profile is not None
                             and candidate.category == "profile" and candidate.target_uri
                             and isinstance(exc.__cause__, ConcurrentModificationError)):
                         if attempt == 2:
                             raise ExtractionIncompleteError("profile update remains concurrently modified") from exc
                         check_deadline()
-                        candidate = checkpoint.revise_unwritten(index, refresh_profile(candidate))
+                        refreshed = refresh_profile(candidate)
+                        with publish():
+                            candidate = checkpoint.revise_unwritten(index, refreshed)
                         logger.info("Refreshed concurrently updated profile: %s", candidate.target_uri)
                         continue
-                    if (self._node_processing_enabled and candidate.category in {"entity", "preference"}
+                    if (self._node_processing_enabled and not candidate.metadata.get("deterministic")
+                            and candidate.category in {"entity", "preference"}
                             and isinstance(exc.__cause__, ConcurrentModificationError)):
                         revised = self._node_processor().process(
                             checkpoint.reprocessing_drafts(candidate),
@@ -507,17 +1061,15 @@ internal_tool_usage_tracker: Optional tracker for oGMem internal tool calls
                                 and revised[0].target_uri != candidate.target_uri):
                             raise MemoryCardFormatError(
                                 "node revision must preserve one accepted target: " + candidate.target_uri)
-                        candidate = checkpoint.revise_unwritten(index, revised[0])
-                        checkpoint.begin(index)
+                        with publish():
+                            candidate = checkpoint.revise_unwritten(index, revised[0])
                         try:
-                            plan = self._writer.write_candidate(candidate, ctx)
+                            plan = self._persist_checkpointed_candidate(candidate, ctx, checkpoint, index, publication_scope)
                         except WriteNotStartedError as retry_error:
-                            checkpoint.reject(index, str(retry_error))
                             if isinstance(retry_error.__cause__,
                                           (MemoryCardFormatError, LLMTransientError, SessionMutationBusyError)):
                                 raise retry_error.__cause__
                             raise
-                        checkpoint.complete(index, plan)
                         plans.append(plan)
                         break
                     if isinstance(exc.__cause__,
@@ -525,10 +1077,63 @@ internal_tool_usage_tracker: Optional tracker for oGMem internal tool calls
                         raise exc.__cause__
                     logger.error("Accepted candidate rejected before writing: %s", exc)
                     break
-                checkpoint.complete(index, plan)
                 plans.append(plan)
                 break
         return plans
+
+    def _persist_checkpointed_candidate(self, candidate, ctx, checkpoint, index, publication_scope):
+        fast_write = self._fast_writer is not None and checkpoint.journal.fast_extraction
+        writer = self._session_writer if fast_write else self._writer
+        if publication_scope is None:
+            checkpoint.begin(index)
+            try:
+                plan = writer.write_candidate(candidate, ctx)
+            except (WriteNotStartedError, WriteRejectedBeforePersistenceError) as exc:
+                checkpoint.reject(index, str(exc))
+                raise
+            checkpoint.complete(index, plan)
+            return plan
+
+        builder = writer._archive_builder
+        prepared = None
+
+        def input_key(incoming, plan):
+            fields = {k: v for k, v in plan.merged_fields.items() if k != "updated_at"}
+            return incoming, plan.action, plan.target_uri, fields, plan.relation_edges
+
+        def build_archive(incoming, plan, write_ctx):
+            if fast_write or not builder.needs_model(incoming, plan):
+                return builder.build(incoming, plan, write_ctx)
+            if prepared is None or prepared[0] != input_key(incoming, plan):
+                raise ArchivePreparationRequired(incoming, plan)
+            return prepared[1]
+
+        for attempt in range(3):
+            with publication_scope():
+                try:
+                    plan = writer.write_candidate(
+                        candidate, ctx, build_archive=build_archive,
+                        before_persistence=lambda: checkpoint.begin(index))
+                except ArchivePreparationRequired as required:
+                    pending = required
+                except (WriteNotStartedError, WriteRejectedBeforePersistenceError) as exc:
+                    checkpoint.reject(index, str(exc))
+                    raise
+                else:
+                    checkpoint.complete(index, plan)
+                    return plan
+            if attempt == 2:
+                with publication_scope():
+                    checkpoint.reject(index, "memory changed during merge preparation")
+                raise ExtractionIncompleteError("memory changed during merge preparation")
+            try:
+                key = deepcopy(input_key(pending.candidate, pending.plan))
+                prepared = (key, builder.build(pending.candidate, pending.plan, ctx))
+            except Exception as exc:
+                with publication_scope():
+                    checkpoint.reject(index, str(exc))
+                error_type = WriteDeadlineExceededError if isinstance(exc, OperationDeadlineExceededError) else WriteNotStartedError
+                raise error_type(str(exc)) from exc
 
     def write_raw_chunk(
         self,
@@ -629,7 +1234,7 @@ internal_tool_usage_tracker: Optional tracker for oGMem internal tool calls
                 raise RuntimeError("raw chunk rejected before writing")
             plan = plans[0]
         else:
-            plan = self._writer.write_candidate(candidate, ctx)
+            plan = self._session_writer.write_candidate(candidate, ctx)
         return {
             "action": plan.action,
             "target_uri": plan.target_uri,
@@ -643,6 +1248,7 @@ internal_tool_usage_tracker: Optional tracker for oGMem internal tool calls
         session_time=None,
         session_summary: str = "",
         tool_stats_text: str = "",
+        *, resume_id: str | None = None,
     ) -> str:
         """Fire-and-forget version of commit_session.
 
@@ -670,6 +1276,7 @@ internal_tool_usage_tracker: Optional tracker for oGMem internal tool calls
                     session_time=session_time,
                     session_summary=session_summary,
                     tool_stats_text=tool_stats_text,
+                    **({"resume_id": resume_id} if resume_id else {}),
                 )
                 with self._tasks_lock:
                     self._tasks[task_id] = {"status": "completed", "result": result}
@@ -677,10 +1284,31 @@ internal_tool_usage_tracker: Optional tracker for oGMem internal tool calls
                 logger.error("commit_session_async failed for task %s: %s", task_id, exc, exc_info=True)
                 with self._tasks_lock:
                     self._tasks[task_id] = {"status": "failed", "error": str(exc)}
+                    if isinstance(exc, FastCommitInterrupted):
+                        self._tasks[task_id]["progress"] = exc.progress
 
         t = threading.Thread(target=_run, daemon=True, name=f"commit-{task_id[:8]}")
         t.start()
         return task_id
+
+    def list_fast_commit_ids(self, ctx: RequestContext) -> list[str]:
+        """Discover unfinished direct Fast submissions for this session after a restart."""
+        parent = f"ctx://{ctx.account_id}/sessions/{ctx.session_id}/stage_results"
+        after = None
+        ids = []
+        while page := self._fs.list_node_summaries_page(parent, ctx, limit=100, after_uri=after):
+            ids.extend(n.metadata["fast_resume_id"] for n in page
+                       if n.metadata.get("fast_resume_id") and n.metadata.get("fast_status") != "completed"
+                       and n.metadata.get("owner_user_id") == ctx.user_id
+                       and n.metadata.get("owner_agent_id") == ctx.agent_id)
+            after = page[-1].uri
+        return ids
+
+    def get_fast_commit_status(self, resume_id: str, ctx: RequestContext) -> dict:
+        """Read durable progress for an interrupted direct Fast commit."""
+        receipt = FastCommitReceipt(self._fs, ctx, resume_id)
+        receipt.load()
+        return receipt.status()
 
     def get_task_status(self, task_id: str) -> dict | None:
         """Check status of an async commit_session task."""
@@ -817,8 +1445,13 @@ from core.models import (
     RetrieverMode,
     SearchMemoryResult,
 )
+from core.validation import validate_search_candidate_limit
 from retrieval.context_reader import ContextReader
 from retrieval.pipeline import RetrievalPipeline
+
+
+class MessageEvidenceProvider(Protocol):
+    def __call__(self, query: str, ctx: RequestContext, *, top_k: int) -> MessageEvidenceResult | None: ...
 
 
 class ReadAPI:
@@ -834,10 +1467,22 @@ class ReadAPI:
         pipeline: RetrievalPipeline,
         read_service: ContextReader | None = None,
         config: RetrievalConfig | None = None,
+        *,
+        message_evidence_provider: MessageEvidenceProvider | None = None,
     ) -> None:
         self._pipeline = pipeline
         self._read_service = read_service
         self._cfg = config or RetrievalConfig()
+        self._message_evidence_provider = message_evidence_provider
+
+    def prepare_query_vector(self, query: str, *, fatal_errors: tuple[type[BaseException], ...] = ()) -> list[float]:
+        """Prepare one semantic vector for related searches in a request."""
+        from retrieval.query_planner import sanitize_query
+
+        text = sanitize_query(query or "")
+        if not text:
+            raise CoreValidationError("query", "query must not be empty")
+        return self._pipeline.seed_retriever.embed_query(text, fatal_errors=fatal_errors)
 
     def append_graph_supplement(self, items, query, stats, ctx, budget, formatter):
         supplement = getattr(self._pipeline,"_graph_supplement",None)
@@ -845,6 +1490,8 @@ class ReadAPI:
             return items
         try:
             return supplement.deliver(items,query,stats,ctx,budget,formatter)
+        except (OperationDeadlineExceededError, UsagePersistenceError):
+            raise
         except Exception as exc:
             logger.warning("Graph delivery failed; preserving baseline: %s",exc)
             stats["graph_supplement_delivery"] = dict(error=type(exc).__name__,added_uris=[],
@@ -865,41 +1512,60 @@ class ReadAPI:
         mode: str = RetrieverMode.QUICK,
         fill_content_for_top_k: int = 0,
         context_type: str | None = None,
+        resource_type: str | None = None,
         memory_directories: list[str] | None = None,
         collect_graph_supplement: bool = False,
         use_scene: bool | None = None,
         final_top_k: int | None = None,
         hints: dict | None = None,
+        rank_by_score: bool = False,
+        query_vector: list[float] | None = None,
+        _include_message_evidence: bool | None = None,
     ) -> SearchMemoryResult:
         if not (query or "").strip():
             raise CoreValidationError("query", "query must not be empty")
-        if top_k > self._cfg.max_top_k:
-            raise CoreValidationError("top_k", f"top_k={top_k} exceeds max {self._cfg.max_top_k}")
+        validate_search_candidate_limit(top_k, self._cfg.max_top_k)
 
         if target_uri:
             prefix = f"ctx://{ctx.account_id}/"
             if target_uri.startswith("ctx://") and not target_uri.startswith(prefix):
                 raise AccessDeniedError(target_uri, ctx.account_id, "target_uri account mismatch")
 
-        result = self._pipeline.run(
-            query, ctx,
-            top_k=top_k,
-            categories=categories,
-            target_uri=target_uri,
-            session_archive=session_archive,
-            score_threshold=score_threshold,
-            mode=mode,
-            fill_content_for_top_k=fill_content_for_top_k,
-            context_type=context_type,
-            memory_directories=memory_directories,
-            **({"collect_graph_supplement": True} if collect_graph_supplement else {}),
-            **({"use_scene": use_scene} if use_scene is not None else {}),
-            final_top_k=final_top_k,
-            hints=hints,
-        )
+        span_scope = collect_search_spans() if include_debug else nullcontext(None)
+        with span_scope as spans:
+            with search_phase("search_api"):
+                result = self._pipeline.run(
+                    query, ctx,
+                    top_k=top_k,
+                    categories=categories,
+                    target_uri=target_uri,
+                    session_archive=session_archive,
+                    score_threshold=score_threshold,
+                    mode=mode,
+                    fill_content_for_top_k=fill_content_for_top_k,
+                    context_type=context_type,
+                    resource_type=resource_type,
+                    memory_directories=memory_directories,
+                    **({"collect_graph_supplement": True} if collect_graph_supplement else {}),
+                    **({"use_scene": use_scene} if use_scene is not None else {}),
+                    final_top_k=final_top_k,
+                    hints=hints,
+                    **({"rank_by_score": True} if rank_by_score else {}),
+                    **({"query_vector": query_vector} if query_vector is not None else {}),
+                )
 
-        if not include_debug:
-            result.trace = None
+                include_evidence = (_include_message_evidence if _include_message_evidence is not None
+                                    else not categories and not memory_directories)
+                if (self._message_evidence_provider is not None and include_evidence and result is not None
+                        and not target_uri and not resource_type and context_type in (None, "MEMORY")):
+                    evidence = self._message_evidence_provider(query, ctx, top_k=final_top_k or top_k)
+                    if evidence is not None:
+                        result.message_evidence = evidence.to_dict()
+
+            if include_debug and result is not None and hasattr(result.trace, "phase_metrics") and spans is not None:
+                result.trace.phase_metrics = search_phase_metrics(spans)
+            elif not include_debug and result is not None:
+                result.trace = None
 
         return result
 
@@ -915,9 +1581,9 @@ class ReadAPI:
         Since search_memory already returns abstract in results,
         read_memory only reads the actual md file content.
         """
-        return self._read_service.read(uri, ctx=ctx, **({"unit_key": unit_key} if unit_key is not None else {}))
+        return self._read_service.read(uri, ctx=ctx, unit_key=unit_key, propagate=FATAL_READ_ERRORS)
 
     def read_memories(
         self, requests: list[tuple[str, str | None]], ctx: RequestContext,
     ) -> dict[tuple[str, str | None], RetrievedBlock | Exception]:
-        return self._read_service.read_many(requests, ctx)
+        return self._read_service.read_many(requests, ctx, propagate=FATAL_READ_ERRORS)

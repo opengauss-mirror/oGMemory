@@ -5,8 +5,8 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from core.lexical import lexical_text_digest
 from core.models import IndexRecord
-from index.activation_projection import ACTIVATION_LEVEL, ACTIVATION_VERSION
 from providers.vector_index.milvus_index import MilvusVectorIndex
 
 
@@ -20,7 +20,9 @@ def index():
     obj._client._get_connection.return_value.alloc_timestamp.return_value = 1001
     obj._client.query.return_value = []
     obj._client.reset_mock()
-    return obj
+    from core.tenant_scope import DBTenantScope, tenant_scope
+    with tenant_scope(DBTenantScope("a", "tenant_admin")):
+        yield obj
 
 
 def record(**kwargs):
@@ -80,7 +82,7 @@ def test_search_filters_before_top_k_and_preserves_hit(index):
                 "entity": {
                     "uri": "ctx://a/test",
                     "level": 0,
-                    "metadata": {"grounding": [1], "abstract": "summary"},
+                    "metadata": {"grounding": [1], "abstract": "summary", "abstract_digest": "stored"},
                     "owner_space": "user:u",
                     "account_id": "a",
                     "parent_uri": "ctx://a/parent",
@@ -99,27 +101,28 @@ def test_search_filters_before_top_k_and_preserves_hit(index):
     assert hits[0].abstract == "summary" and hits[0].score == 0.9
 
 
-def test_search_applies_activation_filters_in_milvus(index):
-    index._client.search.return_value = [[]]
+def test_search_recovers_legacy_digests_in_batches(index):
+    ids = [str(i) for i in range(34)]
+    index._heads = MagicMock(return_value={("a", key): key for key in ids})
+    index._client.search.return_value = [[
+        {"id": key, "distance": 0.9, "entity": {
+            "uri": f"ctx://a/{key}", "account_id": "a", "level": 1,
+            "metadata": {"overview_digest": "stored"} if key == ids[-1] else {},
+        }} for key in ids
+    ]]
+    batches = []
 
-    index.search_by_vector(
-        [1.0, 0.0, 0.0],
-        {
-            "account_id": "a",
-            "owner_space": ["user:u"],
-            "level": ACTIVATION_LEVEL,
-            "record_kind": "update_activation",
-            "representation_version": ACTIVATION_VERSION,
-        },
-        25,
-    )
+    def query(**request):
+        batch = json.loads(request["filter"].split("id in ")[-1])
+        batches.append(batch)
+        return [{"id": key, "text": "part", "text_1": key} for key in reversed(batch)]
 
-    expression = index._client.search.call_args.kwargs["filter"]
-    assert '(account_id == "a")' in expression
-    assert '(owner_space in ["user:u"])' in expression
-    assert f"(level == {ACTIVATION_LEVEL})" in expression
-    assert '(metadata["record_kind"] == "update_activation")' in expression
-    assert f'(metadata["representation_version"] == "{ACTIVATION_VERSION}")' in expression
+    index._client.query.side_effect = query
+    hits = index.search_by_vector([1., 0., 0.], {"account_id": "a"}, len(ids))
+    assert batches == [ids[:32], ids[32:33]]
+    assert [hit.metadata["overview_digest"] for hit in hits] == [
+        lexical_text_digest("part" + key) for key in ids[:-1]
+    ] + ["stored"]
 
 
 def test_get_embeddings_text_guard_and_bounded_query(index):
@@ -211,6 +214,7 @@ def _schema():
 
     return {
         "auto_id": False,
+        "properties": {"partitionkey.isolation": True},
         "fields": [
             {
                 "name": "id",
@@ -223,7 +227,7 @@ def _schema():
             {"name": "metadata", "type": DataType.JSON},
             {"name": "level", "type": DataType.INT64},
             *[
-                {"name": key, "type": DataType.VARCHAR, "params": {"max_length": 8192}}
+                {"name": key, "type": DataType.VARCHAR, "params": {"max_length": 8192}, "is_partition_key": key == "account_id"}
                 for key in _SCOPE_FIELDS
             ],
         ],
@@ -234,7 +238,7 @@ def _client(monkeypatch):
     pytest.importorskip("pymilvus")
     client = MagicMock()
     client.describe_collection.return_value = _schema()
-    client.describe_index.return_value = {"field_name": "embedding", "metric_type": "COSINE"}
+    client.describe_index.return_value = {"field_name": "embedding", "metric_type": "COSINE", "index_type": "HNSW"}
     monkeypatch.setattr("pymilvus.MilvusClient", lambda **kwargs: client)
     return client
 
@@ -297,15 +301,15 @@ def test_timeout_propagates_through_runtime_operations(index):
     index.get_record("one")
     index.count()
     index.get_embeddings(["uri"], {"account_id": "a"})
-    index._client.query.side_effect = [[], [{"id": "one", "logical_id": None}]]
+    index._client.query.side_effect = [[], [{"id": "one", "logical_id": None, "account_id": "a", "owner_space": "user:u"}]]
     index.delete_account_data("a")
-    for method in ["upsert", "delete", "search", "get", "query"]:
+    for method in ["upsert", "delete", "search", "query"]:
         assert getattr(index._client, method).call_args.kwargs["timeout"] == 7.0
     assert "text" not in index._client.search.call_args.kwargs["output_fields"]
 
 
 @pytest.mark.parametrize(
-    "field,value", [("text", "中" * 110000), ("id", "x" * 513), ("metadata", {"blob": "x" * 65536})]
+    "field,value", [("text", "中" * 110000), ("id", "x" * 513), ("metadata", {"blob": "x" * 65536})], ids=["text", "id", "metadata"]
 )
 def test_reject_oversized_utf8_before_any_batch(index, field, value):
     items = [record() for _ in range(129)]
@@ -320,42 +324,64 @@ def test_reject_oversized_utf8_before_any_batch(index, field, value):
 
 def test_delete_scope_uses_bounded_pages_and_server_filter(index):
     index.count = MagicMock(return_value=1)
-    index._client.query.return_value = [{"id": "legacy", "logical_id": None}]
+    index._client.query.return_value = [{"id": "legacy", "logical_id": None, "account_id": "a", "owner_space": "user:u"}]
     assert index.delete_by_owner_space("a", "user:u") == 1
     query = index._client.query.call_args.kwargs
     assert '(account_id == "a") and (owner_space == "user:u")' in query["filter"]
     assert query["limit"] == 1024
     assert index._client.delete.call_args.kwargs == {
-        "collection_name": "test", "ids": ["legacy"], "timeout": 7.0,
+        "collection_name": "test", "filter": '((account_id == "a")) and id in ["legacy"]', "timeout": 7.0,
     }
     index._client.query_iterator.assert_not_called()
 
 
+def test_metadata_only_get_omits_native_vector(index):
+    item = record()
+    index.upsert([item])
+    row = index._client.upsert.call_args.kwargs["data"][0]
+    def query(**request):
+        if "level == -2" in request["filter"]:
+            return []
+        return [{field: row[field] for field in request["output_fields"]}]
+
+    index._client.query.side_effect = query
+
+    saved = index.get_record(item.id, include_embedding=False)
+
+    request = index._client.query.call_args.kwargs
+    assert 'account_id == "a"' in request["filter"]
+    fields = request["output_fields"]
+    assert "embedding" not in fields and "*" not in fields
+    assert "_embedding" not in saved.metadata
+    assert saved.uri == item.uri and saved.text == item.text
+    assert saved.filters["account_id"] == item.filters["account_id"]
+
+
 def test_get_record_preserves_scope_when_reindexed(index):
-    item = record(parent_uri="stale", extractor_type="stale")
+    item = record(video_id="stale", extractor_type="stale")
     item.filters.update(
-        parent_uri="ctx://a/users/u/memories",
-        extractor_type="memory",
+        video_id="video-1",
+        extractor_type="episodic_memory_generator",
         space_id="space-1",
-        resource_type="document",
+        resource_type="code",
         category="entity",
         context_type="MEMORY",
     )
     index.upsert([item])
     original = dict(index._client.upsert.call_args.kwargs["data"][0])
-    index._client.query.side_effect = [[original], [], []]
+    index._client.query.side_effect = [[original], [], [original], []]
     index._client.get.return_value = [original]
     saved = index.get_record(item.id)
-    assert saved.filters["parent_uri"] == "ctx://a/users/u/memories"
-    assert saved.metadata["parent_uri"] == "stale"  # Preserve the original JSON payload.
-    assert saved.filters["extractor_type"] == "memory"
+    assert saved.filters["video_id"] == "video-1"
+    assert saved.metadata["video_id"] == "stale"  # Preserve the original JSON payload.
+    assert saved.filters["extractor_type"] == "episodic_memory_generator"
     index.upsert([saved])
     rewritten = index._client.upsert.call_args.kwargs["data"][0]
     for key in (
         "account_id",
         "owner_space",
         "space_id",
-        "parent_uri",
+        "video_id",
         "extractor_type",
         "resource_type",
         "category",
@@ -391,7 +417,7 @@ def test_float32_overflow_or_zero_after_conversion_is_rejected(index, vector):
 def test_metadata_at_capacity_does_not_grow_after_read_and_rewrite(index, capacity):
     item = record()
     item.filters.update(
-        parent_uri="ctx://a/users/u/memories", space_id="space-1", extractor_type="memory"
+        video_id="video-1", space_id="space-1", extractor_type="episodic_memory_generator"
     )
     item.metadata["payload"] = ""
     index.upsert([item])
@@ -402,7 +428,7 @@ def test_metadata_at_capacity_does_not_grow_after_read_and_rewrite(index, capaci
     original = dict(index._client.upsert.call_args.kwargs["data"][0])
     assert len(json.dumps(original["metadata"], ensure_ascii=False).encode("utf-8")) == capacity
     for _ in range(3):
-        index._client.query.side_effect = [[original], [], []]
+        index._client.query.side_effect = [[original], [], [original], []]
         index._client.get.return_value = [original]
         saved = index.get_record(item.id)
         assert {k: v for k, v in saved.metadata.items() if k != "_embedding"} == original[
@@ -412,24 +438,24 @@ def test_metadata_at_capacity_does_not_grow_after_read_and_rewrite(index, capaci
         rewritten = index._client.upsert.call_args.kwargs["data"][0]
         assert rewritten["metadata"] == original["metadata"]
         assert rewritten["space_id"] == "space-1"
-        assert rewritten["parent_uri"] == "ctx://a/users/u/memories"
+        assert rewritten["video_id"] == "video-1"
 
 
-@pytest.mark.parametrize("text", ["x" * 73662, "中🙂" * 37449, "x" * 262144])
+@pytest.mark.parametrize("text", ["x" * 73662, "中🙂" * 37449, "x" * 262144], ids=["ascii", "unicode", "skill"])
 def test_large_text_survives_read_rewrite_and_shrinking(index, text):
     item = record()
     item.text = text
     index.upsert([item])
     row = dict(index._client.upsert.call_args.kwargs["data"][0])
     assert len(row["text"].encode()) <= 65535
-    index._client.query.side_effect = [[row], [], []]
+    index._client.query.side_effect = [[row], [], [row], []]
     index._client.get.return_value = [row]
     saved = index.get_record(item.id)
     assert saved.text == text
     index.upsert([saved])
     assert index._client.upsert.call_args.kwargs["data"][0] == row
     index._client.query.side_effect = [[row], [row], [], []]
-    assert index.get_embeddings([item.uri], {}, expected_texts={item.uri: text})
+    assert index.get_embeddings([item.uri], {"account_id": "a"}, expected_texts={item.uri: text})
     item.text = "short"
     index.upsert([item])
     rewritten = index._client.upsert.call_args.kwargs["data"][0]
@@ -448,7 +474,7 @@ def test_keyset_pagination_escapes_primary_keys_and_fails_on_unordered_pages(ind
 def test_query_timeout_propagates_without_using_sdk_iterator(index):
     index._client.query.side_effect = TimeoutError("deadline exceeded")
     with pytest.raises(TimeoutError):
-        index.get_embeddings(["uri"], {})
+        index.get_embeddings(["uri"], {"account_id": "a"})
     assert index._client.query.call_args.kwargs["timeout"] == 7
     index._client.query_iterator.assert_not_called()
 
@@ -481,14 +507,14 @@ def test_keyset_pagination_stops_on_short_page_and_keeps_same_uri_records(index)
             for number in range(529)]
     page = iter([rows[:256], rows[256:512], rows[512:]])
     def query(**kwargs):
-        if kwargs["filter"].startswith("logical_id in"):
-            keys = json.loads(kwargs["filter"].split(" in ", 1)[1].split(" or ", 1)[0])
+        if "logical_id in" in kwargs["filter"] and "embedding" not in kwargs["output_fields"]:
+            keys = json.loads(kwargs["filter"].split("logical_id in ", 1)[1].split(" or ", 1)[0])
             return [row for row in rows if row["id"] in keys]
         if kwargs["filter"].startswith("level == -2"):
             return []
         return next(page)
     index._client.query.side_effect = query
-    assert index.get_embeddings(["same"], {}) == {"same": [1., 0., 0.]}
+    assert index.get_embeddings(["same"], {"account_id": "a", "owner_space": "user:u", "category": ""}) == {"same": [1., 0., 0.]}
     calls = index._client.query.call_args_list
     calls = [c for c in calls if "embedding" in c.kwargs["output_fields"]]
     assert len(calls) == 3
@@ -498,7 +524,7 @@ def test_keyset_pagination_stops_on_short_page_and_keeps_same_uri_records(index)
 
 def test_expected_texts_use_bounded_long_document_pages(index):
     index._client.query.return_value = []
-    index.get_embeddings(["same"], {}, expected_texts={"same": "body"})
+    index.get_embeddings(["same"], {"account_id": "a"}, expected_texts={"same": "body"})
     call = index._client.query.call_args.kwargs
     worst_row_bytes = 5 * 65535 + 3 * 4 + 512 + 8192 + 1024
     assert 128 < call["limit"] <= 256
@@ -512,7 +538,7 @@ def test_float32_squared_norm_must_be_safe_before_any_batch_is_written(index, ma
         index.upsert([record(), record(_embedding=[magnitude, 0., 0.])])
     index._client.upsert.assert_not_called()
     with pytest.raises(ValueError, match="norm.*FLOAT32"):
-        index.search_by_vector([magnitude, 0., 0.], {}, 1)
+        index.search_by_vector([magnitude, 0., 0.], {"account_id": "a"}, 1)
     index._client.search.assert_not_called()
 
 
@@ -520,8 +546,69 @@ def test_float32_squared_norm_must_be_safe_before_any_batch_is_written(index, ma
 def test_expected_text_query_budget_includes_dimension_and_all_text_fields(index, dimension):
     index._dimension = dimension
     index._client.query.return_value = []
-    index.get_embeddings(["uri"], {}, expected_texts={"uri": "short"})
+    index.get_embeddings(["uri"], {"account_id": "a"}, expected_texts={"uri": "short"})
     call = index._client.query.call_args.kwargs
     worst_row = dimension * 4 + 512 + 8192 + 1024 + 5 * 65535
     assert call["limit"] * worst_row <= 48 * 1024 * 1024
     assert call["limit"] > 32
+
+
+def test_payload_validation_uses_write_encoding_without_rpc(index):
+    item = record()
+    index.validate_records([item])
+    assert not index._client.mock_calls
+    item.text = '🙂' * 100000
+    for operation in (index.validate_records, index.upsert):
+        with pytest.raises(ValueError, match='Milvus text exceeds'):
+            operation([item])
+    assert not index._client.mock_calls
+
+
+def test_recovery_scan_caps_long_text_pages(monkeypatch):
+    from providers.vector_index.milvus_index import MilvusVectorIndex
+
+    index = object.__new__(MilvusVectorIndex)
+    index._dimension = 1024
+    pages = []
+    def visible(filters, fields, page_size):
+        pages.append(page_size)
+        return iter(())
+    monkeypatch.setattr(index, "_visible_rows", visible)
+    list(index.iter_records(management=True))
+    list(index.iter_records(batch_size=3, management=True))
+    assert 0 < pages[0] * (300 * 1024) < 48 * 1024 * 1024
+    assert pages[1] == 3
+
+
+def test_partition_key_schema_and_isolation_property(monkeypatch):
+    import sys
+    from types import ModuleType, SimpleNamespace
+
+    sdk = ModuleType("pymilvus")
+    sdk.DataType = SimpleNamespace(VARCHAR=1, FLOAT_VECTOR=2, JSON=3, INT64=4)
+    sdk.MilvusException = RuntimeError
+    client = MagicMock()
+    sdk.MilvusClient = lambda **kwargs: client
+    monkeypatch.setitem(sys.modules, "pymilvus", sdk)
+    client.has_collection.return_value = False
+    client.describe_collection.return_value = _schema()
+    client.list_indexes.return_value = ["embedding"]
+    client.describe_index.return_value = {
+        "field_name": "embedding", "metric_type": "COSINE", "index_type": "HNSW",
+    }
+
+    MilvusVectorIndex(dimension=3)
+
+    fields = client.create_schema.return_value.add_field.call_args_list
+    account = next(call for call in fields if call.args[0] == "account_id")
+    assert account.kwargs["is_partition_key"] is True
+    assert client.create_collection.call_args.kwargs["properties"] == {"partitionkey.isolation": True}
+
+
+def test_deleted_record_keeps_tenant_routing(index):
+    index.delete(["one"], account_id="a")
+
+    marker = index._client.upsert.call_args.kwargs["data"][0]
+    assert marker["account_id"] == "a"
+    assert marker["logical_id"] == "one"
+    assert '(account_id == "a")' in index._client.query.call_args.kwargs["filter"]

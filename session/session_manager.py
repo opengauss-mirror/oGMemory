@@ -1,13 +1,3 @@
-# Copyright (c) 2026 Huawei Technologies Co., Ltd.
-# oGMemory is licensed under Mulan PSL v2.
-# You can use this software according to the terms and conditions of the Mulan PSL v2.
-# You may obtain a copy of Mulan PSL v2 at:
-#          http://license.coscl.org.cn/MulanPSL2
-# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
-# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
-# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
-# See the Mulan PSL v2 for more details.
-
 """Server-side session lifecycle manager.
 
 Manages per-session message buffers with optional AGFS persistence.
@@ -23,18 +13,18 @@ import threading
 import uuid
 from contextlib import contextmanager, nullcontext
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from dataclasses import fields as dataclass_fields
 from datetime import datetime, timezone
 from time import monotonic
 from typing import Any, Callable, Optional
 
 from core.errors import NodeNotFoundError
-from core.models import ContextNode, RequestContext
+from core.models import ContextNode, RequestContext, SeedHit
 from providers.token_tracker import UsageTracker
 from session.models import ArchiveEntry, SessionMessage, SessionMeta, SessionWindowState
-from session.session_state import Commitment, SessionState, TaskState
-from session.topic_buffer import SessionTopicBuffer
+from session.session_state import Commitment, SessionState, TaskState, fast_source_uri, pack_fast_source, read_state_payload, state_owner_spaces
+from session.topic_buffer import InjectionSnapshot, SessionTopicBuffer
 
 logger = logging.getLogger("ogmem.session")
 
@@ -76,6 +66,7 @@ class SessionBuffer:
 
     session_id: str
     durable_state_token: tuple[str, str | None] | None = field(default=None, repr=False, kw_only=True)
+    fast_source_cache: tuple[dict, str] | None = field(default=None, repr=False, kw_only=True)
     ingest_handoff_ids: set[str] = field(default_factory=set, repr=False, kw_only=True)
     messages: list[SessionMessage] = field(default_factory=list)
     meta: SessionMeta = field(default_factory=SessionMeta)
@@ -107,7 +98,17 @@ class SessionBuffer:
     extraction_in_progress: bool = False
     extraction_done_event: object = None  # threading.Event — typed as object to avoid import
     extraction_active_count: int = 0
+    _claimed_extraction_end: int | None = field(default=None, init=False, repr=False)
     extraction_lock: object = field(default_factory=threading.RLock, repr=False)
+    # Serializes adapter-attested semantic-turn checkpoint governance from
+    # high-water claim through persistence/stats completion or rollback.
+    semantic_turn_lock: object = field(default_factory=threading.RLock, repr=False)
+    # Cache-delay state performs durable load/save I/O and must serialize only
+    # callers for this session, never unrelated sessions.
+    tool_result_cache_delay_lock: object = field(
+        default_factory=threading.RLock,
+        repr=False,
+    )
     session_state_save_lock: object = field(
         default_factory=threading.RLock,
         repr=False,
@@ -176,6 +177,8 @@ class SessionBuffer:
         content: str,
         created_at: str | None = None,
         message_id: str | None = None,
+        *,
+        message_order: dict[str, int] | None = None,
     ) -> SessionMessage:
         with self.extraction_lock:
             if self.cleaning:
@@ -211,7 +214,30 @@ class SessionBuffer:
             if created_at:
                 kwargs["created_at"] = created_at
             msg = SessionMessage(**kwargs)
-            self.messages.append(msg)
+            # Resolve the insertion point under the same lock as extraction.
+            # A retry can fill a gap before a later message already in the buffer.
+            position = None
+            if message_order and message_id and message_id in message_order:
+                ordinal = message_order[message_id]
+                position = next((i for i, item in enumerate(self.messages)
+                                 if message_order.get(item.id, -1) > ordinal), None)
+            if position is None:
+                self.messages.append(msg)
+            else:
+                # Insertion shifts the whole suffix. A rewound watermark alone
+                # cannot prove that the active snapshot ends before it.
+                protected = self.pending_extraction_ids() | self.lifecycle_source_ids
+                overlaps_active = self.extraction_in_progress and (
+                    self._claimed_extraction_end != self.extraction_watermark
+                    or position < self.extraction_watermark
+                )
+                if (self.lifecycle_prepare_in_progress or overlaps_active
+                        or (protected and any(self.messages[i].id in protected
+                                              for i in range(position, len(self.messages))))):
+                    raise SessionOperationInProgress(conflict_type="extraction_in_progress", retryable=True)
+                if position < self.extraction_watermark:
+                    raise SessionOperationInProgress(conflict_type="already_extracted", retryable=False)
+                self.messages.insert(position, msg)
             self._invalidate_compaction_prepare()
             if role == "user":
                 self.turn_count += 1
@@ -287,6 +313,7 @@ class SessionBuffer:
                                                 if message.id == last_id)
             if extraction_started:
                 self.begin_extraction()
+                self._claimed_extraction_end = self.extraction_watermark
 
             return {
                 "incremental": incremental,
@@ -429,6 +456,7 @@ class SessionBuffer:
                 event = threading.Event()
                 self.extraction_done_event = event
             self.extraction_active_count += 1
+            self._claimed_extraction_end = None
             self.extraction_in_progress = True
             return event
 
@@ -440,6 +468,7 @@ class SessionBuffer:
             if self.extraction_active_count <= 0:
                 self.extraction_active_count = 0
                 self.extraction_in_progress = False
+                self._claimed_extraction_end = None
                 event = self.extraction_done_event
                 if event is not None:
                     event.set()
@@ -510,6 +539,22 @@ class SessionBuffer:
             return False
 
 
+@dataclass(frozen=True)
+class TopicInjectionTicket:
+    """Topic injection snapshot bound to its source SessionTopicBuffer instance."""
+
+    session_id: str
+    _buffer: SessionTopicBuffer
+    _snapshot: InjectionSnapshot
+
+    @property
+    def pending_hits(self) -> tuple[SeedHit, ...]:
+        return tuple(self._snapshot.pending_hits or ())
+
+    def was_injected(self, uri: str, metadata: dict | None = None) -> bool:
+        return self._buffer.was_injected(uri, metadata)
+
+
 # ---------------------------------------------------------------------------
 # SessionManager
 # ---------------------------------------------------------------------------
@@ -536,9 +581,11 @@ class SessionManager:
         compression_quality_enabled: bool = False,
         compression_quality_persist_metadata: bool = False,
         session_state_bridge_enabled: bool = True,
+        fast_archive: bool = False,
     ):
         self._sessions: dict[str, SessionBuffer] = {}
         self._get_llm = get_llm
+        self._fast_archive = fast_archive
         self._get_write_api = get_write_api
         self._get_agfs = get_agfs
         self._get_archive_store = get_archive_store
@@ -647,12 +694,12 @@ class SessionManager:
                     node = fs.read_node(uri, ctx)
                 except NodeNotFoundError:
                     continue
-                if (node.category != "state" or node.owner_space != f"session:{session_id}"
+                if (node.category != "state" or node.owner_space not in state_owner_spaces(ctx.user_id, session_id)
                         or node.metadata.get("owner_user_id") != ctx.user_id
                         or node.metadata.get("owner_agent_id") != ctx.agent_id):
                     raise ValueError("durable extraction state belongs to another owner")
+                node, payload = read_state_payload(node, fs, ctx)
                 state_token = (uri, hashlib.sha256(node.content.encode()).hexdigest())
-                payload = json.loads(node.content or "{}")
                 if (not isinstance(payload, dict)
                         or self._session_state._has_malformed_commitments(payload)):
                     raise ValueError("durable extraction state is invalid")
@@ -796,6 +843,36 @@ class SessionManager:
         guard.ensure_owned()
         return True
 
+    def checkpoint_for_maintenance(self, fallback, mutation_scope):
+        from service.migration.maintenance import MaintenanceError
+        with self._lock:
+            sessions = list(self._sessions.items())
+        for session_id, buffer in sessions:
+            if (buffer.active_operation_count or buffer.extraction_active_count or buffer.commit_in_progress
+                    or buffer.dispose_in_progress or buffer.cleaning):
+                raise MaintenanceError('session still has an active business operation')
+            if (self._get_context_fs is None and not self._session_state_bridge_enabled
+                    and not (buffer.messages or buffer.runtime_extensions or buffer.completed_request_ids
+                             or buffer.ingest_handoff_ids or buffer.compaction_prepare_token
+                             or buffer.compaction_prepare_archive_id or buffer.extraction_watermark)):
+                continue
+            ctx = self._session_state_context(session_id, buffer.meta, fallback)
+            with mutation_scope(ctx, refresh=False):
+                fs = self._get_context_fs() if callable(self._get_context_fs) else None
+                if fs is None:
+                    raise MaintenanceError('session checkpoint storage is unavailable')
+                with buffer.session_state_save_lock:
+                    if buffer.durable_state_token is not None:
+                        if not self._durable_state_matches(buffer, fs, ctx):
+                            continue  # Another process already persisted a newer state.
+                    else:
+                        if any(fs.exists(uri, ctx) for uri in (
+                                SessionState.state_uri(ctx.account_id, session_id),
+                                SessionState.legacy_state_uri(ctx.account_id, session_id))):
+                            continue  # An unversioned cache cannot replace durable state.
+                    if not self.save_session_state(session_id, ctx):
+                        raise MaintenanceError('session checkpoint could not be persisted')
+
     def save_session_state(self, session_id: str, ctx: RequestContext) -> bool:
         from service.extraction_recovery_discovery import DISCOVERY_KEY, recovery_discovery_hint
 
@@ -830,7 +907,11 @@ class SessionManager:
                                 extraction_summary=buf.extraction_summary,
                             )
                         else:
-                            # Persist runtime recovery state with the memory bridge disabled.
+                            # Tool-result governance needs durable runtime_extensions
+                            # even when ordinary SessionState memory is disabled.
+                            # Persist an intentionally empty bridge projection so
+                            # task/window/commitment state cannot leak into an
+                            # externalization-only session.
                             payload = {"task_state": {}, "commitments": []}
                         payload["completed_request_ids"] = list(
                             buf.completed_request_ids
@@ -855,15 +936,25 @@ class SessionManager:
                         }
                         if buf.runtime_extensions:
                             payload["runtime_extensions"] = buf.runtime_extensions
-                        content = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
                         discovery_hint = recovery_discovery_hint(payload)
+                        source = pack_fast_source(payload)
+                        cached = buf.fast_source_cache
+                        source_content = None
+                        if source is not None:
+                            if cached and cached[0] == source:
+                                digest = cached[1]
+                            else:
+                                source_content = json.dumps(source, ensure_ascii=False, separators=(",", ":"))
+                                digest = hashlib.sha256(source_content.encode()).hexdigest()
+                            payload["fast_source_digest"] = digest
+                        content = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
                 now = datetime.now(timezone.utc).isoformat()
                 node = ContextNode(
                     uri=self._session_state.state_uri(ctx.account_id, session_id),
                     context_type="RESOURCE",
                     category="state",
                     level=0,
-                    owner_space=f"session:{session_id}",
+                    owner_space=f"user:{ctx.user_id}",
                     abstract="Session task state and commitments",
                     overview="Session task state and commitments",
                     content=content,
@@ -875,8 +966,17 @@ class SessionManager:
                         "updated_at": now,
                     },
                 )
+                if source_content is not None:
+                    uri = fast_source_uri(node.uri, digest)
+                    fs.write_node(replace(node, uri=uri, category="stage_result", content=source_content), ctx)
                 fs.write_node(node, ctx)
+                if cached and cached[1] != payload.get("fast_source_digest"):
+                    try:
+                        fs.delete_node(fast_source_uri(node.uri, cached[1]), ctx)
+                    except Exception as exc:
+                        logger.warning("Fast checkpoint source cleanup failed: %s", exc)
                 with self._lock:
+                    buf.fast_source_cache = (source, digest) if source is not None else None
                     buf.durable_state_token = (node.uri, hashlib.sha256(node.content.encode()).hexdigest())
                     self._extraction_recovery_present.add(self._recovery_owner_key(ctx))
                     self._session_state_loaded.add(session_id)
@@ -957,6 +1057,8 @@ class SessionManager:
             buf = self._sessions.get(session_id)
             if buf is None:
                 return
+            digest = payload.get("fast_source_digest")
+            buf.fast_source_cache = (pack_fast_source(dict(payload)), digest) if digest else None
             if self._session_state_bridge_enabled:
                 self._restore_dataclass_fields(
                     buf.meta, payload.get("session_meta") or {}
@@ -1046,6 +1148,25 @@ class SessionManager:
             if session_id not in self._topic_buffers:
                 self._topic_buffers[session_id] = SessionTopicBuffer(session_id)
             return self._topic_buffers[session_id]
+
+    def capture_topic_injection(
+        self, session_id: str, expected_buffer: SessionTopicBuffer
+    ) -> TopicInjectionTicket | None:
+        """Capture a pending topic snapshot only while expected_buffer is active."""
+        with self._lock:
+            topic_buffer = self._topic_buffers.get(session_id)
+            if topic_buffer is None or topic_buffer is not expected_buffer:
+                return None
+            return TopicInjectionTicket(session_id, topic_buffer, topic_buffer.injection_snapshot())
+
+    def confirm_topic_injection(
+        self, ticket: TopicInjectionTicket, delivered_uris: list[str],
+        delivered_units: list[dict[str, Any]] | None = None,
+    ) -> None:
+        """Confirm delivered topic hits only if the ticket's buffer is still active."""
+        with self._lock:
+            if self._topic_buffers.get(ticket.session_id) is ticket._buffer:
+                ticket._buffer.consume_injection(ticket._snapshot, delivered_uris, delivered_units=delivered_units)
 
     def _maybe_merge_archives(
         self,
@@ -1453,6 +1574,8 @@ class SessionManager:
         ctx: RequestContext,
         created_at: str | None = None,
         message_id: str | None = None,
+        *,
+        message_order: dict[str, int] | None = None,
     ) -> dict:
         """Add a message to the session buffer."""
         while True:
@@ -1471,6 +1594,7 @@ class SessionManager:
                     content,
                     created_at=created_at,
                     message_id=message_id,
+                    message_order=message_order,
                 )
                 pending_tokens = buf.pending_tokens
                 result = {
@@ -1519,6 +1643,9 @@ class SessionManager:
         skip_extraction: bool = False,
         session_time=None,
         archive_id: str | None = None,
+        *,
+        on_archived: Callable[[str, list[SessionMessage]], None] | None = None,
+        before_background: Callable[[], None] | None = None,
     ) -> dict:
         """Two-phase commit.
 
@@ -1571,6 +1698,13 @@ class SessionManager:
                 buf.end_operation()
                 raise
 
+        def _notify_archived(result):
+            if on_archived is not None and self._commit_succeeded(result):
+                try:
+                    on_archived(archive_id, snapshot)
+                except Exception:
+                    logger.exception("Archive notification failed for %s", archive_id)
+
         if wait:
             try:
                 self._process_snapshot(
@@ -1594,6 +1728,7 @@ class SessionManager:
                 if should_save and not self.save_session_state(session_id, ctx) and sql_mutation:
                     self._update_task(task_info, status="failed", error="session checkpoint was not acknowledged")
                     task_snapshot = dict(task_info)
+                _notify_archived(task_snapshot)
             finally:
                 buf.end_operation()
             return {
@@ -1608,6 +1743,8 @@ class SessionManager:
         # Fire background thread
         def _commit_thread():
             try:
+                if before_background is not None:
+                    before_background()
                 self._process_snapshot(
                     snapshot, session_id, archive_id, task_info, ctx
                 )
@@ -1628,13 +1765,28 @@ class SessionManager:
                         if task_snapshot.get("status") == "failed":
                             buf.restore_rollback_state(rollback_state)
                     if should_save and not self.save_session_state(session_id, ctx) and sql_mutation:
-                        self._update_task(task_info, status="failed", error="session checkpoint was not acknowledged")
+                        task_snapshot = self._update_task(
+                            task_info, status="failed", error="session checkpoint was not acknowledged",
+                        )
+                    _notify_archived(task_snapshot)
                 finally:
                     buf.end_operation()
 
+        from billing.context import billing_scope, current_billing_context
+        from providers.token_tracker import request_usage_scope
+
+        billing_ctx = current_billing_context()
+
+        def _run_commit_thread():
+            if billing_ctx is None:
+                _commit_thread()
+                return
+            with request_usage_scope(ctx), billing_scope(billing_ctx):
+                _commit_thread()
+
         try:
             t = threading.Thread(
-                target=_commit_thread,
+                target=_run_commit_thread,
                 daemon=True,
                 name=f"commit-{session_id[:8]}",
             )
@@ -1892,7 +2044,10 @@ class SessionManager:
             store = None
         return store.read_archive(session_id, archive_id, ctx) if store is not None else None
 
-    def _archive_compression_llm(self):
+    def _archive_compression_llm(self, checkpoint=None):
+        fast_archive = self._fast_archive if checkpoint is None else getattr(checkpoint, "fast_extraction", False)
+        if fast_archive:
+            return None
         try:
             return self._get_llm() if self._get_llm is not None else None
         except Exception as exc:
@@ -1929,7 +2084,7 @@ class SessionManager:
         if source_only_reason():
             yield None
             return
-        llm = self._archive_compression_llm()
+        llm = self._archive_compression_llm(checkpoint)
         messages = [{"role": m.role, "content": m.content, "id": m.id,
                      "created_at": m.created_at} for m in snapshot]
         archive_id = checkpoint.batch["archive_id"] if checkpoint is not None else archive_id
@@ -1965,7 +2120,7 @@ class SessionManager:
         if work is None and checkpoint is None:
             previous = self._get_latest_archive_context(session_id, ctx)
             return self._compress(messages, prev_overview=previous[0], prev_abstract=previous[1])
-        llm = work["llm"] if work is not None else self._archive_compression_llm()
+        llm = work["llm"] if work is not None else self._archive_compression_llm(checkpoint)
         archive_id = checkpoint.batch["archive_id"] if checkpoint is not None else archive_id
         inputs = self._archive_compression_inputs(messages, session_id, ctx, llm, archive_id)
         result = work["result"] if work is not None and work["inputs"] == inputs else None
@@ -1990,7 +2145,7 @@ class SessionManager:
         if guard is not None:
             guard.ensure_owned()
         try:
-            if self._get_llm is not None:
+            if self._get_llm is not None and not self._fast_archive:
                 llm = self._get_llm()
                 if llm is not None:
                     from session.compressor import SessionCompressor
@@ -2179,7 +2334,7 @@ class SessionManager:
         ctx: RequestContext,
     ) -> dict:
         """Assemble context: profile + archives + active messages."""
-        buf = self.get_or_create(session_id)
+        buf = self.get_or_create(session_id, ctx)
         with self._lock:
             active_tokens = buf.pending_tokens
             active_message_count = len(buf.messages)
@@ -2479,22 +2634,21 @@ class SessionManager:
         if fs is None:
             return 0
         self._require_sql_mutation(ctx, fs)
+        state_uri = self._session_state.state_uri(ctx.account_id, session_id)
+        stages = state_uri.rsplit("/", 1)[0] + "/stage_results"
+        list_all = getattr(type(fs), "list_children_including_inactive", None)
+        children = fs.list_children_including_inactive(stages, ctx) if callable(list_all) else fs.list_children(stages, ctx)
         deleted = 0
-        for uri in (
-            self._session_state.state_uri(ctx.account_id, session_id),
-            self._session_state.legacy_state_uri(ctx.account_id, session_id),
-        ):
+        stage_uris = [uri for uri in children if uri.rpartition("/")[0] == stages]
+        state_uris = (state_uri, self._session_state.legacy_state_uri(ctx.account_id, session_id))
+        for uri in (*stage_uris, *state_uris):
             try:
-                if hasattr(fs, "exists") and not fs.exists(uri, ctx):
+                if uri in state_uris and hasattr(fs, "exists") and not fs.exists(uri, ctx):
                     continue
                 fs.delete_node(uri, ctx)
                 deleted += 1
-            except Exception as exc:
-                from core.errors import NodeNotFoundError
-
-                if isinstance(exc, (NodeNotFoundError, FileNotFoundError)):
-                    continue
-                raise
+            except (NodeNotFoundError, FileNotFoundError):
+                continue
         return deleted
 
     def get_pending_session_ids(self) -> list[str]:

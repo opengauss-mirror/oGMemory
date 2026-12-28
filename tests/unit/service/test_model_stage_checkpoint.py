@@ -200,3 +200,167 @@ def test_worker_context_returns_pure_model_result_and_owner_collects_it():
         collect_stage_results()
     assert result["thread"] != owner
     assert calls == [owner]
+
+
+def test_save_stage_retries_settled_agfs_lock_conflict_while_lease_is_valid():
+    import time
+    from contextlib import contextmanager
+
+    from fs.sql_adapter.session_mutation import SessionMutationBusyError
+
+    _, fs, _ = make_runtime()
+    ctx = request_context("stage-lock-retry")
+    _, journal = journal_for(fs, ctx)
+    journal.mutate(lambda batch: batch.update(retry_task={
+        "id": batch["archive_id"], "status": "running",
+        "lease_token": "lease-active", "lease_until": time.time() + 30,
+    }))
+    attempts = 0
+
+    @contextmanager
+    def contended_scope():
+        nonlocal attempts
+        attempts += 1
+        if attempts <= 5:
+            busy = SessionMutationBusyError("AGFS session recovery is busy")
+            busy.agfs_rejection_settled = True
+            raise busy
+        yield
+
+    journal.publication_scope = contended_scope
+    inputs = {"messages": ["source"], "archive_id": "sample0-session1"}
+    result = {"overview": "## Main Topics\n- Saved", "abstract": "Saved"}
+    journal.save_stage("history_archive", inputs, result)
+
+    # 5 failed lock acquisitions + 1 successful outer scope + 1 nested mutate scope
+    assert attempts == 7
+    assert restore(fs, ctx).load_stage("history_archive", inputs) == result
+
+
+def test_save_stage_does_not_retry_unsettled_expired_body_or_stopped_lock_errors():
+    import time
+    from contextlib import contextmanager
+    import pytest
+
+    from core.operation_deadline import operation_deadline_at
+    from fs.sql_adapter.session_mutation import SessionMutationBusyError
+
+    scenarios = ("unsettled_agfs", "lease_lost", "expired_lease", "missing_lease", "body_error", "deadline", "stopped")
+    for scenario in scenarios:
+        _, fs, _ = make_runtime()
+        ctx = request_context(f"stage-lock-{scenario}")
+        _, journal = journal_for(fs, ctx)
+        if scenario != "missing_lease":
+            lease_until = time.time() - 1 if scenario == "expired_lease" else time.time() + 30
+            journal.mutate(lambda batch: batch.update(retry_task={
+                "id": batch["archive_id"], "status": "running",
+                "lease_token": "lease-active", "lease_until": lease_until,
+            }))
+        attempts = 0
+
+        @contextmanager
+        def failing_scope():
+            nonlocal attempts
+            attempts += 1
+            if scenario == "body_error":
+                yield
+                return
+            busy = SessionMutationBusyError(
+                "agent extraction lease is no longer owned" if scenario == "lease_lost"
+                else "AGFS session recovery is busy"
+            )
+            if scenario == "unsettled_agfs":
+                busy.agfs_rejection_settled = False
+            elif scenario != "lease_lost":
+                busy.agfs_rejection_settled = True
+            raise busy
+
+        if scenario == "body_error":
+            def fail_write(_node, _ctx):
+                busy = SessionMutationBusyError("AGFS session recovery is busy")
+                busy.agfs_rejection_settled = True
+                raise busy
+
+            fs.write_node = fail_write
+
+        journal.publication_scope = failing_scope
+        inputs = {"messages": [scenario]}
+        result = {"overview": scenario, "abstract": scenario}
+        stop = threading.Event()
+        if scenario == "stopped":
+            stop.set()
+            with pytest.raises(SessionMutationBusyError):
+                with journal.acquire_publication_scope(failing_scope, lease_token="lease-active", stop_event=stop):
+                    pass
+            assert attempts == 0
+            continue
+        if scenario == "deadline":
+            with operation_deadline_at(time.monotonic() - 1), pytest.raises(SessionMutationBusyError):
+                journal.save_stage("history_archive", inputs, result)
+        else:
+            with pytest.raises(SessionMutationBusyError):
+                journal.save_stage("history_archive", inputs, result)
+        assert attempts == 1, f"unexpected retry for scenario={scenario}"
+
+
+def test_acquire_publication_scope_checks_stop_after_retry_acquire_and_keeps_nested_mutate():
+    import time
+    from contextlib import contextmanager
+    import pytest
+
+    from fs.sql_adapter.session_mutation import SessionMutationBusyError
+
+    _, fs, _ = make_runtime()
+    ctx = request_context("stage-stop-after-retry-acquire")
+    _, journal = journal_for(fs, ctx)
+    journal.mutate(lambda batch: batch.update(retry_task={
+        "id": batch["archive_id"], "status": "running",
+        "lease_token": "lease-active", "lease_until": time.time() + 30,
+    }))
+    stop = threading.Event()
+    events = []
+
+    @contextmanager
+    def scope():
+        attempt = sum(event == "enter" for event in events) + 1
+        events.append("enter")
+        if attempt == 1:
+            busy = SessionMutationBusyError("AGFS session recovery is busy")
+            busy.agfs_rejection_settled = True
+            raise busy
+        stop.set()
+        try:
+            events.append("acquired")
+            yield
+        finally:
+            events.append("exit")
+
+    with pytest.raises(SessionMutationBusyError, match="worker is stopping"):
+        with journal.acquire_publication_scope(scope, lease_token="lease-active", stop_event=stop):
+            events.append("body")
+
+    assert events == ["enter", "enter", "acquired", "exit"]
+
+    # Nested re-entrant mutate after body has already begun must still commit receipts.
+    stop.clear()
+    nested_calls = 0
+
+    @contextmanager
+    def reentrant_scope():
+        nonlocal nested_calls
+        nested_calls += 1
+        yield
+
+    @contextmanager
+    def publication_scope():
+        with journal.acquire_publication_scope(reentrant_scope, lease_token="lease-active", stop_event=stop):
+            yield
+
+    publication_scope._retries_settled_agfs_lock = True
+    journal.publication_scope = publication_scope
+    with journal.acquire_publication_scope():
+        stop.set()
+        journal.mutate(lambda batch: batch.update(nested_commit_recorded=True))
+
+    assert nested_calls == 2
+    assert restore(fs, ctx).batch["nested_commit_recorded"] is True

@@ -177,4 +177,4 @@ go test -v
 
 ## License
 
-[Apache License 2.0](../LICENSE)
+See the LICENSE file in the root of the repository.

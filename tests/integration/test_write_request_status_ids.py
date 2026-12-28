@@ -12,7 +12,6 @@ import uvicorn
 from werkzeug.serving import make_server
 
 from commit.outbox_store import OutboxStore
-from server.auth import AuthService
 from server.mcp_server import create_mcp_http_app, create_mcp_server
 from tests.integration.test_agfs_node_snapshot_reads import _runtime
 from tests.integration.test_agfs_node_snapshot_reads import native_agfs as native_agfs
@@ -29,7 +28,7 @@ def status_servers(native_agfs, monkeypatch):
     service._cfg.after_turn_threshold = 100000
     service._cfg.role_control_enabled = True
     service._cfg.root_api_key = "route-test-root"
-    service._auth = AuthService(service._cfg, None)
+    service._cfg.agfs_base_url = native_agfs[0]
     service._get_outbox_store = lambda _fs: store
     monkeypatch.setattr(app_module, "_get_service", lambda: service)
     flask = make_server("127.0.0.1", 0, app_module.app, threaded=True)

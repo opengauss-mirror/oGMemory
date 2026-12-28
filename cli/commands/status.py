@@ -1,13 +1,3 @@
-# Copyright (c) 2026 Huawei Technologies Co., Ltd.
-# oGMemory is licensed under Mulan PSL v2.
-# You can use this software according to the terms and conditions of the Mulan PSL v2.
-# You may obtain a copy of Mulan PSL v2 at:
-#          http://license.coscl.org.cn/MulanPSL2
-# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
-# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
-# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
-# See the Mulan PSL v2 for more details.
-
 """ogmem status command - show health of all oG-Memory services."""
 
 import json
@@ -61,7 +51,11 @@ def _check_local_mode(root: Path) -> dict:
     required = backend == "agfs"
     agfs_health = None
     agfs_url = (health or {}).get("agfs_url") or os.environ.get("AGFS_BASE_URL", "http://127.0.0.1:1833")
-    if required:
+    transport = (health or {}).get("agfs_transport") or (cfg.agfs_transport if cfg else None)
+    if required and transport == "native":
+        agfs_url = (health or {}).get("agfs_url") or "native"
+        agfs_health = (health or {}).get("agfs")
+    elif required:
         url = urlsplit(agfs_url)
         agfs_port = url.port or (443 if url.scheme == "https" else 80)
         if not (health or {}).get("agfs_url"):

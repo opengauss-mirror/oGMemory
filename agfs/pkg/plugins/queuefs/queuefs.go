@@ -534,7 +534,7 @@ func (qfs *queueFS) Read(path string, offset int64, size int64) ([]byte, error) 
 		data, err = qfs.size(queueName)
 	case "enqueue", "clear", "ack":
 		// Write-only files
-		return []byte(""), fmt.Errorf("permission denied: %s is write-only", path)
+		return []byte(""), fmt.Errorf("%w: %s is write-only", filesystem.ErrPermissionDenied, path)
 	default:
 		return nil, filesystem.NewNotFoundError("read", path)
 	}

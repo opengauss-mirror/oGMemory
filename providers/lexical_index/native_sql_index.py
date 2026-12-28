@@ -1,22 +1,17 @@
-# Copyright (c) 2026 Huawei Technologies Co., Ltd.
-# oGMemory is licensed under Mulan PSL v2.
-# You can use this software according to the terms and conditions of the Mulan PSL v2.
-# You may obtain a copy of Mulan PSL v2 at:
-#          http://license.coscl.org.cn/MulanPSL2
-# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
-# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
-# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
-# See the Mulan PSL v2 for more details.
-
 """Database-native lexical providers for PostgreSQL and openGauss."""
 
 from __future__ import annotations
 
 import json
+import re
 import time
 from typing import Any
 
-from core.lexical import LexicalHit, LexicalRecord
+from core.lexical import LexicalHit, LexicalRecord, lexical_document_metadata
+from core.memory_names import AGFS_SEARCH_DIRECTORY_PATTERN
+from core.operation_deadline import check_deadline, remaining_seconds
+from providers.tenant_index import bind_index_scope, index_scope
+from fs.sql_adapter.opengauss_dialect import OpenGaussDialect
 from providers.lexical_index.sql_index import (
     PreparedSQLLexicalRecord,
     SQLNativeProjectionStore,
@@ -114,10 +109,9 @@ class DatabaseNativeLexicalIndex(SQLNativeProjectionStore):
     ) -> PreparedSQLLexicalRecord:
         if not record.account_id or not record.owner_space:
             raise ValueError("lexical records require account_id and owner_space")
-        metadata = dict(record.metadata or {})
-        metadata.update({"uri": record.uri, "level": record.level})
         source = record.text or ""
         content = source[: self._max_document_chars]
+        metadata = lexical_document_metadata(record, content)
         if len(source) > len(content):
             with self._limit_metrics_lock:
                 self._document_truncations += 1
@@ -163,7 +157,7 @@ class DatabaseNativeLexicalIndex(SQLNativeProjectionStore):
     def _native_projection_health(self) -> dict[str, Any]:
         expected_index = f"idx_{self._table}_native_bm25"
         expected_fragment = "using bm25 (content"
-        conn = self._borrow()
+        conn = self._borrow_unscoped()
         try:
             with conn.cursor() as cur:
                 cur.execute(
@@ -238,7 +232,22 @@ class DatabaseNativeLexicalIndex(SQLNativeProjectionStore):
                 pass
 
 def supports_native_bm25(cursor) -> bool:
-    """Check for the native text index and search operator."""
+    """Check the supported server version, native text index and search operator."""
+    cursor.execute("SELECT version()")
+    row = cursor.fetchone()
+    match = re.search(
+        r"\bopenGauss(?:-lite)? (\d+)\.(\d+)\.(\d+)(?:-RC(\d+))?\b",
+        str(row[0]) if row else "",
+        re.IGNORECASE,
+    )
+    if match is None:
+        return False
+    release = tuple(int(part) for part in match.group(1, 2, 3))
+    candidate = match.group(4)
+    if release < (7, 0, 0) or (
+        release == (7, 0, 0) and candidate is not None and int(candidate) < 3
+    ):
+        return False
     cursor.execute(
         """
         SELECT
@@ -267,6 +276,10 @@ def supports_native_bm25(cursor) -> bool:
 class OpenGaussLexicalIndex(DatabaseNativeLexicalIndex):
     """openGauss BM25 provider backed by the native BM25 access method."""
 
+    _schema_dialect = OpenGaussDialect()
+
+    supported_filters = DatabaseNativeLexicalIndex.supported_filters | {"agfs_leaves_only"}
+
     def __init__(
         self,
         *,
@@ -293,7 +306,7 @@ class OpenGaussLexicalIndex(DatabaseNativeLexicalIndex):
     def _ensure_schema(self) -> None:
         if not self._database_supports_bm25():
             raise RuntimeError(
-                "openGauss native BM25 access method and <&> operator are required"
+                "openGauss 7.0.0-RC3 or later with native BM25 access method and <&> operator is required"
             )
         self._engine = "opengauss_bm25"
         SQLNativeProjectionStore._ensure_schema(self)
@@ -309,7 +322,7 @@ class OpenGaussLexicalIndex(DatabaseNativeLexicalIndex):
             )
 
     def _database_supports_bm25(self) -> bool:
-        conn = self._borrow()
+        conn = self._borrow_unscoped()
         try:
             with conn.cursor() as cur:
                 return supports_native_bm25(cur)
@@ -320,8 +333,11 @@ class OpenGaussLexicalIndex(DatabaseNativeLexicalIndex):
             self._return(conn)
 
     def _create_bm25_index(self) -> None:
+        with self._schema_connection() as conn:
+            self._create_bm25_index_on_connection(conn)
+
+    def _create_bm25_index_on_connection(self, conn) -> None:
         index_name = f"idx_{self._table}_native_bm25"
-        conn = self._borrow()
         try:
             with conn.cursor() as cur:
                 _acquire_schema_lock(cur, self._table)
@@ -335,8 +351,6 @@ class OpenGaussLexicalIndex(DatabaseNativeLexicalIndex):
         except Exception:
             self._rollback_preserving(conn)
             raise
-        finally:
-            self._return(conn)
 
     def search(
         self,
@@ -353,13 +367,19 @@ class OpenGaussLexicalIndex(DatabaseNativeLexicalIndex):
         if top_k < 1 or not query.strip():
             return []
         query = self._bounded_query(query)
+        leaves_only = filters.pop("agfs_leaves_only", False)
 
         started = time.monotonic()
-        conn = self._borrow()
+        index_scope(filters, require_owner=True)
+        conn = self._borrow_unscoped()
         try:
+            bind_index_scope(conn, filters, require_owner=True)
             with conn.cursor() as cur:
                 self._configure_bm25_session(cur, top_k)
                 where_sql, params = self._filter_where(filters)
+                if leaves_only:
+                    where_sql += " AND d.uri !~ %s"
+                    params = (*params, AGFS_SEARCH_DIRECTORY_PATTERN)
                 index_name = f"idx_{self._table}_native_bm25"
                 cur.execute(
                     f"""
@@ -392,7 +412,12 @@ class OpenGaussLexicalIndex(DatabaseNativeLexicalIndex):
             self._return(conn)
 
     def _configure_bm25_session(self, cur, top_k: int) -> None:
-        settings = [("statement_timeout", str(self._query_timeout_ms))]
+        check_deadline()
+        remaining = remaining_seconds()
+        timeout_ms = self._query_timeout_ms if remaining is None else min(
+            self._query_timeout_ms, max(1, int(remaining * 1000)),
+        )
+        settings = [("statement_timeout", str(timeout_ms))]
         configured_topk = self._bm25_topk or max(5, min(200, top_k))
         # openGauss expands beyond bm25_topk when LIMIT requests more rows.
         settings.append(("bm25_topk", str(max(configured_topk, min(200, top_k)))))

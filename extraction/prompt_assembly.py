@@ -1,13 +1,3 @@
-# Copyright (c) 2026 Huawei Technologies Co., Ltd.
-# oGMemory is licensed under Mulan PSL v2.
-# You can use this software according to the terms and conditions of the Mulan PSL v2.
-# You may obtain a copy of Mulan PSL v2 at:
-#          http://license.coscl.org.cn/MulanPSL2
-# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
-# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
-# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
-# See the Mulan PSL v2 for more details.
-
 """Shared category selection and prompt/tool assembly for eager and lazy extraction.
 
 Selection carries no write actions or target/version authority. Invalid selection
@@ -65,6 +55,10 @@ class AssemblySelection:
     scope: str = "scoped"
     reason: str | None = None
     raw_output: object = field(default=None, repr=False, compare=False)
+    selected_tools: frozenset[str] | None = None
+    selected_optional_tools: frozenset[str] | None = None
+    selector_kind: str = "llm"
+    selection_scores: dict[str, float] | None = None
 
 
 @dataclass(frozen=True)
@@ -100,6 +94,8 @@ def lazy_tools_for_contract(extraction_tools, fs, contract):
     if contract.scope == "no_task":
         return []
     shared = shared_tool_catalog(fs, "lazy")
+    if contract.selected_optional_tools is not None:
+        shared = [tool for tool in shared if tool["name"] in contract.selected_optional_tools]
     by_name = {}
     for tool in [_READ_TOOL, _LIST_TOOL] + shared + list(extraction_tools):
         by_name.setdefault(tool["name"], tool)
@@ -107,7 +103,8 @@ def lazy_tools_for_contract(extraction_tools, fs, contract):
 
 
 def build_selection_request(
-    registry, tools, source, user_id, *, manager, tool_stats="", validation_feedback=None
+    registry, tools, source, user_id, *, manager, tool_stats="", validation_feedback=None,
+    span_instructions="",
 ):
     catalog = sorted(item["category"] for item in category_catalog(registry, tools))
     declared = manager.load("extraction")["selection"]["types"]
@@ -136,7 +133,8 @@ def build_selection_request(
         runtime["validation_feedback"] = validation_feedback
     return SelectionRequest(
         manager.render(
-            "extraction", "selection", runtime_input_json=json.dumps(runtime, ensure_ascii=False)
+            "extraction", "selection", runtime_input_json=json.dumps(runtime, ensure_ascii=False),
+            **({"span_instructions": span_instructions} if span_instructions else {}),
         ),
         schema,
         frozenset(catalog),
@@ -270,7 +268,7 @@ class PromptParts:
         return replace(
             self,
             system_prompt=self.manager.render(
-                "extraction", "system_prompt", categories=categories, **self.template_variables
+                "extraction", "system_prompt", categories=categories if contract.system_prompt_filtered else None, **self.template_variables
             ),
             examples=examples if self.examples else "",
             runtime_instruction=(
@@ -291,11 +289,15 @@ class AssemblyRequest:
     parts: PromptParts | None
 
 
-def selection_request_for(extractor, source, ctx, tool_stats):
+def selection_request_for(extractor, source, ctx, tool_stats, *, span_instructions=""):
+    if extractor._uses_decision_selection():
+        return SelectionRequest("", {}, frozenset(), ctx.user_id,
+                                _runtime_data={"source": source, "tool_statistics": tool_stats or ""})
     return build_selection_request(
         extractor._schema_registry, extractor._extraction_tools, source, ctx.user_id,
         manager=extractor._prompt_manager,
         tool_stats=tool_stats,
+        span_instructions=span_instructions,
     )
 
 
@@ -351,6 +353,13 @@ def assemble_prepared(extractor, prepared, ctx):
         def keep_full(reason):
             available = frozenset(item["category"] for item in category_catalog(
                 extractor._schema_registry, tools))
+            contract = AssemblyContract(
+                available, tuple(t["name"] for t in tools), mode, "full", reason,
+                system_prompt_filtered=False, examples_filtered=False
+            )
+            offered = (
+                lazy_tools_for_contract(tools, extractor._fs, contract) if mode == "lazy" else tools
+            )
             full_parts = None
             full_prompt = prefix + body
             if parts is not None:
@@ -364,25 +373,22 @@ def assemble_prepared(extractor, prepared, ctx):
                     full_parts = parts
                     if selection.scope != "full":
                         full_parts = parts.full()
-                        if not prompt_fits(full_parts.render(), {"tools": tools}):
+                        if full_parts.include_examples and not prompt_fits(
+                            prefix + full_parts.render() + tail, {"tools": offered}
+                        ):
                             full_parts = replace(full_parts, include_examples=False)
                     full_prompt = prefix + full_parts.render() + tail
                     if tail and full_parts.data_prompt is not None:
                         full_parts = replace(full_parts, data_prompt=full_parts.data_prompt + tail)
                     break
             # Unknown boundaries leave parts unset so lazy receives the complete input.
-            contract = AssemblyContract(
-                available, tuple(t["name"] for t in tools), mode, "full", reason
-            )
-            offered = (
-                lazy_tools_for_contract(tools, extractor._fs, contract) if mode == "lazy" else tools
-            )
             contract = replace(contract, tool_names=tuple(t["name"] for t in offered))
             record(contract, full_parts)
             return AssemblyRequest(full_prompt, offered, contract, full_parts)
 
         if selection.scope == "no_task":
-            contract = AssemblyContract(categories, (), mode, "no_task")
+            contract = AssemblyContract(categories, (), mode, "no_task",
+                                        system_prompt_filtered=False, examples_filtered=False)
             record(contract, None)
             return AssemblyRequest("", [], contract, None)
         if selection.scope == "full":
@@ -391,8 +397,20 @@ def assemble_prepared(extractor, prepared, ctx):
             return keep_full("unsupported_template")
         if state.contract is not None and state.contract.scope == "full":
             return keep_full(state.contract.reason)
-        selected_tools = tools_for_categories(tools, extractor._schema_registry, categories)
-        contract = AssemblyContract(categories, (), mode, "scoped")
+        if selection.selector_kind == "jev":
+            from extraction.tool_builder import _supports_read_target
+            names = set(selection.selected_tools)
+            if any(schema.tool_name in names and _supports_read_target(schema)
+                   for schema in extractor._schema_registry.list_enabled()):
+                names.update({"edit_memory", "append_memory"})
+            selected_tools = [tool for tool in tools if tool["name"] in names]
+        else:
+            selected_tools = tools_for_categories(tools, extractor._schema_registry, categories)
+        contract = AssemblyContract(
+            categories, (), mode, "scoped", selection.reason,
+            system_prompt_filtered=selection.selector_kind != "jev",
+            selected_optional_tools=selection.selected_optional_tools,
+        )
         offered = (
             lazy_tools_for_contract(selected_tools, extractor._fs, contract)
             if mode == "lazy"
@@ -410,8 +428,16 @@ def assemble_prepared(extractor, prepared, ctx):
             tail = body[len(selected.render()):]
         else:
             return keep_full("unsupported_template")
+        if selected.include_examples and not prompt_fits(
+            prefix + selected.render() + tail, {"tools": offered}
+        ):
+            selected = replace(selected, include_examples=False)
         final_parts = replace(selected, data_prompt=selected.data_prompt + tail) if (
             tail and selected.data_prompt is not None) else selected
+        contract = replace(
+            contract,
+            examples_filtered=bool(final_parts.include_examples and final_parts.examples),
+        )
         record(contract, final_parts)
         return AssemblyRequest(prefix + selected.render() + tail, offered, contract, final_parts)
 
@@ -435,7 +461,7 @@ def compact_prepared_prompt(prepared, contract, *, source_only=False):
 
 def validate_offered_calls(calls, tools):
     names = {tool["name"] for tool in tools}
-    if any(call.get("tool") not in names for call in calls):
+    if any((call.get("name") or call.get("tool")) not in names for call in calls):
         raise ToolCallProtocolError("Extraction returned a tool outside the assembled schemas")
 
 
@@ -473,8 +499,12 @@ def emit_assembly(state, attempt):
     def contract_data(contract):
         return {"categories": sorted(contract.categories), "tool_names": list(contract.tool_names),
                 "mode": contract.mode, "scope": contract.scope, "reason": contract.reason,
-                "source_only": contract.source_only}
+                "source_only": contract.source_only,
+                "system_prompt_filtered": contract.system_prompt_filtered,
+                "examples_filtered": contract.examples_filtered}
     record_assembly_event(
         selection=({"categories": sorted(selection.categories),
-                    "scope": selection.scope, "reason": selection.reason} if selection else None),
+                    "scope": selection.scope, "reason": selection.reason,
+                    "selector_kind": selection.selector_kind,
+                    "selection_scores": selection.selection_scores} if selection else None),
         decision=contract_data(state.decision or state.contract), attempt=contract_data(attempt))

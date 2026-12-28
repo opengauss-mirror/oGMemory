@@ -2,7 +2,7 @@
 
 Native QwenPaw plugin for automatic recall, conversation writes and canonical Agent Trace capture. Uses the `PluginApi` and AgentScope middleware interfaces introduced in QwenPaw 2.1, including later versions that retain these interfaces.
 
-Installation, configuration and cross-session examples: [QwenPaw integration](../../docs/integrations/qwenpaw.md).
+Installation, configuration and cross-session examples: [QwenPaw integration](../../docs/integrations/agents/qwenpaw.md).
 
 ## Runtime
 
@@ -19,10 +19,10 @@ QwenPaw retains ownership of its local context, model, tools and session persist
 
 ## Development
 
-Run in the QwenPaw Python environment:
+Install this repository's `.[dev]` dependencies in the same QwenPaw Python environment, then run:
 
 ```bash
 python -m pytest --confcutdir=tests/unit tests/unit/qwenpaw_plugin tests/unit/e2e -q
 ```
 
-The shared [memory evaluation guide](../../docs/testing/memory-evaluation-guide-zh.md) covers dataset selection, host setup, write verification, QA and judging. Select `--agent qwenpaw --transport plugin`, or use `tests/e2e/run_qwenpaw_plugin_locomo.py` as the entry point.
+The shared [E2E testing guide](../../docs/testing/README.md) covers dataset selection, host setup, write verification, QA and judging. Select `--agent qwenpaw --transport plugin`, or use `tests/e2e/run_qwenpaw_plugin_locomo.py` as the entry point.
