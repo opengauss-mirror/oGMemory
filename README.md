@@ -1,12 +1,17 @@
-# oGMemory: A Context Lifecycle Engine for AI Agents
+<div align="center">
 
-Throughout the agent loop, oGMemory manages what **enters** the context window, what **stays**, what gets **evicted**, and what the agent can **recall** later.
-User memory, agent memory, team memory, scene memory, and multimodal memory. Three levels of retrieval. One virtual filesystem.
+### oGMemory: A Context Lifecycle Engine <br> for AI Agents
+
+Throughout the agent loop, oGMemory manages what **enters** the context window, what **stays**, what gets **evicted**, and what the agent can **recall** later.<br>
+User memory, agent memory, team memory, scene memory, and multimodal memory. Three levels of retrieval. One virtual filesystem.<br>
 Use fewer tokens, keep relevant information in context, and carry knowledge across sessions.
 
 English | [中文](README_zh.md)
 
-[Documentation](docs/README.md) · [Quick start](#quick-start) · [Client integrations](docs/integrations/README.md)
+Documentation: [docs/README.md](docs/README.md)<br>
+[Quick start](#quick-start) · Client integrations: [docs/integrations/README.md](docs/integrations/README.md)
+
+</div>
 
 ---
 
@@ -32,12 +37,15 @@ These are infrastructure problems. oGMemory supplies the missing context managem
 
 A basic vector RAG pipeline typically embeds the query, searches a vector store, and returns matches. **Context in an agent system has a full lifecycle**, much like data in a database.
 
-```
-  Extract      Structure     Store          Index         Recall         Compact       Archive
-  from chat →  classify   →  write       →  embed      →  search      →  summarize →  save history
-               and route     atomically     L0/L1/L2      expand and     and remove    and snapshot
-                             in order       records       fit budget     duplicates    session state
-```
+| Stage | Operation |
+| --- | --- |
+| Extract | Capture information from the conversation. |
+| Structure | Classify by type and route by policy. |
+| Store | Write atomically and in order. |
+| Index | Embed and index L0, L1 and L2 records. |
+| Recall | Search, expand and load within the token budget. |
+| Compact | Summarize and remove duplicates. |
+| Archive | Save history and snapshot the session state. |
 
 Each stage has its own constraints. Extraction needs to be incremental, writes atomic, and indexing asynchronous. Retrieval must respect the token budget, and compaction must preserve important information. oGMemory handles all of these stages together.
 
@@ -45,18 +53,9 @@ Each stage has its own constraints. Extraction needs to be incremental, writes a
 
 The agent loop has distinct execution stages. The key design choice is to **intercept the loop at stage boundaries**, outside model inference.
 
-```
-  ┌─────────────────────────────────────────────────────────────────────┐
-  │  ① Message arrives ──▶ ② Prepare context ◀──▶ ③ Invoke tools        │
-  │          ▲                      │                                   │
-  │          │                      │ Response complete                 │
-  │          │                      ▼                                   │
-  │          │ Next turn       ④ End turn ── Session ends ──▶ ⑥ Close   │
-  │          └──────────────────────┘                                   │
-  │                                                                     │
-  │  ⑤ Compact context as needed when the window approaches its limit.  │
-  └─────────────────────────────────────────────────────────────────────┘
-```
+**Each turn** follows ① Message arrives → ② Prepare context → ④ End turn. The next turn returns to ①. When the session ends, proceed to ⑥ Close.
+
+**As needed**, ③ Invoke tools and return the results to ②. Trigger ⑤ Compact context when the window approaches its limit.
 
 See the [agent integration guide](docs/integrations/agents/README.md) for the stages each client supports.
 
@@ -119,15 +118,11 @@ The meaning of a memory determines how it should change over time. An append-onl
 
 **Design.** oGMemory can index context at three levels of detail. In this example, the L0 abstract (~100 tokens) identifies the topic, the L1 overview (~500 tokens) helps judge relevance, and the L2 body (~5,000 tokens) preserves the details. With hierarchical expansion enabled, a vector search can cover all three levels. The searcher uses L0 and L1 hits as **entry points** and recursively visits their children. Score propagation (`final = α·child + (1-α)·parent`) can boost a marginal L2 match under a strongly matching parent.
 
-```
-  ┌─────────────────┐    ┌─────────────────┐    ┌─────────────────┐
-  │   L0 abstract   │    │   L1 overview   │    │   L2 full text  │
-  │   ~100 tokens   │    │   ~500 tokens   │    │  ~5,000 tokens  │
-  │  Identify topic │    │ Judge relevance │    │  Read details   │
-  └────────┬────────┘    └────────┬────────┘    └────────┬────────┘
-           ▼                      ▼                      ▼
-      .abstract.md           .overview.md             content.md
-```
+| Level | Approx. tokens | Purpose | File |
+| --- | --- | --- | --- |
+| L0 abstract | 100 | Identify the topic | `.abstract.md` |
+| L1 overview | 500 | Judge relevance | `.overview.md` |
+| L2 full text | 5,000 | Read details | `content.md` |
 
 **Recall benefit.** A flat L2 search can miss relevant passages whose scores fall below the threshold. Expanding a strong L0 or L1 match can recover them.
 
@@ -171,33 +166,17 @@ Set `memory.extraction.mode` to `eager` to prefetch existing memories before ext
 
 ### Overall architecture
 
-```
-            Native agent plugins / HTTP REST / MCP / Python API
-                                     ▼
-  ┌─────────────────────────────────────────────────────────────────────┐
-  │                            MemoryService                            │
-  │          Identity and access · Sessions · Context assembly          │
-  └─────────────────────────────────────────────────────────────────────┘
-                  ┌──────────────────┴──────────────────┐
-                  ▼                                     ▼
-  ┌───────────────────────────────┐     ┌───────────────────────────────┐
-  │          Write path           │     │           Read path           │
-  │Conversation and trace learning│     │    Plan → retrieve → rank     │
-  └───────────────────────────────┘     └───────────────────────────────┘
-                  └──────────────────┬──────────────────┘
-                                     ▼
-  ┌─────────────────────────────────────────────────────────────────────┐
-  │       ContextFS · Content, summaries, relations and metadata        │
-  │                    Primary storage · SQL / AGFS                     │
-  └─────────────────────────────────────────────────────────────────────┘
-
-  ┌─────────────────────────────────────────────────────────────────────┐
-  │    Sessions · SessionManager / SessionTopicBuffer / SessionState    │
-  │               Rolling compression · RollingCompressor               │
-  │            Archiving · SessionCompressor / ArchiveMerger            │
-  │                Asynchronous indexing · OutboxWorker                 │
-  └─────────────────────────────────────────────────────────────────────┘
-```
+| Component | Role |
+| --- | --- |
+| Entry points | Native agent plugins, HTTP REST, MCP and the Python API call `MemoryService`. |
+| `MemoryService` | Check identity and access, manage sessions and assemble context. |
+| Write path | Extract memories from conversations and learn from traces. |
+| Read path | Plan queries, retrieve candidates and rank results. |
+| `ContextFS` | Access content, summaries, relations and metadata on both paths using SQL or AGFS storage. |
+| Sessions | `SessionManager`, `SessionTopicBuffer`, `SessionState` |
+| Rolling compression | `RollingCompressor` |
+| Compression and archiving | `SessionCompressor`, `ArchiveMerger` |
+| Asynchronous indexing | `OutboxWorker` |
 
 Flask serves the REST API. Python applications can call `MemoryService` directly or use `MemoryWriteAPI` and `ReadAPI` independently.
 
@@ -207,29 +186,16 @@ The local setup wizard defaults to openGauss for both memory storage and vector 
 
 `MemoryWriteAPI` extracts memories from conversations. With trace learning enabled, oGMemory also learns from tool calls.
 
-```
-  ┌───────────────────────────────┐     ┌───────────────────────────────┐
-  │         Conversation          │     │  Execution traces (optional)  │
-  │ Buffer messages after a turn  │     │  Log tool calls and results   │
-  │  Wait for threshold or force  │     │     Read committed traces     │
-  │Extract new memories or updates│     │ Learn tool and task patterns  │
-  └───────────────────────────────┘     └───────────────────────────────┘
-                  └──────────────────┬──────────────────┘
-                                     ▼
-  ┌─────────────────────────────────────────────────────────────────────┐
-  │                           CandidateMemory                           │
-  │    ContextWriter matches existing records and calls PolicyRouter    │
-  │               when it needs to select a write policy.               │
-  └─────────────────────────────────────────────────────────────────────┘
-                                     ▼
-  ┌─────────────────────────────────────────────────────────────────────┐
-  │  Check versions and conditions → persist via ContextFS → log event  │
-  └─────────────────────────────────────────────────────────────────────┘
-                                     ▼
-  ┌─────────────────────────────────────────────────────────────────────┐
-  │   OutboxWorker updates the configured vector and lexical indexes    │
-  └─────────────────────────────────────────────────────────────────────┘
-```
+Two inputs produce `CandidateMemory` records.
+
+- **Conversations**. Buffer messages after each turn. Extract new memories or updates when the threshold is reached or extraction is forced.
+- **Execution traces (optional)**. Log tool calls and results, then read committed traces to learn tool and task patterns.
+
+Both inputs follow the same write path.
+
+1. `ContextWriter` matches existing records and calls `PolicyRouter` when it needs to select a write policy.
+2. Check versions and write conditions, persist through `ContextFS` and log an Outbox event.
+3. `OutboxWorker` updates the configured vector and lexical indexes.
 
 Conversation extraction and trace learning use different write policies. For example, oGMemory merges profile updates, appends events by default, and can revise tool knowledge in light of new execution results. Enable skill distillation to turn traces into reusable skills.
 
@@ -237,33 +203,14 @@ Conversation extraction and trace learning use different write policies. For exa
 
 `ReadAPI` retrieves memories and `MemoryService` assembles context within the token budget. The diagram shows the vector search path.
 
-```
-  ┌─────────────────────────────────────────────────────────────────────┐
-  │     Query → QueryPlanner selects queries and limits their scope     │
-  └─────────────────────────────────────────────────────────────────────┘
-                                     ▼
-  ┌─────────────────────────────────────────────────────────────────────┐
-  │             Vector search with optional lexical search              │
-  └─────────────────────────────────────────────────────────────────────┘
-                  ┌──────────────────┴──────────────────┐
-                  ▼                                     ▼
-  ┌───────────────────────────────┐     ┌───────────────────────────────┐
-  │   Hierarchical expansion on   │     │  Hierarchical expansion off   │
-  │ Expand recursively from L0/L1 │     │   Skip directory expansion    │
-  │ Propagate scores and merge L2 │     │  Search L2 content directly   │
-  └───────────────────────────────┘     └───────────────────────────────┘
-                  └──────────────────┬──────────────────┘
-                                     ▼
-  ┌─────────────────────────────────────────────────────────────────────┐
-  │       Optionally add related memories from graphs and scenes        │
-  │   Merge, rank, deduplicate and read with the caller's permissions   │
-  └─────────────────────────────────────────────────────────────────────┘
-                                     ▼
-  ┌─────────────────────────────────────────────────────────────────────┐
-  │     Optional decision model for reranking and passage selection     │
-  │     Fit profile, session state and evidence into budget → agent     │
-  └─────────────────────────────────────────────────────────────────────┘
-```
+1. `QueryPlanner` selects queries and limits their scope.
+2. Run vector search, optionally combined with lexical search.
+3. Follow the configured retrieval path.
+   - **Hierarchical expansion on**. Expand recursively from L0/L1, propagate scores and merge L2 results.
+   - **Hierarchical expansion off**. Skip directory expansion and search L2 content directly.
+4. Optionally add related memories from graphs and scenes. Merge, rank, deduplicate and read with the caller's permissions.
+5. Optionally use a decision model to rerank results and select passages.
+6. Assemble the profile, session state and evidence within budget and return them to the agent.
 
 In hierarchical search, L0 and L1 matches provide entry points for directory expansion. Direct L2 matches also participate in ranking. Each child inherits part of its parent's score according to `final = α·child + (1-α)·parent`.
 
