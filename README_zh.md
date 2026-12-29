@@ -1,31 +1,28 @@
-<div align="center">
-
-### ContextEngine: CLI Agent 的 <br> 上下文生命周期引擎
+# oGMemory：面向 AI Agent 的上下文生命周期引擎
 
 贯穿 Agent 循环的每一个阶段，管理什么**进入**上下文窗口、什么**被保留**、什么**被淘汰**、以及什么能够被**重新召回**。
-七类上下文。三级缓存层次。一个虚拟文件系统。
-降低 token 消耗。保持信号密度。跨越会话边界。
+用户记忆、Agent 记忆、团队记忆、场景记忆和多模态记忆。三级分层检索。一个虚拟文件系统。
+降低 Token 消耗。保持信号密度。跨越会话边界。
 
 [English](README.md) | 中文
 
-文档总览：[docs/README.md](docs/README.md)
-</div>
+[文档总览](docs/README_zh.md) · [快速开始](#快速开始) · [客户端接入](docs/integrations/README_zh.md)
 
 ---
 
 ## 问题：Token 预算是瓶颈
 
-每个 CLI Agent 运行在**固定的 token 预算**上。上下文窗口既是最昂贵的，也是最稀缺的资源。
+每个 AI Agent 都受到**上下文窗口和 Token 预算**的限制。上下文窗口既是最昂贵的，也是最稀缺的资源。
 
 | 症状 | 根因 | 缺失的生命周期阶段 |
 | ---- | ---- | ------------------- |
 | Agent 会遗忘对话早期的内容 | 窗口占满后旧内容被淘汰，没有持久化 | ④ **afterTurn** — 缺少抽取 + 持久化 |
-| 跨会话重复犯同样的错误 | 没有跨会话传递经验的机制 | ⑥ **session_end** 归档 + ② **bootstrap** 冷启动 |
-| 一次本该花 $0.05 的查询花了 $0.50 | 扁平检索加载整篇文档，摘要就够了 | ② **assemble** — 缺少分层检索 |
+| 跨会话重复犯同样的错误 | 没有跨会话传递经验的机制 | ⑥ **session_end** 归档 + ② **compose** 加载历史上下文 |
+| 简单查询也消耗大量 Token | 扁平检索加载整篇文档，摘要就够了 | ② **compose** — 缺少分层检索 |
 | 多 Agent 协作失效 | Agent 之间看不到彼此的工作上下文 | ④ **afterTurn** 跨会话共享 + 多租户隔离 |
-| 长会话中上下文不断膨胀 | 没有系统化压缩 | ⑤ **compact** — 缺少信号评分 + 摘要链 |
+| 长会话中上下文不断膨胀 | 没有系统化压缩 | ⑤ **compact** — 缺少增量抽取 + 摘要链 |
 
-这不是模型的问题。这是**基础设施问题**。ContextEngine 提供的正是缺失的那层基础设施。
+这不是模型的问题。这是**基础设施问题**。oGMemory 提供的正是缺失的那层基础设施。
 
 ---
 
@@ -33,7 +30,7 @@
 
 ### 核心洞察：上下文有生命周期
 
-当前 RAG 系统把检索当作单一操作 — 向量化查询、搜索向量库、返回结果。这忽略了一个基本事实：**Agent 系统中的上下文有完整的生命周期**，就像数据库中的数据一样。
+基础向量 RAG 通常把检索当作单一操作 — 向量化查询、搜索向量库、返回结果。这忽略了一个基本事实：**Agent 系统中的上下文有完整的生命周期**，就像数据库中的数据一样。
 
 ```
   诞生           结构化            存储              索引             召回            压缩             归档
@@ -42,52 +39,61 @@
                                                   IndexRecords)    按预算加载)     压缩)            状态快照)
 ```
 
-每个阶段有不同的约束。抽取必须增量。存储必须原子。索引必须异步。检索必须感知预算。压缩必须保留信号。只处理其中一两个阶段的系统把其余阶段留给了偶然。ContextEngine 覆盖完整生命周期。
+每个阶段有不同的约束。抽取必须增量。存储必须原子。索引必须异步。检索必须感知预算。压缩必须保留信号。只处理其中一两个阶段的系统把其余阶段留给了偶然。oGMemory 覆盖完整生命周期。
 
 ### 六个拦截点
 
-Agent 循环不是黑盒。它有明确的执行阶段。关键设计选择：**在循环边界拦截，而不是在模型推理内部拦截。** 所有上下文操作都发生在推理前后，绝不在推理过程中 — 零延迟影响。
+Agent 循环不是黑盒。它有明确的执行阶段。关键设计选择：**在循环边界拦截，而不是在模型推理内部拦截。**
 
 ```
-  ┌──────────────────────────────────────────────────────────────────────┐
-  │                        Agent Loop（无限循环）                          │
-  │                                                                       │
-  │   ┌─────┐     ┌──────────┐     ┌──────────┐     ┌─────────┐         │
-  │   │ ①   │     │    ②     │     │    ③     │     │   ④     │         │
-  │   │ 消息 │────▶│ 推理准备 │────▶│ 工具调用 │────▶│ 轮次结束 │         │
-  │   │ 到达 │     │          │     │          │     │         │         │
-  │   └──┬──┘     └──────────┘     └──────────┘     └────┬────┘         │
-  │      ▲                                              │               │
-  │      │         ┌──────────┐         ┌─────────┐     │               │
-  │      │         │    ⑤     │         │   ⑥     │     │               │
-  │      └─────────│ 压缩管理 │◀────────│ 会话关闭 │◀────┘               │
-  │                └──────────┘         └─────────┘                      │
-  │                                                                       │
-  └──────────────────────────────────────────────────────────────────────┘
+  ┌──────────────────────────────────────────────────────────────┐
+  │                                                              │
+  │   ① 消息到达 ──▶ ② 推理准备 ◀──▶ ③ 工具调用（按需）          │
+  │        ▲              │                                      │
+  │        │              │ 完成回答                             │
+  │        │              ▼                                      │
+  │        │ 下一轮  ④ 轮次结束 ─── 会话结束 ──▶ ⑥ 会话关闭      │
+  │        └──────────────┘                                      │
+  │                                                              │
+  │   ⑤ 压缩管理在上下文接近上限时按需触发。                     │
+  │                                                              │
+  └──────────────────────────────────────────────────────────────┘
 ```
+
+各客户端支持的生命周期阶段及具体能力见[客户端接入指南](docs/integrations/agents/README_zh.md)。
 
 | 阶段 | 时机 | 做什么 |
 | ---- | ---- | ------ |
-| ① 消息到达 | Agent 推理前 | 解析意图，预取候选上下文 |
+| ① 消息到达 | Agent 推理前 | 意图识别 / 候选上下文预取 |
 | ② 推理准备 | 组装上下文窗口 | 冷启动注入 / 主题跟踪 / 预算规划 / 分层加载 / 去重 |
-| ③ 工具调用 | 工具执行前后 | 注入工具技能 / 参数推导 / 结果压缩 / 事实抽取 |
-| ④ 轮次结束 | Agent 完成一轮后 | 增量抽取 / 关系构建 / 冲突解决 / 异步索引 |
-| ⑤ 压缩管理 | 上下文窗口接近满时 | 信号打分 / 淘汰保护 / 冗余合并 / 摘要链 |
-| ⑥ 会话关闭 | 会话结束 | 任务归档 / 状态快照 / 完整性审计 |
+| ③ 工具调用 | 工具执行前后 | 工具经验召回 / 执行轨迹采集 / 结果过滤与外置 |
+| ④ 轮次结束 | Agent 完成一轮后 | 消息缓冲 / 增量抽取 / 关系构建 / 冲突解决 / 异步索引 |
+| ⑤ 压缩管理 | 上下文窗口接近满时 | 增量抽取 / 摘要链 / 归档合并 / 压缩质量评估 |
+| ⑥ 会话关闭 | 会话结束 | 剩余记忆抽取 / 会话归档 / 状态快照 / 资源释放 |
 
 ### 上下文类型不平等
 
-七类上下文，各有根本不同的生命周期行为。这不是随意分类 — 由信息本身的语义决定。单一的"用同一种方式存储一切"方案，要么丢失可变状态（如果仅追加），要么破坏不可变历史（如果覆盖写入）。
+以十类常见上下文为例，它们有根本不同的生命周期行为。这不是随意分类 — 由信息本身的语义决定。如果所有内容都只追加，就难以维护当前状态。如果全部覆盖写入，又会丢失历史记录。
+
+#### 用户记忆
 
 | 类型 | 为什么是这个生命周期？ | 写入策略 | URI 模式 |
 | ---- | --------------------- | -------- | -------- |
-| **Profile** | 用户状态会变化 — "我住在北京"可能变成"我搬到了东京" | **Merge** — 冲突时新覆盖旧 | `.../memories/profile` |
-| **Preference** | 偏好按主题累积，每个主题只有一个当前视图 | **按 slug 归并** | `.../memories/preferences/{slug}` |
-| **Entity** | 实体累积事实，但"项目 Alpha"仍然是"项目 Alpha" | **按 slug 归并** | `.../memories/entities/{slug}` |
-| **Event** | 历史不可变 — "3月15日完成迁移"永远不会改变 | **仅追加** | `.../memories/events/{event_id}` |
-| **Case** | 问题解决轨迹是历史记录 | **仅追加** | `.../memories/cases/{case_id}` |
-| **Pattern** | 模式从反复观察中涌现并随时间演化 | **按 slug 归并** | `.../memories/patterns/{slug}` |
-| **Skill** | 工具专长累积增长 — 经验越多知识越好 | **累积追加** | `.../skills/{skill_name}` |
+| **Profile** | 用户状态会变化，例如从北京搬到东京 | 合并档案，更新已明确变化的事实，保留有日期的历史记录 | `.../memories/profile` |
+| **Preference** | 同一用户对不同主题有不同偏好 | 按主体和主题归并 | `.../memories/preferences/{slug}` |
+| **Entity** | 实体累积事实，但“项目 Alpha”仍然是“项目 Alpha” | 按实体身份归并 | `.../memories/entities/{slug}` |
+| **Event** | 不同事件需要分别记录，同一事件的日期可能需要更正 | 默认追加，确认是同一事件后可根据证据更正 | `.../memories/events/{event_id}` |
+| **Pattern** | 模式从反复观察中涌现并随时间演化 | 在同一范围内按主题归并 | `.../memories/patterns/{slug}` |
+| **Fact** | 每条原子事实都需要追溯到原始证据 | 确定性抽取时校验来源，按事实 ID 去重 | `.../memories/facts/det_{fact_id}` |
+
+#### Agent 记忆
+
+| 类型 | 为什么是这个生命周期？ | 写入策略 | URI 模式 |
+| ---- | --------------------- | -------- | -------- |
+| **Case** | 解决问题的过程需要留档，后续可能发现新的证据 | 默认追加，确认是同一案例后可根据证据更正 | `.../memories/cases/{case_id}` |
+| **Tool** | 同一工具的使用约束和失败原因会随实践积累 | 按工具归并使用知识，按版本更新轨迹证据 | `.../memories/tools/{routing_key}`（工具记忆）<br>`.../memories/tool_units/{routing_key}`（轨迹证据） |
+| **Experience** | 不同任务的执行轨迹可以印证或修正同一条经验 | 按主题归并，按版本补充证据、修正或撤回经验条目 | `.../memories/experiences/{routing_key}` |
+| **Skill** | 可复用的操作步骤会随实践更新 | 首次创建，后续合并更新 | `.../skills/{routing_key}` |
 
 ---
 
@@ -99,26 +105,26 @@ Agent 循环不是黑盒。它有明确的执行阶段。关键设计选择：**
 
 **方案**：YAML Schema 声明式定义上下文类型。SchemaRegistry 在启动时加载所有 YAML 文件，PolicyRouter 和 URIResolver 根据注册信息自动适配。
 
-**不用这个方案会怎样**：每次新增类型（比如"Decision"或"Handoff"）都是一次跨三个模块的代码变更，引入回归风险。YAML 驱动让新类型变成"加一个配置文件"而不是"改三处代码"。
+**不用这个方案会怎样**：每次新增类型（比如"Decision"或"Handoff"）都是一次跨三个模块的代码变更，引入回归风险。如果新类型可以复用已有的抽取逻辑、写入策略和 URI 规则，就可以通过 YAML 配置扩展。
 
 ### 为什么用 Outbox 模式做异步索引？
 
-**问题**：向量化 + 写入向量索引需要 100-500ms。如果同步执行，每次 `afterTurn` 都会阻塞，增加 Agent 响应延迟。
+**问题**：向量化 + 写入向量索引需要额外时间。如果在 `afterTurn` 中同步执行索引更新，就会阻塞当前轮次，增加 Agent 响应延迟。
 
-**方案**：写入完成后投递一个 OutboxEvent，后台 Worker 消费事件、执行 embed + upsert。提供至少一次投递保证，超过最大重试次数移入死信队列。Worker 支持 `FOR UPDATE SKIP LOCKED` 多进程并发消费。
+**方案**：写入时登记 OutboxEvent，后台 Worker 消费事件、执行 embed + upsert。遇到可恢复的错误时，Worker 按指数退避策略重试，达到重试上限后移入死信队列。支持批量领取事件的 SQL 后端可通过 `FOR UPDATE SKIP LOCKED` 实现多进程并发消费。
 
-**不用这个方案会怎样**：同步索引意味着 Agent 每轮等待额外 100-500ms。在交互式场景中这是不可接受的。或者干脆不做索引，那就没有后续的语义检索能力。
+**不用这个方案会怎样**：同步更新索引时，Agent 必须等索引写入完成才能继续。在交互式场景中这是不可接受的。或者干脆不做索引，那就没有后续的语义检索能力。
 
 ### 为什么 L0/L1/L2 三级检索？
 
-**问题**：内容越长，向量相似度反而可能越低 — 而非越高。一个 5000 token 的文档 embedding 必须表示其中**每一个**概念，导致任何单一主题的信号被稀释。查询"Alice 是做什么的？"时，一篇塞满 Go、Kubernetes、PostgreSQL、迁移策略细节的 L2 内容产生的向量是弥散的，"后端工程师"只是几十个信号中的一个。而一句聚焦的 L0 摘要（"Alice 是后端工程师"）产生的向量集中精准，直接匹配查询。
+**问题**：内容越长，向量相似度反而可能越低 — 而非越高。一个 5000 Token 的文档 embedding 必须表示其中**每一个**概念，导致任何单一主题的信号被稀释。查询"Alice 是做什么的？"时，一篇塞满 Go、Kubernetes、PostgreSQL、迁移策略细节的 L2 内容产生的向量是弥散的，"后端工程师"只是几十个信号中的一个。而一句聚焦的 L0 摘要（"Alice 是后端工程师"）产生的向量集中精准，直接匹配查询。
 
-**方案**：每个上下文节点按三种粒度索引。L0 摘要（~100 token）产生聚焦向量 — 精准的主题路标。L1 概述（~500 token）信号居中。L2 完整内容（~5000 token）信息最全但向量弥散。检索引擎对三个层级做一次统一的向量搜索，然后把 L0/L1 命中作为**目录入口点**，递归展开树结构：当 L0 摘要匹配时，搜索器展开其子节点，发现扁平搜索会遗漏的 L2 内容。分数传播（`final = α·child + (1-α)·parent`）让强匹配父节点下的边缘 L2 结果获得加成。
+**方案**：上下文节点可以按三种粒度索引。以上面的文档为例，L0 摘要（~100 Token）产生聚焦向量 — 精准的主题路标。L1 概述（~500 Token）信号居中。L2 完整内容（~5000 Token）信息最全但向量弥散。启用分层展开时，检索引擎可以对三个层级做统一的向量搜索，然后把 L0/L1 命中作为**目录入口点**，递归展开树结构：当 L0 摘要匹配时，搜索器展开其子节点，发现扁平搜索会遗漏的 L2 内容。分数传播（`final = α·child + (1-α)·parent`）让强匹配父节点下的边缘 L2 结果获得加成。
 
 ```
   ┌─────────────┐    ┌─────────────┐    ┌──────────────┐
   │  L0 摘要     │    │  L1 概述     │    │  L2 完整内容  │
-  │  ~100 token  │    │  ~500 token  │    │  ~5000 token  │
+  │  ~100 Token  │    │  ~500 Token  │    │  ~5000 Token  │
   │  聚焦向量    │    │  平衡信号    │    │  信息全面     │
   │  → 路标定位  │    │  → 决策参考  │    │  但向量弥散   │
   └──────┬───────┘    └──────┬───────┘    └──────┬────────┘
@@ -133,7 +139,7 @@ Agent 循环不是黑盒。它有明确的执行阶段。关键设计选择：**
 
 **问题**：上下文操作需要原子性、并发控制、权限隔离、垃圾回收。每一样都是独立的工程挑战。
 
-**方案**：复用文件系统数十年的成熟方案。`open/read/write/link/unlink/gc` 直接映射到上下文操作。多租户隔离在文件系统层面通过路径中的 `account_id + owner_space` 强制执行 — 即使调用方有 bug 也无法绕过。
+**方案**：复用文件系统数十年的成熟方案。上下文通过统一的 `ctx://` URI 组织，支持读写、移动、归档和目录遍历。ContextFS 为 SQL 和 AGFS 后端提供统一的访问接口，通过租户和所属空间校验限定读写范围。
 
 **不用这个方案会怎样**：要么为每项能力自研解决方案（原子写入、并发锁、权限检查），要么放弃这些能力。文件系统隐喻让我们站在巨人的肩膀上。
 
@@ -141,13 +147,15 @@ Agent 循环不是黑盒。它有明确的执行阶段。关键设计选择：**
 
 **问题**：Profile 节点会被用户的所有会话同时写入。需要并发控制。
 
-**方案**：乐观锁 — 读取当前 `.meta.json` 版本，仅在版本未变时写入。无竞争时零开销；竞争时优雅失败并重试。无需额外基础设施。
+**方案**：乐观锁 — 读取当前版本，仅在版本未变时写入。版本校验无需独立的协调服务。发生冲突时，重新读取后重试或向调用方报告冲突。SQL 后端还会按操作需要使用条件更新和锁。
 
-**不用这个方案会怎样**：分布式锁需要协调服务（etcd/ZooKeeper），增加运维复杂度。不加锁则可能出现"后写覆盖"导致数据丢失。乐观锁在常见场景（无竞争）下性能最优，在罕见场景下安全失败。
+**不用这个方案会怎样**：引入 etcd 或 ZooKeeper 等协调服务来实现分布式锁，会增加运维复杂度。不加锁则可能出现"后写覆盖"导致数据丢失。
 
 ### 记忆抽取模式
 
-服务端默认使用 `fast`。每个抽取批次用一次 LLM 调用，可生成新卡、已读取卡片的更新和会话摘要。服务端校验操作，并在写入前核对旧卡版本。
+未指定 `memory.extraction.mode` 时，服务端默认使用 `fast`。若启用来源记录核对、双遍抽取、节点处理或目录摘要中的任意一项，默认使用 `eager`。
+
+`fast` 模式可在一次模型调用中生成新卡、已读取卡片的更新和会话摘要。抽取工具分批时，每批分别调用模型。服务端校验操作，并在写入前核对旧卡版本。
 
 `memory.extraction.mode` 可设为 `eager`，预取已有记忆后执行原有抽取，或设为 `lazy`，通过有轮次上限的 ReAct 循环读取已有记忆并抽取。显式配置继续生效。确定性抽取引擎优先于这些 LLM 模式。[配置参考](docs/OGMEMORY_ENV.md#记忆与压缩)
 
@@ -167,206 +175,211 @@ Agent 循环不是黑盒。它有明确的执行阶段。关键设计选择：**
 ### 总体架构
 
 ```
-  CLI Agent ──── HTTP REST / Python SDK ────┐
-                                             ▼
-  ┌─ HTTP 层 ───── Flask REST API · 认证/RBAC · 会话管理 ─────┐
-  └─ Service 层 ── MemoryWriteAPI（写） · MemoryReadAPI（读）───┘
-          │                              │
-   ┌──────┴──────┐               ┌───────┴──────┐
-   │ 写入链路     │               │ 读取链路      │
-   │ 抽取→策略路由│               │ 意图→L0/L1/L2│
-   │ →原子写入    │               │ →评分→组装    │
-   └──────┬──────┘               └───────┬──────┘
-          └──────────┬───────────────────┘
-                     ▼
-  ┌─ ContextFS (fs/) — 虚拟文件系统：语义 · 关系 · 内容 · 元数据 ─┐
-  └─ 会话层 — TopicBuffer · RollingCompressor · SessionState · ArchiveMerger ─┘
-                     │
-  ┌─ 异步索引层 — OutboxWorker · RepairJob ─┐
-  └─ 存储后端 — PostgreSQL · 向量库 · 图数据库 ─┘
+              原生 Agent 插件 / HTTP REST / MCP / Python API
+                                     ▼
+  ┌─────────────────────────────────────────────────────────────────────┐
+  │                            MemoryService                            │
+  │                 身份与权限 · 会话管理 · 上下文组装                  │
+  └─────────────────────────────────────────────────────────────────────┘
+                  ┌──────────────────┴──────────────────┐
+                  ▼                                     ▼
+  ┌───────────────────────────────┐     ┌───────────────────────────────┐
+  │           写入链路            │     │           读取链路            │
+  │      对话抽取 / 轨迹学习      │     │  查询规划 → 多路召回 → 排序   │
+  └───────────────────────────────┘     └───────────────────────────────┘
+                  └──────────────────┬──────────────────┘
+                                     ▼
+  ┌─────────────────────────────────────────────────────────────────────┐
+  │                ContextFS · 内容、摘要、关系与元数据                 │
+  │                         主存储 · SQL / AGFS                         │
+  └─────────────────────────────────────────────────────────────────────┘
+
+  ┌─────────────────────────────────────────────────────────────────────┐
+  │    会话管理 · SessionManager / SessionTopicBuffer / SessionState    │
+  │                    滚动压缩 · RollingCompressor                     │
+  │           压缩与归档 · SessionCompressor / ArchiveMerger            │
+  │                       异步索引 · OutboxWorker                       │
+  └─────────────────────────────────────────────────────────────────────┘
 ```
 
-开发模式：InMemory 向量 + PostgreSQL，安装 `postgresql` 和 `pgvector` 扩展即可。生产模式：pgvector + PostgreSQL RLS，行级租户隔离，水平可扩展。
+HTTP REST 由 Flask 提供。Python 应用可以直接调用 `MemoryService`，也可以单独使用 `MemoryWriteAPI` 和 `ReadAPI`。
+
+本地向导默认使用 openGauss 保存记忆和向量索引。主存储可选择 SQL（openGauss、PostgreSQL、MySQL）或 AGFS。向量索引可选 openGauss、PostgreSQL + pgvector、Chroma、Milvus 或内存索引。使用 MySQL 时需另配向量后端。
 
 ### 写入路径
 
-一条信息从对话到可检索的完整路径：
+`MemoryWriteAPI` 从对话中抽取记忆。启用轨迹学习后，还可以从工具调用中提炼经验。
 
 ```
-  Agent 轮次结束
-     │
-     ▼
-  ┌──────────────────────────────────────────────────┐
-  │  默认 Fast 抽取                                   │
-  │  读取相关旧卡 → 单次模型调用                       │
-  │  生成新卡、旧卡更新、会话摘要                      │
-  └────────────────────┬─────────────────────────────┘
-                       │  CandidateMemory[]
-                       ▼
-  ┌──────────────────┐     ┌──────────────────┐
-  │  PolicyRouter     │     │  ContextWriter    │
-  │  根据 category    │────▶│  原子 4 步写入    │
-  │  路由到对应策略    │     │  ① content.md    │
-  │  Profile→Merge    │     │  ② .relations    │
-  │  Entity→Aggregate │     │  ③ abstract+over │
-  │  Event→Append     │     │  ④ .meta.json ✱  │
-  └──────────────────┘     └────────┬─────────┘
-                                    │
-                          ┌─────────▼─────────┐
-                          │  OutboxStore       │
-                          │  投递 OutboxEvent  │
-                          │  异步消费          │
-                          └─────────┬─────────┘
-                                    │
-                    ┌───────────────▼───────────────┐
-                    │  Index Worker (后台)           │
-                    │  embed(abstract) → L0 upsert  │
-                    │  embed(overview)  → L1 upsert  │
-                    │  embed(content)   → L2 upsert  │
-                    └───────────────────────────────┘
+  ┌───────────────────────────────┐     ┌───────────────────────────────┐
+  │           对话消息            │     │       执行轨迹（可选）        │
+  │      轮次结束 → 缓冲消息      │     │    记录工具调用与执行结果     │
+  │      达到阈值或强制抽取       │     │     后台读取已提交的轨迹      │
+  │    按配置抽取新记忆和更新     │     │    提炼工具知识和任务经验     │
+  └───────────────────────────────┘     └───────────────────────────────┘
+                  └──────────────────┬──────────────────┘
+                                     ▼
+  ┌─────────────────────────────────────────────────────────────────────┐
+  │                     候选记忆 · CandidateMemory                      │
+  │   ContextWriter 匹配已有记录，按需调用 PolicyRouter 选择写入策略    │
+  └─────────────────────────────────────────────────────────────────────┘
+                                     ▼
+  ┌─────────────────────────────────────────────────────────────────────┐
+  │    校验版本与写入条件 → 通过 ContextFS 持久化 → 登记 Outbox 事件    │
+  └─────────────────────────────────────────────────────────────────────┘
+                                     ▼
+  ┌─────────────────────────────────────────────────────────────────────┐
+  │              OutboxWorker 按配置更新向量索引、词法索引              │
+  └─────────────────────────────────────────────────────────────────────┘
 ```
+
+对话抽取和轨迹学习使用不同的写入策略。例如，用户档案合并更新，事件默认追加，工具经验可根据新的执行证据修正。启用技能沉淀后，系统还可以从轨迹中提炼可复用的技能。
 
 ### 读取路径
 
-从查询到上下文注入的完整路径：
+`ReadAPI` 负责检索记忆，`MemoryService` 按预算组装上下文。下图以向量检索为例。
 
 ```
-  用户查询
-     │
-     ▼
-  ┌──────────────────┐     ┌──────────────────────────────────────────┐
-  │  IntentClassifier │     │  全局向量搜索（所有层级）                   │
-  │                   │     │                                          │
-  │  关键词规则化分类： │────▶│  向量化查询，一次搜索 L0+L1+L2            │
-  │  "偏好/习惯"→MEMORY│    │  → L0/L1 命中 = 目录路标                   │
-  │  "如何/步骤"→SKILL │     │  → L2 命中 = 直接内容匹配                  │
-  │  "文档/资料"→RES.  │     └────────────────────┬─────────────────────┘
-  └──────────────────┘                          │
-                                          ┌──────▼──────┐
-                                          │  有 L0/L1   │
-                                          │  命中？      │
-                                          └──────┬──────┘
-                                           是   │   否
-                                          ┌──────▼──────▼──────┐
-                                          │  递归展开           │  直接使用
-                                          │                    │  L2 结果
-                                          │  search_children() │
-                                          │  按目录节点展开     │
-                                          │  分数传播           │
-                                          │  α·child+(1-α)·   │
-                                          │  parent            │
-                                          └────────┬───────────┘
-                                                   │
-                                          ┌────────▼─────────┐
-                                          │  组装              │
-                                          │  合并 + 去重        │
-                                          │  (cos>0.9)         │
-                                          │  按混合分数排序      │
-                                          │  （语义 + 热度）     │
-                                          │  注入上下文窗口      │
-                                          └──────────────────┘
+  ┌─────────────────────────────────────────────────────────────────────┐
+  │           用户查询 → QueryPlanner 规划查询，限定可见范围            │
+  └─────────────────────────────────────────────────────────────────────┘
+                                     ▼
+  ┌─────────────────────────────────────────────────────────────────────┐
+  │                     向量召回，可与词法检索融合                      │
+  └─────────────────────────────────────────────────────────────────────┘
+                  ┌──────────────────┴──────────────────┐
+                  ▼                                     ▼
+  ┌───────────────────────────────┐     ┌───────────────────────────────┐
+  │         启用分层展开          │     │         关闭分层展开          │
+  │     从 L0/L1 入口递归展开     │     │         跳过目录展开          │
+  │    传播分数，合并 L2 结果     │     │       直接检索 L2 正文        │
+  └───────────────────────────────┘     └───────────────────────────────┘
+                  └──────────────────┬──────────────────┘
+                                     ▼
+  ┌─────────────────────────────────────────────────────────────────────┐
+  │                 按配置补充关系图和场景中的相关记忆                  │
+  │              合并、排序、去重，按调用者的权限回读记忆               │
+  └─────────────────────────────────────────────────────────────────────┘
+                                     ▼
+  ┌─────────────────────────────────────────────────────────────────────┐
+  │                  可选的决策模型重排与原文片段选择                   │
+  │           按预算组装档案、会话状态与相关证据 → 返回 Agent           │
+  └─────────────────────────────────────────────────────────────────────┘
 ```
 
-一次向量搜索，不是三次逐层扫描。L0/L1 命中作为目录入口点进行树展开 — 发现因长文档 embedding 稀释而扁平搜索会遗漏的 L2 内容。
+分层检索时，L0/L1 命中为搜索提供目录入口，直接命中的 L2 内容也会参与排序。展开子节点时，按 `final = α·child + (1-α)·parent` 传播分数。
 
-**命名空间隔离：** 查询按意图类型限定搜索范围。MEMORY 查询同时搜索 `users/{user}/memories/` 和 `agents/{agent}/memories/`。SKILL 查询只搜索 `agents/{agent}/skills/`。`owner_space` 过滤由 QueryPlanner 根据 `context_type` 和 `visible_owner_spaces` 设置，在向量索引层面强制执行 — 调用方无法覆盖。
+向量检索可以与 openGauss 原生 BM25 或 SQLite FTS 结合。AGFS 还支持 `retrieval.mode: vector_free`，该模式要求关闭团队空间、代码检索、场景记忆与技能沉淀。
+
+**证据选择**　[决策模型](docs/integrations/backends/decision-models_zh.md)可参与抽取工具选型、候选重排和原文片段选择。三项功能分别开启，片段选择还要求模型支持相应协议。选中的片段仍受最终上下文预算限制。
+
+**命名空间隔离**　服务按账户、用户、Agent 和共享授权确定可见范围，再读取允许访问的内容。详见[团队空间与权限](docs/guides/spaces-and-rbac.md)。
 
 ### ContextFS 虚拟文件系统
 
-所有上下文算子通过单一接口工作。文件操作直接映射到上下文管理：`open` = 按 URI 加载，`read` = 按深度读 L0/L1/L2，`write` = 原子持久化，`link` = 创建关系边，`gc` = Repair Job 自修复。租户隔离在文件系统层面通过路径强制执行。
+ContextFS 通过 `ctx://` URI 组织上下文。SQL 和 AGFS 后端提供统一的节点读写、目录遍历、移动和归档接口。服务根据请求身份校验租户和所属空间，限定读写范围。
 
-L0 → L1 → L2：每个层级产生信号浓度不同的 embedding。短文本 → 聚焦向量 → 主题匹配更精准。长文本 → 弥散向量 → 信息更全但语义精度更弱。
+L0、L1 和 L2 分别表示摘要、概述和正文。使用 AGFS 时，可通过 `RepairJob` 扫描和修复异常节点，也可以单独配置 [CacheFS](docs/integrations/backends/cachefs-redis.md)，通过 Redis 等后端缓存文件和目录读取结果。
 
 ---
 
 ## 数据流：端到端追踪
 
-一条信息是如何从对话走向检索的？以下是完整路径：
+一条信息是如何从对话走向检索的？以 Alice 的职业信息为例，下面展示同一用户在两个会话中写入和召回记忆的过程。
 
 ```
   会话 1："我叫 Alice，是一名后端工程师，住在伦敦"
   ──────────────────────────────────────────────────────
-                                                                       
-    用户消息 ──────────▶ 阶段 ④ afterTurn                            
-                              │                                       
-                              ▼                                       
-                        增量抽取                                     
-                        (LLM 识别: name="Alice",                     
-                         role="后端工程师",                            
-                         location="伦敦")                              
-                              │                                       
-                              ▼                                       
-                    CandidateMemory(category="profile")               
-                              │                                       
-                              ▼                                       
-                    PolicyRouter → ProfilePolicy                      
-                    (合并到已有 profile)                                
-                              │                                       
-                              ▼                                       
-                    ContextWriter（原子 4 步写入）                      
-                    ① content.md                                      
-                    ② .relations.json                                 
-                    ③ .abstract.md + .overview.md                     
-                    ④ .meta.json (status=ACTIVE) ← 提交点              
-                              │                                       
-                              ▼                                       
-                    OutboxEvent → 异步索引                             
-                              │                                       
-                              ▼                                       
-                    IndexRecordBuilder                                
-                    L0: 摘要 → embed → upsert                        
-                    L1: 概述 → embed → upsert                         
-                    L2: 内容 → embed → upsert                         
-                                                                       
-                                                                       
-  会话 2："Alice 是做什么工作的？"                                    
+
+    用户消息 ──────────▶ 阶段 ④ afterTurn → /api/v1/after_turn
+                              │
+                              ▼
+                        消息缓冲 → 达到阈值或强制抽取
+                        LLM 识别姓名、职业和居住地
+                              │
+                              ▼
+                    CandidateMemory(category="profile")
+                              │
+                              ▼
+                    ContextWriter → PolicyRouter → ProfilePolicy
+                    首次创建档案，已有档案则校验版本并合并
+                              │
+                              ▼
+                    ContextWriter → ContextFS
+                    SQL  ── 在同一事务中写入节点和 Outbox 事件
+                    AGFS ── 按顺序写入节点文件
+                            ① content.md
+                            ② .relations.json
+                            ③ .abstract.md + .overview.md
+                            ④ .meta.json (status=ACTIVE) ← 提交点
+                              │
+                              ▼
+                    OutboxEvent → OutboxWorker 异步更新索引
+                              │
+                              ▼
+                    build_index_records（以档案的向量索引为例）
+                    L0: 摘要 → embed → upsert
+                    L2: 正文 → embed → upsert（有正文时）
+
+
+  会话 2："Alice 是做什么工作的？"
   ──────────────────────────────────────────────────────
-                                                                       
-    用户消息 ──────────▶ 阶段 ① message_received                    
-                              │                                       
-                              ▼                                       
-                        意图分类 → "事实回忆"                           
-                        异步预取 → 向量化查询                           
-                        → L0 向量搜索 → seed hit                      
-                        (profile 摘要匹配)                             
-                              │                                       
-                              ▼                                       
-                        阶段 ② assemble                              
-                        预算规划 → 分配 token                          
-                        相关性排序 → 评分候选                          
-                        上下文组装 → L0 hit → L2 加载                  
-                        → 注入 "Alice 是一名后端工程师"                 
-                              │                                       
-                              ▼                                       
-                        Agent 响应: "Alice 是一名后端工程师"            
+
+    用户消息 ──────────▶ 阶段 ② assemble（OpenClaw）
+                              │
+                              ▼
+                        按配置预取候选记忆（prefetch）
+                        调用 /api/v1/compose
+                              │
+                              ▼
+                        预算规划 → 分配 Token
+                        加载用户档案
+                        QueryPlanner 识别意图 → 检索相关记忆
+                        分层检索时可从 L0 命中展开到 L2 正文
+                        相关性排序 → 去重 → 组装上下文
+                        → 注入 "Alice 是一名后端工程师"
+                              │
+                              ▼
+                        Agent 响应: "Alice 是一名后端工程师"
 ```
 
-从抽取到检索的完整生命周期：索引耗时约 100ms（异步），检索耗时约 50ms（同步）。成本在写入时支付*一次*，在读取时*多次*分摊。
+短对话可能只进入缓冲区。下文“快速开始”中的示例通过 `forceExtract: true` 触发抽取，用 `wait: true` 等待写入完成。索引由后台异步更新，验证检索结果前还需确认索引就绪。
+
+`compose` 可以直接加载获授权的用户档案，也可以通过检索补充相关证据。Agent 将组装好的上下文交给回答模型，生成最终答复。
 
 ---
 
 ## 与典型方案的区别
 
-| 维度 | ContextEngine | 标准向量 RAG | Mem0 |
-| ---- | ------------- | ------------ | ---- |
-| **生命周期覆盖** | 六阶段全覆盖：抽取 → 结构化 → 存储 → 索引 → 召回 → 压缩 → 归档 | 仅召回阶段 | 抽取 + 召回，无压缩/归档 |
-| **写入策略** | 四种策略（Merge / Aggregate / Append / Cumulative），按信息语义选择 | 无写入策略，所有数据同等对待 | 统一 upsert，无策略区分 |
-| **检索粒度** | L0/L1 作为目录路标 → 递归树展开 → L2 内容发现，分数传播 | 单层扁平 top-k 相似搜索 | 单层向量检索 + 知识图谱 |
-| **上下文类型** | 七类，每类独立生命周期 | 无类型区分 | user/session/agent 三级作用域 |
-| **多租户隔离** | 文件系统层面强制（路径中 account_id + owner_space），调用方无法绕过 | 应用层过滤，依赖调用方正确传参 | 应用层 scope 隔离 |
-| **并发写入安全** | 乐观锁，无额外基础设施 | 通常无并发控制 | 依赖向量库自身的 upsert 语义 |
-| **异步索引** | Outbox 模式，至少一次投递，死信队列 | 通常同步写入 | 同步写入 |
+下表以文档切分、向量检索和提示词组装为例，说明基础向量 RAG 的处理流程。Mem0 的开源版（OSS）和托管版（Platform）在检索和写入方式上有所不同。
 
-核心区别：ContextEngine 把上下文当作有生命周期的数据来管理，而不是当作一堆需要向量化的文本。
+| 维度 | oGMemory | 基础向量 RAG | Mem0 |
+| ---- | -------- | ------------ | ---- |
+| **生命周期覆盖** | 抽取、结构化、存储、索引、召回、压缩、归档 | 文档入库、检索与生成 | 记忆抽取、存储、检索与管理 |
+| **写入策略** | 按记忆类型选择合并、追加或版本化更新 | 文档切分后写入索引 | 从对话中抽取事实，去重后写入 |
+| **检索粒度** | L0/L1/L2 分层检索，支持递归展开和分数传播 | 按向量相似度返回 Top-K 文档片段 | 融合多种信号召回记忆条目，Platform 支持图记忆 |
+| **上下文类型** | 用户档案、偏好、事件、工具经验、技能等 | 文档片段与元数据 | 事实记忆，可按用户、Agent 或会话划分范围 |
+| **多租户隔离** | 租户隔离、所属空间校验、RBAC 与授权共享 | 由应用和存储后端控制访问范围 | 按身份和元数据过滤，租户边界取决于部署与授权配置 |
+| **并发写入安全** | 版本校验、条件更新及后端锁机制 | 取决于存储后端 | 取决于版本和存储实现 |
+| **异步索引** | Outbox 异步更新索引，支持指数退避重试和死信处理 | 取决于索引管线 | Platform 的 `add` 默认异步处理 |
+| **上下文组装** | 按 Token 预算加载档案和记忆，去重并选择证据 | 将检索结果与问题组合 | 返回相关记忆供应用组装 |
+| **Agent 经验学习** | 采集执行轨迹，提炼工具知识、任务经验和可复用技能 | 由应用扩展 | 支持按 Agent 存储和召回记忆 |
+
+**核心区别**：oGMemory 把上下文当作有生命周期的数据来管理，从对话中抽取记忆，按需召回，并将可复用的经验带到后续会话。
+
+Mem0 的版本差异见[工作原理](https://docs.mem0.ai/core-concepts/how-it-works)和[新版记忆算法迁移指南](https://docs.mem0.ai/migration/oss-v2-to-v3)。相关研究见[参考文献](#参考文献)。
 
 ---
 
 ## oGMemory 评测效果
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/tau2-benchmark-dark.svg">
-  <img alt="tau2-bench task success: Retail 72.50% without memory vs 81.56% with oGMemory; Airline 65.00% vs 70.63%." src="docs/images/tau2-benchmark-light.svg">
-</picture>
+在 openEuler 24.03 LTS SP5 的 LoCoMo 长期记忆问答测试中，与使用原生 MemoryCore 的 OpenClaw 相比，接入 oGMemory 的方案多答对 143 题，**准确率从 81.10% 提高到 90.39%**，问答阶段 Token 用量减少 81.82%。
+
+问答阶段的 Token 总用量（含缓存读取）从 285,394,226 降至 51,874,149，每题平均消耗从 185,321 Token 降至 33,685 Token。
+
+本次测试使用 OpenClaw `2026.6.9` 和 oGMemory `64dd0bbe`。两组使用相同的数据集和模型，但执行器、提示词路径、记忆访问方式和工具权限有所不同。结果反映两套方案在本次测试中的整体差异。Token 对比仅覆盖问答阶段，历史注入、记忆侧模型调用、判分和向量化用量均不计入统计。
+
+数据来源为 [openEuler QA PR !1611 的 oGMemory 特性测试报告](https://gitcode.com/openeuler/QA/pull/1611)，详见第 4.3.1 节和附录 6.1。
 
 ---
 
@@ -375,192 +388,184 @@ L0 → L1 → L2：每个层级产生信号浓度不同的 embedding。短文本
 ### 前置条件
 
 - **Python 3.11+**
-- **PostgreSQL 14+** 及 [pgvector](https://github.com/pgvector/pgvector) 扩展（PostgreSQL 模式需要）
+- **数据库**　本地向导默认使用已启动的 openGauss，也可使用启用了 [pgvector](https://github.com/pgvector/pgvector) 的 PostgreSQL。
+- **模型服务**　以下向量检索示例需要 LLM 与 Embedding 端点和凭据，向量维度应与模型输出匹配。
 - **Docker**（可选，用于容器化部署）
 
 ### 安装
 
 ```bash
-git clone https://gitcode.com/opengauss/oGMemory.git && cd oGMemory
+git clone --branch master https://gitcode.com/opengauss/oGMemory.git && cd oGMemory
 python3 -m venv .venv && source .venv/bin/activate
+python -m pip install -e .
 ```
 
-<details>
-<summary><strong>方式 A：本地 OpenGauss 模式（默认）</strong></summary>
+#### 方式 A：本地 openGauss 模式（默认）
 
 ```bash
-pip install -e .
-
-# 交互式配置向导（默认使用本机 OpenGauss 作为向量库和 SQL 存储）
-ogmem onboard
-
-# 检查已有数据库并启动 ContextEngine（SQL 模式不需要 AGFS）
-ogmem start local
+ogmem onboard --mode local
+# 仅在向导中跳过启动时执行
+ogmem start local -d
+ogmem status
 ```
 
-请先单独启动 OpenGauss。向导会在写入配置前检查是否可连接；local 启动时检查
-配置中的 SQL 数据库，再启动 ContextEngine。SQL 模式的启动和停止不会操作 AGFS。
+请先单独启动 openGauss。向导会在写入配置前检查能否连接数据库。local 模式启动时会先检查
+配置中的 SQL 数据库，再启动 ContextEngine。SQL 模式下启动和停止服务不会操作 AGFS。
 使用自定义配置时，为 `ogmem start local` 传入 `-c /path/to/ogmem.yaml`；停止命令
-使用已验证的进程记录，不需要再次传入配置路径。
-如需使用 Chroma/AGFS 本地文件模式，请显式指定 `--vector-db chroma --storage-backend agfs`。
+会读取已验证的进程记录，无需再次传入配置路径。
+
+如需使用 Chroma/AGFS 本地文件模式，先运行 `python -m pip install -e '.[chroma]'` 安装 Chroma 依赖，再为 `ogmem onboard` 指定 `--vector-db chroma --storage-backend agfs`。详见 [AGFS 与 CacheFS 配置](docs/OGMEMORY_ENV.md#agfs-与-cachefs-配置agfs)。
+
+默认的 AGFS HTTP 模式需要本机已有 AGFS 服务（默认端口 `1833`），或可执行的 `agfs/build/agfs-server`。若未运行 AGFS，请先安装 Go 和 Make，在仓库根目录执行 `make -C agfs build`。CLI 会在启动时按需拉起服务。
 
 Docker 模式会直接复用仓库中的 `deploy/user-quickstart/deploy.sh`，
-包括 OpenGauss、oGMemory、MCP、持久化目录和 OpenClaw 的检查与启动流程。
-当前 quickstart 镜像和宿主机脚本要求 ARM64 Linux、Docker、Bash、`ss` 和常用 GNU 命令行工具：
+包括 openGauss、oGMemory、MCP、持久化目录和 OpenClaw 的检查与启动流程。
+当前 quickstart 镜像和宿主机脚本要求 ARM64 Linux、Docker、Bash、`ss` 和常用 GNU 命令行工具。
+
+将 `EMBEDDING_DIMENSION` 设为所选模型实际输出的维度。例如，模型返回 1024 维向量时，执行 `export EMBEDDING_DIMENSION=1024`。示例使用宿主机端口 `18090`，避免与本地服务的 `8090` 冲突。若端口已占用，请将 `--port` 改为空闲端口。
 
 ```bash
 ogmem onboard --non-interactive --mode docker --provider openai --api-key "$LLM_API_KEY" \
   --base-url "$LLM_BASE_URL" --model "$LLM_MODEL" \
   --embedding-provider openai --embedding-api-key "$EMBEDDING_API_KEY" \
   --embedding-base-url "$EMBEDDING_BASE_URL" \
-  --embedding-model "$EMBEDDING_MODEL" --embedding-dimension 1024
+  --embedding-model "$EMBEDDING_MODEL" --embedding-dimension "$EMBEDDING_DIMENSION" --port 18090
 ```
 
 上面的非交互命令会在预检通过后启动容器。如需先生成配置、稍后启动，运行
-`ogmem onboard --mode docker`，并在启动提示处选择否。
-Docker 支持 OpenAI、Volcengine、DashScope 和智谱；DashScope/智谱 Embedding 使用
-OpenAI 兼容适配器，保留填写的地址和密钥。Mock provider 仅支持 local 模式。
+`ogmem onboard --mode docker`，并在提示是否启动时选择否。
+Docker 模式支持 OpenAI、Volcengine、DashScope 和智谱。DashScope/智谱 Embedding 使用
+OpenAI 兼容适配器，会保留填写的地址和密钥。Mock provider 仅支持 local 模式。
 智谱默认的 `embedding-3` 配置使用模型原生的 2048 维。配置中的维度必须与服务
-返回的向量一致；仅修改该数值不会改变模型服务实际输出的维度。
+返回的向量维度一致。仅修改该数值不会改变模型服务实际输出的维度。
 
-<details>
-<summary><strong>非交互模式（CI / 自动化）</strong></summary>
+##### 非交互模式（CI / 自动化）
 
 ```bash
+python -m pip install -e '.[chroma]'
 ogmem onboard --non-interactive --mode local \
-  --provider openai --api-key sk-xxx \
-  --embedding-model text-embedding-ada-002 --vector-db chroma \
+  --provider openai --api-key "$LLM_API_KEY" \
+  --base-url "$LLM_BASE_URL" --model "$LLM_MODEL" \
+  --embedding-provider openai --embedding-api-key "$EMBEDDING_API_KEY" \
+  --embedding-base-url "$EMBEDDING_BASE_URL" --embedding-model "$EMBEDDING_MODEL" \
+  --embedding-dimension "$EMBEDDING_DIMENSION" --vector-db chroma \
   --storage-backend sql --sql-dialect opengauss \
   --db-connection "$DB_CONNECTION"
 ```
 
-</details>
-
-</details>
-
-<details>
-<summary><strong>方式 B：PostgreSQL 模式（直连 SQL 存储）</strong></summary>
+#### 方式 B：PostgreSQL 模式（直连 SQL 存储）
 
 **1. 安装并配置 PostgreSQL**
 
 ```bash
-# Ubuntu / Debian:
-sudo apt-get install postgresql postgresql-contrib postgresql-16-pgvector
-# macOS:
-brew install postgresql@16 pgvector
-
-# 启动 PostgreSQL
-sudo service postgresql start   # Ubuntu
-brew services start postgresql  # macOS
-
-# 创建数据库并启用 pgvector
+# Ubuntu / Debian，扩展包版本须匹配本机 PostgreSQL
+sudo apt-get install postgresql-16 postgresql-16-pgvector
+sudo service postgresql start
 sudo -u postgres createdb ogmemory
 sudo -u postgres psql -d ogmemory -c "CREATE EXTENSION IF NOT EXISTS vector;"
 ```
 
-**2. 安装 ContextEngine（含 SQL 扩展）**
+macOS 可运行 `brew install postgresql@16 pgvector` 和 `brew services start postgresql@16` 完成安装与启动，再以本机数据库管理员身份建库并启用扩展。请先确认扩展与已安装的数据库版本匹配。
+
+**2. 配置连接**
+
+将 `DB_CONNECTION` 设为应用可用的 PostgreSQL 连接串。向导用 `opengauss` 标识兼容 pgvector 的向量后端，主存储方言选 `postgresql`。
 
 ```bash
-pip install -e ".[dev,sql]"
+ogmem onboard --mode local --storage-backend sql --sql-dialect postgresql \
+  --vector-db opengauss --db-connection "$DB_CONNECTION" \
+  --vector-db-connection "$DB_CONNECTION"
+ogmem status
 ```
-
-**3. 配置连接**
-
-```bash
-cp config/ogmem.reference.yaml config/ogmem.yaml
-# 编辑 ogmem.yaml，设置 storage.connection_string 指向你的 PostgreSQL 实例
-```
-
-</details>
 
 ### 使用
 
-<details>
-<summary><strong>HTTP 服务（推荐）</strong></summary>
+#### HTTP 服务（推荐）
 
-**AGFS 模式：**
+若向导未启动服务，请按配置执行 `ogmem start local -d`。SQL 模式会检查数据库连接，仅 AGFS 的 HTTP 传输模式会检查并按需启动 AGFS。
 
-```bash
-ogmem start local    # 启动 AGFS + ContextEngine，默认端口 1833 + 8090
-```
-
-**PostgreSQL 模式：**
+以下示例适用于未启用角色控制的本地开发环境。使用 Docker 部署或启用角色控制时，请参阅 [HTTP 接入指南](docs/integrations/apis/http-rest.md) 配置认证信息，并确保写入、回执查询和召回使用相同的身份。
 
 ```bash
-cp config/ogmem.reference.yaml config/ogmem.yaml  # 编辑 storage.connection_string 指向 PostgreSQL
-python server/app.py              # 启动，默认端口 8090
-```
+curl -fsS http://localhost:8090/api/v1/health
 
-# 写入对话
+# 写入短对话并触发抽取
 curl -X POST http://localhost:8090/api/v1/after_turn \
   -H "Content-Type: application/json" \
   -d '{
     "userId": "user-1", "sessionId": "session-1",
+    "clientRequestId": "alice-001", "forceExtract": true, "wait": true,
     "messages": [
       {"role": "user", "content": "我叫 Alice，是一名后端工程师，住在伦敦"},
       {"role": "assistant", "content": "你好 Alice！"}
     ]
   }'
 
-# 搜索记忆
+```
+
+`accumulating` 表示消息仍在缓冲区。即使 `wait: true` 返回 `completed`，索引也可能仍在更新。用相同身份、原会话 ID 和 `clientRequestId` 查询本次写入回执。每次新写入请更换请求 ID，并同步修改查询地址。
+
+```bash
+curl -fsS "http://localhost:8090/api/v1/sessions/session-1/write-requests/alice-001?userId=user-1"
+```
+
+若 `projection_status` 为 `PENDING`，稍后重新查询回执。确认 `request_status` 为 `SUCCEEDED`、`writes_completed` 大于 0 且 `projection_status` 为 `DONE` 后，使用同一身份和新的会话 ID 搜索记忆。
+
+```bash
 curl -X POST http://localhost:8090/api/v1/compose \
   -H "Content-Type: application/json" \
   -d '{"userId": "user-1", "sessionId": "session-2", "query": "Alice 是做什么工作的"}'
 ```
 
-</details>
+在返回的 `messages` 中查找 Alice 从事后端开发的证据。这些信息也可能来自用户档案，索引状态以回执为准。可在服务的 `/memory-viewer/` 页面查看记忆与后台任务。
 
-<details>
-<summary><strong>Docker</strong></summary>
+#### Docker
+
+首次部署时，在仓库根目录执行 `cp .env.example .env`。若已有 `.env`，请保留现有文件。按 [Docker Compose 部署指南](deploy/compose/README_zh.md) 填写根目录的 `.env`，然后在根目录启动服务。
 
 ```bash
-# 先填写 .env，按 deploy/compose/README_zh.md 部署。
 bash deploy/compose/deploy.sh start
 ```
 
-</details>
+#### Python SDK
 
-<details>
-<summary><strong>Python SDK</strong></summary>
+以下示例使用 `MemoryService`。如需直接调用 `MemoryWriteAPI` 或 `ReadAPI`，请参阅 [Python API 完整参考](docs/integrations/apis/python-api.md)。
 
 ```python
-from service.api import MemoryWriteAPI
-from core.models import RequestContext
-from fs.sql_adapter import SQLContextFS
-from providers.config import ProviderConfig
+from providers.unified_config import OgMemConfig
+from server.memory_service import MemoryService
 
-config = ProviderConfig.from_env()
-fs = SQLContextFS(connection_string="host=127.0.0.1 port=5432 dbname=ogmemory user=postgres password=postgres")
-write_api = MemoryWriteAPI(fs=fs, llm=config.create_llm())
-
-ctx = RequestContext(
-    account_id="my-account", user_id="user-123",
-    agent_id="agent-001", session_id="session-001", trace_id="trace-001",
-)
-
-messages = [
-    {"role": "user", "content": "我叫 Alice，后端工程师，住在伦敦"},
-    {"role": "assistant", "content": "你好 Alice！"},
-]
-result = write_api.commit_session(messages, ctx)
+memory = MemoryService(config=OgMemConfig.load("config/ogmem.yaml"))
+try:
+    result = memory.after_turn({
+        "userId": "user-1",
+        "sessionId": "sdk-demo",
+        "messages": [
+            {"role": "user", "content": "我叫 Alice，是一名后端工程师，住在伦敦。"},
+            {"role": "assistant", "content": "你好 Alice！"},
+        ],
+        "forceExtract": True,
+        "wait": True,
+    })
+    print(result["status"])
+finally:
+    memory.shutdown()
 ```
 
-</details>
-
-<details>
-<summary><strong>HTTP API 参考</strong></summary>
+#### HTTP API 参考
 
 | 端点 | 方法 | 说明 |
 | ---- | ---- | ---- |
 | `/api/v1/compose` | POST | 搜索记忆，返回当前轮次上下文 |
-| `/api/v1/after_turn` | POST | 从对话中抽取并持久化记忆 |
+| `/api/v1/after_turn` | POST | 缓冲新消息，满足条件时抽取并写入 |
+| `/api/v1/sessions/{id}/write-requests/{request_id}` | GET | 查询带请求 ID 的写入回执 |
 | `/api/v1/ingest` | POST | 单条消息写入 |
 | `/api/v1/ingest_batch` | POST | 批量消息写入 |
-| `/api/v1/prefetch` | POST | 在 compose 前预取候选记忆并暂存到会话 TopicBuffer |
+| `/api/v1/prefetch` | POST | 在 compose 前预取候选记忆并暂存到 SessionTopicBuffer |
 | `/api/v1/prepare_compaction` | POST | 执行 compact 前增量抽取，返回一次性 `prepareToken` |
 | `/api/v1/compact` | POST | 同步提交/归档会话并返回压缩上下文；支持 `prepareToken` |
-| `/api/v1/bootstrap` | POST | 冷启动会话 |
-| `/api/v1/dispose` | POST | 释放会话资源并持久化会话状态 |
+| `/api/v1/bootstrap` | POST | 确认会话初始化请求，用户档案由 `compose` 加载 |
+| `/api/v1/dispose` | POST | 处理剩余消息并按需释放会话资源，后台抽取可能在接口返回后完成 |
 | `/api/v1/sessions/{id}/messages` | POST | 向会话缓冲区添加消息 |
 | `/api/v1/sessions/{id}/commit` | POST | 提交会话 |
 | `/api/v1/sessions/{id}` | GET | 获取会话状态 |
@@ -568,13 +573,11 @@ result = write_api.commit_session(messages, ctx)
 | `/api/v1/session_working_set` | GET/POST | 查看按访问时间排序的活跃会话 |
 | `/api/v1/evict_idle_sessions` | POST | 按 `maxIdleSeconds` 淘汰空闲会话 |
 | `/api/v1/health` | GET | 健康检查 |
-| `/api/v1/admin/*` | Various | 租户管理 |
-
-</details>
+| `/api/v1/admin/*` | 多种方法 | 租户管理 |
 
 ### 配置
 
-主要环境变量（完整参考见 [docs/OGMEMORY_ENV.md](docs/OGMEMORY_ENV.md)）：
+下表列出服务缺少配置时的回退值。参考 YAML、本地向导和容器模板可能另有设置。用 `ogmem config show` 查看当前配置，完整参考见 [docs/OGMEMORY_ENV.md](docs/OGMEMORY_ENV.md)。
 
 | 变量 | 默认值 | 说明 |
 | ---- | ------ | ---- |
@@ -583,152 +586,72 @@ result = write_api.commit_session(messages, ctx)
 | `OGMEM_LLM_MODEL` | `gpt-4o-mini` | 抽取 + 分类使用的 LLM 模型 |
 | `OGMEM_EMBEDDING_MODEL` | `text-embedding-ada-002` | 向量索引使用的嵌入模型 |
 | `OGMEM_EMBEDDING_API_KEY` | — | 嵌入 API 独立密钥（缺省回退 `OGMEM_API_KEY`） |
-| `VECTOR_DB_TYPE` | `memory` | 向量后端：`memory` / `opengauss`（pgvector） |
-| `STORAGE_BACKEND` | `sql` | 存储后端：`sql` |
+| `VECTOR_DB_TYPE` | `chroma` | `memory` / `chroma` / `opengauss` / [milvus](docs/integrations/backends/milvus.md) |
+| `STORAGE_BACKEND` | `agfs` | `agfs` 或 `sql`，本地向导默认选择 SQL |
 | `SQL_DIALECT` | [方言选择规则](docs/OGMEMORY_ENV.md#sql-方言选择) | 手动新建 openGauss 库推荐 PG 模式，已有 A 库可继续使用。 |
-| `SQL_CONNECTION_STRING` | — | SQL 数据库 DSN（如 `host=127.0.0.1 port=5432 dbname=ogmemory`） |
+| `STORAGE_DB_CONNECTION_STRING` | — | SQL 主存储连接串，兼容旧名 `SQL_CONNECTION_STRING` |
 | `OGMEM_HTTP_PORT` | `8090` | HTTP 服务监听端口 |
-| `OGMEM_CONFIG` | `ogmem.yaml` | YAML 配置文件路径 |
-| `OGMEM_EXTRACTION_MODE` | `fast` | LLM 抽取模式，可选 `eager` 或 `lazy` |
-| `OGMEM_AFTER_TURN_THRESHOLD` | `400` | 触发 after_turn 自动抽取的待处理 token 阈值 |
+| `OGMEM_CONFIG` | 项目 `config/ogmem.yaml` 或 `/etc/ogmem/config.yaml` | 服务配置路径 |
+| `OGMEM_EXTRACTION_MODE` | 通常为 `fast` | 可显式指定 `fast`、`eager`、`lazy`，自动选择条件见[记忆抽取模式](#记忆抽取模式) |
+| `OGMEM_AFTER_TURN_THRESHOLD` | `400` | 触发 after_turn 自动抽取的待处理 Token 阈值 |
 | `OGMEM_ROLLING_COMPRESS_ENABLED` | `true` | 启用 Layer 2 滚动会话压缩 |
-| `OGMEM_ROLLING_COMPRESS_FALLBACK_ENABLED` | `false` | LLM 压缩不可用时启用规则 fallback |
+| `OGMEM_ROLLING_COMPRESS_FALLBACK_ENABLED` | `false` | LLM 压缩不可用时回退到基于规则的压缩 |
 | `OGMEM_COMPACT_PREPARE_TOKEN_TTL` | `300` | `prepareToken` 有效期，单位秒 |
-| `OGMEM_ARCHIVE_MAX_COUNT` | `10` | archive 合并后的目标数量 |
-| `OGMEM_ARCHIVE_MERGE_THRESHOLD` | `10` | 触发 archive 合并的数量阈值 |
-| `OGMEM_PREFETCH_ENABLED` | `false` | 启用 compose 前预取 |
+| `OGMEM_ARCHIVE_MAX_COUNT` | `10` | 归档合并后的目标数量 |
+| `OGMEM_ARCHIVE_MERGE_THRESHOLD` | `10` | 触发归档合并的数量阈值 |
+| `OGMEM_PREFETCH_ENABLED` | `false` | 允许服务端预取记忆。使用 OpenClaw 时，插件端也需开启 `prefetchEnabled` 或设置 `OGMEM_PREFETCH_ENABLED=true` |
 | `OGMEM_PREFETCH_TOP_K` | `5` | 预取候选数量上限 |
 | `OGMEM_SESSION_STATE_BRIDGE_ENABLED` | `true` | 将持久化 SessionState 同步到 SessionWindowState |
 | `OGMEM_SESSION_STATE_SYNC_INTERVAL_TURNS` | `1` | SessionState 桥接同步的最小轮次间隔 |
 
 ### 仓库结构
 
-[源码目录](docs/architecture/repository-layout.md) · [文档总览](docs/README.md) · [客户端接入](docs/integrations/README.md)
+[源码目录](docs/architecture/repository-layout.md) · [文档总览](docs/README.md) · [客户端接入](docs/integrations/README_zh.md)
 
 ---
 
-## 通用 Agent Plugin
+## Agent 插件集成
 
-[`plugins/agent-plugins/`](plugins/agent-plugins/) 提供记忆检索、详情读取和写入三个 MCP 工具，
-配套 `ogmemory-memory` Skill，适用于标准插件客户端及普通 MCP Agent。
-OpenClaw、DSH、Claude Code、Codex 的操作步骤见
-[通用 Agent Plugin 教程](docs/integrations/agents/agent-plugins.md)。此接入由模型主动调用，不自动捕获对话。
+oGMemory 可通过原生插件接入 Agent 的执行流程，在回答前自动召回相关记忆，在轮次结束后写回对话。支持 MCP 的客户端也可以通过通用插件按需调用记忆工具。
 
-## Codex 集成
+各插件对自动召回、写回、压缩接管、执行轨迹和技能的支持有所不同。
 
-仓库内的 [`plugins/codex`](plugins/codex/) Codex 插件（`ogmemory@ogmemory`）可连接本机或远端 oGMemory HTTP 服务，并接入全部 Codex 生命周期 Hook，覆盖会话、提示、工具、权限、压缩、子代理、轮次完成和会话结束。安装与配置见 [Codex 对接指南](docs/integrations/agents/codex.md)。
-
----
-
-## OpenCode 集成
-
-仓库中的 [`plugins/opencode`](plugins/opencode/) 是可发布到 npm 的 OpenCode 插件包，提供自动记忆检索、会话增量写入和标准 Trace 记录。插件面向 OpenCode 1.15.11 或更高版本，工作在 MCP 之上；MCP 仍可用于显式记忆工具调用。
-
-源码安装、配置、隐私控制和验证步骤请参考[中文安装说明](plugins/opencode/INSTALL-ZH.md)。
-
----
-
-## DeepSeek Harness 集成
-
-仓库中的可安装 [`plugins/deepseek-harness`](plugins/deepseek-harness/) bundle 支持
-DeepSeek Harness 连接 oGMemory HTTP 服务，并提供自动跨会话记忆召回。
-
-接入、配置与跨会话体验步骤见 [DeepSeek Harness 对接指南](docs/integrations/agents/deepseek-harness.md)。
-
----
-
-## LangChain Deep Agents 集成
-
-安装 `python -m pip install '.[deepagents]'`，将
-[`plugins.deepagents.OGMemoryMiddleware`](plugins/deepagents/) 传入
-`create_deep_agent(middleware=[...])`，即可自动召回记忆和写回完成轮次。
-支持同步与异步调用，通过 `configurable.thread_id` 隔离会话。
-详见 [Deep Agents 对接指南](docs/integrations/apis/deepagents.md) 和
-[交互示例](examples/deepagents_memory.py)。
-
-## Hermes Agent 集成
-
-仓库中的 [`plugins/hermes`](plugins/hermes/) 提供原生 Hermes
-`MemoryProvider`，支持自动召回、轮次写回、会话提交，以及
-`ogmemory_search`、`ogmemory_remember` 工具。
-
-安装、配置与体验步骤见 [Hermes Agent 对接指南](docs/integrations/agents/hermes.md)。
-
----
-
-## OpenClaw 集成
-
-即插即用的上下文引擎：
-
-```bash
-ogmem onboard --mode plugin
-
-# 或在插件源码目录中手工安装
-cd plugins/openclaw
-openclaw plugins install -l .
-```
-
-`ogmem onboard --mode plugin` 为**已有 Agent 和独立部署的 oGMemory 服务**生成接入配置。
-它不会安装 Agent/插件、修改 Agent 的生效配置、安装后端依赖或启动服务。
-通过 `--agent` 选择 OpenClaw、Claude Code、Codex、OpenCode、DeepSeek Harness、Hermes 或 Deep Agents；
-其它 Agent 名称自动生成 HTTP MCP 配置。
-
-```bash
-ogmem onboard --mode plugin --agent openclaw --non-interactive \
-  --ogmem-url https://memory.example.com \
-  --account-id acct-1 --user-id user-1 --agent-id openclaw \
-  --ogmem-api-key-env OG_AUTH_API_KEY
-
-# 未适配 Agent：明确指定 MCP 地址，其端口可能与 REST API 不同
-ogmem onboard --mode plugin --agent my-agent --non-interactive \
-  --mcp-url https://memory.example.com:18091/mcp \
-  --ogmem-api-key-env OG_AUTH_API_KEY
-```
-
-结果写入 `./ogmem-client-config/<adapter>/`（可用 `--output-dir` 指定），附带插件安装、
-配置合并及验证说明。配置生成不代表接入已生效。MCP 提供工具调用；自动召回、写回等
-生命周期能力需要对应的原生适配器。详见[Agent 接入配置生成](docs/integrations/agents/plugin-config.md)。
-
-```
-OpenClaw Agent
-    ↓
-og-memory-context-engine（Node context-engine 插件）
-    ↓
-ContextEngine HTTP API（/prefetch、/compose、/after_turn、/prepare_compaction、/compact）
-    ↓
-ContextFS / SQL 存储 + 向量索引
-```
-
-插件支持 `remote` 模式连接已运行的 oG-Memory 服务，也支持 `local` 模式随 OpenClaw Gateway 启动 AGFS 和 ContextEngine。它会在 compose 前可选调用 prefetch，向 OpenClaw 返回分层上下文消息，在轮次结束调用 after_turn，并可通过两阶段 compact 协议接管最终压缩结果。
+[插件能力与生命周期矩阵](docs/integrations/agents/README_zh.md#2-agent-能力与生命周期矩阵) · [Agent 接入配置生成](docs/integrations/agents/plugin-config.md) · [Deep Agents 中间件](docs/integrations/apis/deepagents.md) · [Deep Agents 交互示例](examples/deepagents_memory.py) · [插件源码](plugins/)
 
 ---
 
 ## 实现状态
 
-**已覆盖的生命周期阶段：** ① message_received、② bootstrap + ingest + compose、④ afterTurn、⑤ prepare_compaction + compact，以及 ⑥ session_end + dispose 中的会话状态持久化部分。
-
 ### 基准测试结果（LoCoMo10）
 
-**LoCoMo 基准测试：1,540 道题准确率 92.21%（答对 1,420 道）**（LLM：DeepSeek-V4.1-Flash-1017，Embedding 模型：`BAAI/bge-m3`）。评测框架见 [`tests/e2e/`](tests/e2e/)。
+**LoCoMo 基准测试：1,540 道题准确率 90.39%（答对 1,392 道）**（LLM：`deepseek-v4.1-flash-1214`，Embedding 模型：`BGE-M3`）。评测框架见 [`tests/e2e/`](tests/e2e/)。
 
-### 已完成（Phase 0 + 1）
+### 已实现的能力
 
 | 组件 | 核心能力 |
 | ---- | -------- |
-| 核心模型与接口 | 全部数据类、Protocol 接口、枚举、URI 解析器 |
-| ContextFS / PostgreSQL 适配器 | SQLContextFS 原子 upsert、RLS 租户隔离、乐观锁 |
-| 抽取管线 | Fast、Eager、Lazy（ReAct）、YAML SchemaRegistry |
-| 写入链路 | ContextWriter、PolicyRouter、4 种合并策略、OutboxStore |
-| 分层检索 | IntentClassifier → SeedRetriever → HierarchicalSearcher → ResultRanker |
-| 异步索引 | OutboxWorker、RepairJob、L0/L1/L2 IndexRecord 构建器 |
-| 外部能力适配 | OpenAI/火山引擎 LLM、4 种嵌入器、InMemory/ChromaDB/pgvector |
-| Service 层 | MemoryWriteAPI、MemoryReadAPI、多租户隔离 |
+| 核心模型与接口 | 类型定义、URI 解析、请求身份与授权范围 |
+| ContextFS | SQL 或 AGFS 主存储，按后端提供版本检查与并发控制 |
+| 抽取管线 | Fast、Eager、Lazy、独立的确定性抽取引擎与 YAML SchemaRegistry |
+| 写入链路 | 分类写入、持久化回执、重试与恢复 |
+| 分层检索 | QueryPlanner、分层展开或直接 L2 检索，可选混合检索与决策模型 |
+| 异步索引 | Outbox 事件处理、索引更新与修复 |
+| 外部能力适配 | LLM、Embedding、独立决策模型及多种索引后端 |
+| Service 层 | MemoryWriteAPI、ReadAPI、多租户隔离 |
 | HTTP REST API | Flask 服务、认证/RBAC、会话管理 |
-| 会话管理 | SessionManager、TopicBuffer、RollingCompressor、SessionState 持久化、archive 合并 |
-| 上下文压缩 | 两阶段 compact、prepare token TTL、滚动压缩、after_turn 后台归档 |
-| 测试 | Contract + 单元 + 集成 + 端到端（100+ 测试文件） |
-
-**待覆盖：** ③ before_tool_call + tool_result_persist，以及 ⑥ session_end + dispose 的剩余运维强化（Phase 2/3）。
+| 会话管理 | SessionManager、SessionTopicBuffer、RollingCompressor、SessionCompressor、SessionState 持久化、ArchiveMerger |
+| 上下文压缩 | 两阶段 compact、`prepareToken` 有效期、滚动压缩、after_turn 后台归档 |
+| [工具结果治理](features/tool_result_externalization/README.md) | 按需外置大型结果并回查原文，依赖宿主支持 |
+| [经验与技能](docs/guides/skills-and-agent-memory.md) | 从已完结的执行轨迹学习工具经验、沉淀技能。两项分别启用，AGFS 技能沉淀要求单 worker |
+| [图谱与场景](docs/guides/graph-and-scenes.md) | SQL 文本关系图、异构记忆图、场景聚合与检索。文本关系图需要 SQL 主存储 |
+| [记忆维护](docs/architecture/dreaming.md) | 可选的 Dreaming 后台维护 |
+| [团队空间](docs/guides/spaces-and-rbac.md) | 成员、来源和权限管理。要求 SQL 元数据连接、角色控制和特权密钥 |
+| [代码与知识库](docs/guides/code-and-knowledge.md) | 在允许目录内同步、检索和编辑代码。外部文档管理依赖 RAGFlow、SQL 与角色控制 |
+| [多模态与 M3](docs/guides/multimodal-and-m3.md) | 文档、图片、音视频算子与视频流水线。部分视觉算子默认使用模拟后端 |
+| [工作台](docs/guides/workbench-and-memorybot.md) | Memory Viewer 查看记忆与任务。可选的 memoryBot 需要 SQL 连接和 AGFS 文件后端 |
+| [计费与配额](docs/guides/billing-credits.md) | 可选的 Memory Credits 账本、用量统计与配额管理 |
+| [迁移](docs/deployment/memory-migration.md) | 快照导出、预检、导入和恢复。在线迁移要求 ROOT，导入涉及维护窗口 |
+| [测试](docs/testing/README_zh.md) | 契约、单元、集成与端到端测试 |
 
 ### 文档
 
@@ -739,14 +662,10 @@ ContextFS / SQL 存储 + 向量索引
 | [特性能力总览](docs/features.md) | 全特性能力速览与配置参考 |
 | [docs/OGMEMORY\_ENV.md](docs/OGMEMORY_ENV.md) | YAML 与环境变量完整配置参考 |
 | [快速开始](docs/QUICKSTART_zh.md) | 本地安装、启动与跨会话验证 |
-| [客户端 Agent 对接指南](docs/integrations/README.md) | REST、Python、MCP 与 Agent 插件接入汇总 |
-| [Codex 对接](docs/integrations/agents/codex.md) | Codex 插件安装与全生命周期 Hooks 配置 |
-| [DeepSeek Harness 对接](docs/integrations/agents/deepseek-harness.md) | DSH 插件安装、配置与跨会话体验 |
-| [Hermes Agent 对接](docs/integrations/agents/hermes.md) | Hermes MemoryProvider 安装、配置与体验 |
+| [客户端 Agent 对接指南](docs/integrations/README_zh.md) | REST、Python、MCP 与 Agent 插件接入汇总 |
 | [部署指南](docs/deployment/deployment_operations_guide.md) | 生产环境部署 |
-| [OpenClaw + oGMemory Context Engine 单机部署](docs/deployment/openclaw_context_engine_quickstart_zh.md) | 拉取 `dev` 分支后的可验收部署教程 |
+| [OpenClaw + oGMemory Context Engine 单机部署](docs/deployment/openclaw_context_engine_quickstart_zh.md) | 单机部署与验证 |
 | [OpenClaw + oGMemory 双接入镜像部署](deploy/ogmem_opengauss_deploy.md) | 一键复用 Context Engine、独立配置 MCP 的验证教程 |
-| [OpenClaw 插件](plugins/openclaw/README.md) | 集成搭建 |
 | [基准测试](tests/e2e/) | LoCoMo 评测框架 |
 
 ---
@@ -782,7 +701,7 @@ ContextFS / SQL 存储 + 向量索引
 - [Cemri et al.](https://arxiv.org/abs/2503.13657) — Multi-Agent 协调失败分析
 
 ### 基础设施
-- oGMemory 使用基于 AGFS 的分层存储，为 Session 范围内的记忆资源提供持久化能力
+- oGMemory 支持通过 SQL 或 AGFS 持久化记忆与会话数据。
 - [AI Agent Memory Architectures](https://zylos.ai/research/2026-03-09-multi-agent-memory-architectures-shared-isolated-hierarchical) — Zylos Research, 2026
 
 ## SWE-bench 测试参考
@@ -791,4 +710,4 @@ ContextFS / SQL 存储 + 向量索引
 
 ## 许可证
 
-[Apache License 2.0](LICENSE)
+[木兰宽松许可证第 2 版](LICENSE)。当前 [Python 包元数据](pyproject.toml) 声明为 Apache-2.0，两处声明尚未统一。

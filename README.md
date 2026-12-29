@@ -1,392 +1,433 @@
-<div align="center">
+# oGMemory: A Context Lifecycle Engine for AI Agents
 
-### oGMemory: A Context Lifecycle Engine <br> for AI Agents
-
-Capture selected conversation and tool evidence, recall it across sessions, and manage what enters the model context.
-Memories use schema-defined types, layered representations, and a shared `ctx://` namespace.
+Throughout the agent loop, oGMemory manages what **enters** the context window, what **stays**, what gets **evicted**, and what the agent can **recall** later.
+User memory, agent memory, team memory, scene memory, and multimodal memory. Three levels of retrieval. One virtual filesystem.
+Use fewer tokens, keep relevant information in context, and carry knowledge across sessions.
 
 English | [中文](README_zh.md)
 
-Documentation: [docs/README.md](docs/README.md)
-</div>
+[Documentation](docs/README.md) · [Quick start](#quick-start) · [Client integrations](docs/integrations/README.md)
 
 ---
 
-## The Problem: Token Budget is the Bottleneck
+## The problem: Token budgets limit context
 
-Agents operate within a model context window and a configured prompt budget. The memory layer determines which earlier facts and task details to bring into a turn.
+Every AI agent works within a **context window and a token budget**. Each message, tool result, and retrieved document takes up space and adds to the cost of a model call.
 
-| Symptom | Root Cause | Missing Lifecycle Stage |
-| -------- | --------- | ----------------------- |
-| Agent forgets earlier conversation | Context window fills up, old content is evicted with no persistence | ④ **afterTurn** — no extraction + persist mechanism |
-| Same mistakes repeated across sessions | Lessons are not carried forward | ⑥ **session_end** and ② **bootstrap** — persist and reuse relevant context |
-| Unnecessary context consumes the prompt budget | Flat retrieval loads entire documents when an abstract would suffice | ② **assemble** — no L0/L1/L2 hierarchical retrieval |
-| Multi-agent coordination failures | Agents cannot see each other's working context | ④ **afterTurn** — no cross-session sharing + multi-tenant isolation |
-| Context bloat in long sessions | Earlier turns consume an increasing share of the prompt | ⑤ **compact** — summarize and archive eligible session history |
+| Symptom | Root cause | Missing lifecycle step |
+| ---- | ---- | ---- |
+| The agent forgets earlier messages | Old messages leave the window before the agent saves them | ④ **afterTurn** — extract and persist memories |
+| The agent repeats mistakes across sessions | Lessons from previous sessions never reach the next one | ⑥ **session_end** — archive the session, then ② **compose** — load prior context |
+| Simple queries consume too many tokens | Flat retrieval loads full documents when a summary would suffice | ② **compose** — retrieve at the right level of detail |
+| Agents cannot coordinate | Agents lack access to each other's working context | ④ **afterTurn** — share memories across sessions within tenant boundaries |
+| Context keeps growing in long sessions | The agent has no systematic way to compact history | ⑤ **compact** — extract incrementally and carry summaries forward |
 
-oGMemory provides persistent context across six common lifecycle boundaries. Native adapters use the boundaries their host exposes. HTTP, MCP, and Python integrations can call the corresponding operations directly.
-
----
-
-## Design Philosophy
-
-### Core Insight: Context Has a Lifecycle
-
-Agent context has a lifecycle from extraction and persistence to indexing, recall, compaction, and archival.
-
-```
-  Born          Structured       Stored           Indexed          Recalled        Compressed       Archived
-  (extracted    (categorized     (written         (embedded +      (vector         (summarized,     (session end,
-   from          by type,        atomically       projected        search,         deduplicated,    archived,
-   conversation) routed by       with ordering    to applicable    hierarchical    compressed)      checkpointed)
-                  policy)         guarantees)      index levels)    expansion)
-```
-
-Extraction processes eligible new messages. Persistence tracks completion separately from indexing. Retrieval applies owner scope and context budgets, and compaction prepares a smaller session context for the next model call.
-
-### The Six Interception Points
-
-A native agent can use different lifecycle hooks to read, write, or transform context.
-
-```
-  ┌──────────────────────────────────────────────────────────────────────┐
-  │                         Agent Loop (infinite)                         │
-  │                                                                       │
-  │   ┌─────┐     ┌──────────┐     ┌──────────┐     ┌─────────┐         │
-  │   │ ①   │     │    ②     │     │    ③     │     │   ④     │         │
-  │   │ MSG │────▶│ REASON   │────▶│ TOOL     │────▶│ TURN    │         │
-  │   │ IN  │     │ PREP     │     │ CALL     │     │ END     │         │
-  │   └──┬──┘     └──────────┘     └──────────┘     └────┬────┘         │
-  │      ▲                                              │               │
-  │      │         ┌──────────┐         ┌─────────┐     │               │
-  │      │         │    ⑤     │         │   ⑥     │     │               │
-  │      └─────────│ COMPRESS │◀────────│ SHUTDOWN │◀────┘               │
-  │                └──────────┘         └─────────┘                      │
-  │                                                                       │
-  └──────────────────────────────────────────────────────────────────────┘
-```
-
-Native integrations map the host's available hooks to these operations. Retrieval and compaction can add work before a model call. Projection can run in the background, and callers can wait for it when fresh recall is required.
-
-### Not All Context Is Equal
-
-The following schema-defined categories illustrate how write policies follow the shape of the information.
-
-| Type | Why this lifecycle? | Write Policy |
-| ---- | ------------------- | ------------ |
-| **Profile** | User state changes — "I live in London" may become "I moved to Tokyo" | **Merge** — new overwrites old on conflict |
-| **Preference** | Preferences accumulate per topic but each topic has one current view | **Aggregate by routing key** — merge within topic |
-| **Entity** | Entities accumulate facts, but "Project Alpha" is still "Project Alpha" | **Aggregate by routing key** — merge within entity |
-| **Event** | History is immutable — "completed migration on March 15" never changes | **Append only** — never overwrite |
-| **Case** | Problem-solving traces are historical records | **Append only** — never overwrite |
-| **Pattern** | Patterns emerge from repeated observations and evolve over time | **Aggregate by routing key** — refine over time |
-| **Skill** | Reusable procedures can evolve with new experience | **Upsert** — keep a reusable skill or tool record current |
-
-These are the core policy examples. Agent-owned tool and experience memory, skill packages, and optional scenario memory have their own update and access rules.
+These are infrastructure problems. oGMemory supplies the missing context management layer.
 
 ---
 
-## Key Architectural Decisions
+## Design philosophy
 
-### Why YAML-driven schemas?
+### Core insight: Context has a lifecycle
 
-**The problem:** Hardcoding extraction schemas in Python means every new context type requires code changes, testing, and deployment.
-
-**The solution:** YAML schemas declare extraction fields, URI layout, owner scope, and operation mode. SchemaRegistry, PolicyRouter, and URIResolver consume these definitions. A new category can reuse an existing policy. A new write behavior can also require a policy or API change.
-
-**What breaks without it:** Extraction, routing, and URI rules would have to repeat category definitions in separate components.
-
-### Why the Outbox pattern for async indexing?
-
-**The problem:** Embedding and upserting into a search index can take longer than publishing the canonical record, and the index can be temporarily unavailable.
-
-**The solution:** The write path records index work in an outbox backed by the selected storage. Workers claim events, update projections, and retry recoverable failures. The caller can wait for the required completion level.
-
-**What breaks without it:** A service must otherwise coordinate canonical persistence and index publication in the request path. A durable outbox lets workers resume incomplete indexing after transient failures.
-
-### Why L0/L1/L2 three-level retrieval?
-
-**The problem:** A long record can contain several topics. A short query such as "what does Alice do?" may match a focused abstract more closely than the full record containing many unrelated details.
-
-**The solution:** L0 abstracts, L1 overviews, and L2 content offer different reading depths. Ordinary memory nodes emit an L0 index record and an L2 record when content is present. Directory summaries and typed agent memory can also emit L1. Hierarchical retrieval uses eligible L0/L1 matches to expand to L2 evidence.
+A basic vector RAG pipeline typically embeds the query, searches a vector store, and returns matches. **Context in an agent system has a full lifecycle**, much like data in a database.
 
 ```
-  ┌─────────────┐    ┌─────────────┐    ┌──────────────┐
-  │  L0 Abstract │    │  L1 Overview │    │  L2 Content   │
-  │  Brief summary │    │  Overview │    │  Full material │
-  │  Focused     │    │  Balanced    │    │  Comprehensive│
-  │  embedding   │    │  signal      │    │  but diffuse  │
-  │  → signpost  │    │  → decision  │    │  → full detail│
-  └──────┬───────┘    └──────┬───────┘    └──────┬────────┘
-         │                   │                    │
-         ▼                   ▼                    ▼
-    .abstract.md        .overview.md          content.md
+  Extract      Structure     Store          Index         Recall         Compact       Archive
+  from chat →  classify   →  write       →  embed      →  search      →  summarize →  save history
+               and route     atomically     L0/L1/L2      expand and     and remove    and snapshot
+                             in order       records       fit budget     duplicates    session state
 ```
 
-**Recall benefit:** Summary matches can lead to relevant full records even when the initial search ranks the full content lower. Direct L2 search is also available when hierarchy expansion is disabled.
+Each stage has its own constraints. Extraction needs to be incremental, writes atomic, and indexing asynchronous. Retrieval must respect the token budget, and compaction must preserve important information. oGMemory handles all of these stages together.
 
-### Why a filesystem abstraction?
+### Six interception points
 
-**The problem:** Context operations — create, read, update, link, delete — need to be composable, atomic, and multi-tenant-safe. Building each as a bespoke API means reimplementing concurrency, permissions, and consistency for every operation.
+The agent loop has distinct execution stages. The key design choice is to **intercept the loop at stage boundaries**, outside model inference.
 
-**The solution:** ContextFS provides a common `ctx://` interface over SQL and AGFS. Storage and retrieval use the request's account and authorized owner spaces to scope access.
+```
+  ┌─────────────────────────────────────────────────────────────────────┐
+  │  ① Message arrives ──▶ ② Prepare context ◀──▶ ③ Invoke tools        │
+  │          ▲                      │                                   │
+  │          │                      │ Response complete                 │
+  │          │                      ▼                                   │
+  │          │ Next turn       ④ End turn ── Session ends ──▶ ⑥ Close   │
+  │          └──────────────────────┘                                   │
+  │                                                                     │
+  │  ⑤ Compact context as needed when the window approaches its limit.  │
+  └─────────────────────────────────────────────────────────────────────┘
+```
 
-**What breaks without it:** Each feature would need to implement its own storage access, scope checks, and update conventions.
+See the [agent integration guide](docs/integrations/agents/README.md) for the stages each client supports.
 
-| Filesystem Concept | Context Equivalent | Benefit |
-| ------------------ | ------------------ | ------- |
-| `open(path)` | Load context by URI | Uniform access to any context type |
-| `read(fd, offset, len)` | Read L0 / L1 / L2 at chosen depth | Pay only for the tokens you need |
-| `write(fd, data)` | Persist new context | Publication and version checks appropriate to the storage backend |
-| `link(src, dst)` | Relate context records | Relation metadata and optional SQL graph traversal |
-| `unlink(path)` | Request deletion or archival | Apply memory lifecycle and visibility rules |
-| `gc()` | Maintenance and repair | Reconcile incomplete background work |
-| Permissions (chmod) | Tenant and owner scope | Storage and retrieval check access |
+| Stage | When | What happens |
+| ---- | ---- | ---- |
+| ① Message arrival | Before inference | Identify intent and prefetch candidate context |
+| ② Inference preparation | While assembling the context window | Load initial context, track the topic, allocate tokens, load content by level, and remove duplicates |
+| ③ Tool use | Before and after execution | Recall prior tool experience, capture traces, filter output, and store large results externally |
+| ④ End of turn | After the agent completes a turn | Buffer messages, extract memories incrementally, build relations, resolve conflicts, and index asynchronously |
+| ⑤ Compaction | As the window fills | Extract pending memories, carry summaries forward, merge archives, and evaluate compression quality |
+| ⑥ Session close | When the session ends | Extract remaining memories, archive the session, snapshot state, and release resources |
 
-### Why optimistic locking for concurrent writes?
+### Not all context is equal
 
-**The problem:** Profile nodes are written by every session a user has. Two sessions can extract conflicting profile updates simultaneously.
+The meaning of a memory determines how it should change over time. An append-only store makes it hard to keep a current profile. Overwriting every record destroys history. The ten examples below illustrate the difference.
 
-**The solution:** Updates can check the expected node version. A conflicting update can retry with fresh state or report a conflict. SQL also uses guarded updates and locks where the operation requires them.
+#### User memory
 
-**What breaks without it:** Concurrent writers can overwrite each other's changes. Version checks detect a stale update before publication.
+| Type | Why it changes | Write policy | URI pattern |
+| ---- | ---- | ---- | ---- |
+| **Profile** | A user may move from Beijing to Tokyo | Merge explicit changes into the profile and preserve dated history | `.../memories/profile` |
+| **Preference** | A user can have different preferences for different topics | Merge by subject and topic | `.../memories/preferences/{slug}` |
+| **Entity** | Project Alpha remains the same project as facts accumulate | Merge by entity identity | `.../memories/entities/{slug}` |
+| **Event** | Separate events need separate records, but a date may need correction | Append by default. Correct a verified match when evidence supports the change | `.../memories/events/{event_id}` |
+| **Pattern** | Repeated observations reveal patterns that evolve over time | Merge by topic within the same scope | `.../memories/patterns/{slug}` |
+| **Fact** | Each atomic fact needs traceable evidence | Verify sources during deterministic extraction and deduplicate by fact ID | `.../memories/facts/det_{fact_id}` |
+
+#### Agent memory
+
+| Type | Why it changes | Write policy | URI pattern |
+| ---- | ---- | ---- | ---- |
+| **Case** | New evidence can clarify how an agent solved a problem | Append by default. Correct a verified match when evidence supports the change | `.../memories/cases/{case_id}` |
+| **Tool** | Repeated use reveals constraints and failure modes | Merge knowledge by tool and version the supporting trace evidence | `.../memories/tools/{routing_key}` (tool memory)<br>`.../memories/tool_units/{routing_key}` (trace evidence) |
+| **Experience** | Traces from different tasks can confirm or revise a lesson | Merge by topic and track revisions as evidence accumulates or entries are corrected or withdrawn | `.../memories/experiences/{routing_key}` |
+| **Skill** | Reusable procedures improve with practice | Create once and merge subsequent updates | `.../skills/{routing_key}` |
+
+---
+
+## Key architectural decisions
+
+### Why use YAML schemas?
+
+**Problem.** Hard-coding extraction schemas in Python can spread changes for each new type across the extraction pipeline, policy router, and URI resolver.
+
+**Design.** YAML schemas declare context types. At startup, `SchemaRegistry` loads the definitions. `PolicyRouter` and `URIResolver` use the registered schemas to select write policies and construct URIs.
+
+**Trade-off.** Adding a type such as Decision or Handoff across three modules increases regression risk. A type that reuses existing extraction logic, write policies, and URI rules can be added through YAML configuration.
+
+### Why use the Outbox pattern for asynchronous indexing?
+
+**Problem.** Generating embeddings and updating a vector index take time. Doing both synchronously in `afterTurn` delays the agent's response.
+
+**Design.** The write path registers an `OutboxEvent`. A background worker consumes the event, generates embeddings, and upserts index records. It retries recoverable errors with exponential backoff and moves exhausted events to a dead-letter queue. SQL backends that support batch claiming can use `FOR UPDATE SKIP LOCKED` to let multiple processes claim work concurrently.
+
+**Trade-off.** Synchronous indexing makes the agent wait for writes to finish. Skipping indexing entirely would leave later queries without semantic search.
+
+### Why use three retrieval levels?
+
+**Problem.** The longer a document, the more concepts its embedding must represent. Consider the query “What does Alice do for work?” In a 5,000-token document about Go, Kubernetes, PostgreSQL, and migration strategies, “backend engineer” is one detail among dozens. A short L0 abstract such as “Alice is a backend engineer” gives the query a much stronger signal.
+
+**Design.** oGMemory can index context at three levels of detail. In this example, the L0 abstract (~100 tokens) identifies the topic, the L1 overview (~500 tokens) helps judge relevance, and the L2 body (~5,000 tokens) preserves the details. With hierarchical expansion enabled, a vector search can cover all three levels. The searcher uses L0 and L1 hits as **entry points** and recursively visits their children. Score propagation (`final = α·child + (1-α)·parent`) can boost a marginal L2 match under a strongly matching parent.
+
+```
+  ┌─────────────────┐    ┌─────────────────┐    ┌─────────────────┐
+  │   L0 abstract   │    │   L1 overview   │    │   L2 full text  │
+  │   ~100 tokens   │    │   ~500 tokens   │    │  ~5,000 tokens  │
+  │  Identify topic │    │ Judge relevance │    │  Read details   │
+  └────────┬────────┘    └────────┬────────┘    └────────┬────────┘
+           ▼                      ▼                      ▼
+      .abstract.md           .overview.md             content.md
+```
+
+**Recall benefit.** A flat L2 search can miss relevant passages whose scores fall below the threshold. Expanding a strong L0 or L1 match can recover them.
+
+### Why use a filesystem abstraction?
+
+**Problem.** Context operations need atomic writes, concurrency control, access isolation, and garbage collection.
+
+**Design.** A `ctx://` URI identifies each node. `ContextFS` gives SQL and AGFS a common interface for reading, writing, moving, archiving, and listing nodes. Tenant and owner-space checks restrict access.
+
+**Trade-off.** A shared filesystem abstraction lets the system reuse the same operations across backends instead of implementing atomic writes, locking, and access checks separately for every feature.
+
+### Why use optimistic locking for concurrent writes?
+
+**Problem.** Multiple sessions for the same user can update the same profile concurrently.
+
+**Design.** Read the current version and write only if it still matches. Version checks need no separate coordination service. On conflict, the writer can read again and retry or report the conflict to the caller. SQL backends also use conditional updates and locks where needed.
+
+**Trade-off.** A distributed lock service such as etcd or ZooKeeper adds operational overhead. Unchecked writes risk overwriting another session's changes.
 
 ### Memory extraction modes
 
-The server defaults to `fast`. One LLM call per extraction batch can produce new cards, updates to previously read cards, and a session summary. The server validates the operations and checks the versions of existing cards before writing.
+When `memory.extraction.mode` is unset, the server defaults to `fast`. Enabling source occurrence reconciliation, dual-pass extraction, node processing, or directory summaries changes that default to `eager`.
 
-Set `memory.extraction.mode` to `eager` for native extraction with prefetched memory or `lazy` for a bounded ReAct loop. Explicit mode settings continue to apply. The deterministic extraction engine takes precedence over these LLM modes. [Configuration reference](docs/OGMEMORY_ENV.md#记忆与压缩)
+In `fast` mode, one model call can produce new memory cards, updates to previously read cards, and a session summary. If the extraction tools are split into batches, each batch gets a separate call. The server validates the operations and checks existing card versions before writing.
+
+Set `memory.extraction.mode` to `eager` to prefetch existing memories before extraction, or to `lazy` to read and extract memories in a bounded ReAct loop. An explicit setting overrides the default. The deterministic extraction engine takes precedence over these LLM modes. See the [configuration reference](docs/OGMEMORY_ENV_en.md#memory--compression-memory).
 
 ```
-  Lazy mode, iteration 1:  read(profile_uri) → "Alice, backend engineer, London"
-                 → Nothing new to extract. Skip.
+  Lazy iteration 1   read(profile_uri) → "Alice, backend engineer, London"
+                     → No new information. Skip.
 
-  Lazy mode, iteration 2:  read(entities/go) → "Go expert, prefers error handling pattern X"
-                 → New: "Alice now also uses Rust for side projects"
-                 → extract_entity(routing_key="rust", ...)
+  Lazy iteration 2   read(entities/go) → "Go expert, prefers error-handling pattern X"
+                     → New information: "Alice now uses Rust for side projects."
+                     → extract_entity(routing_key="rust", ...)
 ```
 
 ---
+
 
 ## Architecture
 
-### Overall Architecture
+### Overall architecture
 
 ```
-  Native agent hooks / HTTP REST / MCP / Python API
-                          │
-                MemoryService + sessions
-                   /                 \
-      Write API + PolicyRouter      Read API + QueryPlanner
-      Extraction + ContextWriter    Retrieval + ContextReader
-                   \                 /
-      ContextFS: SQL (openGauss / PostgreSQL) or AGFS
-                          │
-               Durable outbox and index workers
-                          │
-           Vector index + optional native BM25 and graph projections
+            Native agent plugins / HTTP REST / MCP / Python API
+                                     ▼
+  ┌─────────────────────────────────────────────────────────────────────┐
+  │                            MemoryService                            │
+  │          Identity and access · Sessions · Context assembly          │
+  └─────────────────────────────────────────────────────────────────────┘
+                  ┌──────────────────┴──────────────────┐
+                  ▼                                     ▼
+  ┌───────────────────────────────┐     ┌───────────────────────────────┐
+  │          Write path           │     │           Read path           │
+  │Conversation and trace learning│     │    Plan → retrieve → rank     │
+  └───────────────────────────────┘     └───────────────────────────────┘
+                  └──────────────────┬──────────────────┘
+                                     ▼
+  ┌─────────────────────────────────────────────────────────────────────┐
+  │       ContextFS · Content, summaries, relations and metadata        │
+  │                    Primary storage · SQL / AGFS                     │
+  └─────────────────────────────────────────────────────────────────────┘
+
+  ┌─────────────────────────────────────────────────────────────────────┐
+  │    Sessions · SessionManager / SessionTopicBuffer / SessionState    │
+  │               Rolling compression · RollingCompressor               │
+  │            Archiving · SessionCompressor / ArchiveMerger            │
+  │                Asynchronous indexing · OutboxWorker                 │
+  └─────────────────────────────────────────────────────────────────────┘
 ```
 
-**Local onboarding:** The wizard defaults to openGauss for SQL storage and vector search.
-**Deployment:** SQL and AGFS are storage options. The vector backend can be openGauss,
-PostgreSQL with pgvector, Chroma, Milvus, or an in-memory index for development.
+Flask serves the REST API. Python applications can call `MemoryService` directly or use `MemoryWriteAPI` and `ReadAPI` independently.
 
-### Write Path: Conversation to Persistent Memory
+The local setup wizard defaults to openGauss for both memory storage and vector indexing. Primary storage can use SQL (openGauss, PostgreSQL, or MySQL) or AGFS. Vector indexes can use openGauss, PostgreSQL with pgvector, Chroma, Milvus, or an in-memory index. MySQL requires a separate vector backend.
 
-```
-  Completed turn or explicit memory write
-                      │
-          Buffer and extract eligible messages
-              (fast, eager, or lazy)
-                      │
-              Typed memory candidates
-                      │
-      Route by schema (merge, aggregate, append, skill/tool)
-                      │
-       Publish records to SQL or AGFS and record outbox work
-                      │
-      Worker projects applicable vector and optional lexical records
-```
+### Write path
 
-Write acknowledgments can describe buffered, completed, or pending work.
-Use a stable request ID to look up the receipt or retry the write, and wait for
-indexing when the next operation needs to retrieve the memory.
-
-### Read Path: Query to Assembled Context
+`MemoryWriteAPI` extracts memories from conversations. With trace learning enabled, oGMemory also learns from tool calls.
 
 ```
-  Query or prompt
-        │
-        ▼
-  Plan the query and apply the caller's memory scope
-        │
-        ▼
-  Search vectors and, if configured, fuse openGauss BM25 matches
-        ├── L0 / L1 summary hits → hierarchical expansion
-        └── L2 content hits → direct candidates
-        │
-        ▼
-  Rank and deduplicate by memory identity
-        │
-        ▼
-  Read authorized records and assemble context within the configured budget
+  ┌───────────────────────────────┐     ┌───────────────────────────────┐
+  │         Conversation          │     │  Execution traces (optional)  │
+  │ Buffer messages after a turn  │     │  Log tool calls and results   │
+  │  Wait for threshold or force  │     │     Read committed traces     │
+  │Extract new memories or updates│     │ Learn tool and task patterns  │
+  └───────────────────────────────┘     └───────────────────────────────┘
+                  └──────────────────┬──────────────────┘
+                                     ▼
+  ┌─────────────────────────────────────────────────────────────────────┐
+  │                           CandidateMemory                           │
+  │    ContextWriter matches existing records and calls PolicyRouter    │
+  │               when it needs to select a write policy.               │
+  └─────────────────────────────────────────────────────────────────────┘
+                                     ▼
+  ┌─────────────────────────────────────────────────────────────────────┐
+  │  Check versions and conditions → persist via ContextFS → log event  │
+  └─────────────────────────────────────────────────────────────────────┘
+                                     ▼
+  ┌─────────────────────────────────────────────────────────────────────┐
+  │   OutboxWorker updates the configured vector and lexical indexes    │
+  └─────────────────────────────────────────────────────────────────────┘
 ```
 
-With hierarchy enabled, an initial mixed-level search can lead from summary matches to
-full content. Optional BM25 combines lexical and vector ranks with weighted reciprocal
-rank fusion. Relationship graph and scenario retrieval can add scoped evidence when enabled.
+Conversation extraction and trace learning use different write policies. For example, oGMemory merges profile updates, appends events by default, and can revise tool knowledge in light of new execution results. Enable skill distillation to turn traces into reusable skills.
 
-Hierarchical expansion is enabled by default. To search only L2 content,
-set `retrieval.expand_hierarchy: false` in the service YAML, or
-`OGMEM_RETRIEVAL_EXPAND_HIERARCHY=false` when the YAML field is omitted.
-The setting applies to the whole service instance and requires restarting
-every worker. When disabled, retrieval searches L2 directly and skips roots,
-hierarchical expansion, and child searches, including empty-result fallbacks.
-Existing ranking, top-k limits, access scope, optional content filling, and
-public URI/read behavior still apply. This removes expansion work but can
-lose results discovered through L0/L1 summaries; measure recall on your
-workload. See [retrieval configuration](config/README.md#hierarchical-retrieval-expansion)
-for precedence and accepted values.
+### Read path
 
-**Namespace isolation:** Retrieval filters by account and authorized owner spaces. Query filters can narrow the visible scope, and canonical record reads enforce access checks.
+`ReadAPI` retrieves memories and `MemoryService` assembles context within the token budget. The diagram shows the vector search path.
+
+```
+  ┌─────────────────────────────────────────────────────────────────────┐
+  │     Query → QueryPlanner selects queries and limits their scope     │
+  └─────────────────────────────────────────────────────────────────────┘
+                                     ▼
+  ┌─────────────────────────────────────────────────────────────────────┐
+  │             Vector search with optional lexical search              │
+  └─────────────────────────────────────────────────────────────────────┘
+                  ┌──────────────────┴──────────────────┐
+                  ▼                                     ▼
+  ┌───────────────────────────────┐     ┌───────────────────────────────┐
+  │   Hierarchical expansion on   │     │  Hierarchical expansion off   │
+  │ Expand recursively from L0/L1 │     │   Skip directory expansion    │
+  │ Propagate scores and merge L2 │     │  Search L2 content directly   │
+  └───────────────────────────────┘     └───────────────────────────────┘
+                  └──────────────────┬──────────────────┘
+                                     ▼
+  ┌─────────────────────────────────────────────────────────────────────┐
+  │       Optionally add related memories from graphs and scenes        │
+  │   Merge, rank, deduplicate and read with the caller's permissions   │
+  └─────────────────────────────────────────────────────────────────────┘
+                                     ▼
+  ┌─────────────────────────────────────────────────────────────────────┐
+  │     Optional decision model for reranking and passage selection     │
+  │     Fit profile, session state and evidence into budget → agent     │
+  └─────────────────────────────────────────────────────────────────────┘
+```
+
+In hierarchical search, L0 and L1 matches provide entry points for directory expansion. Direct L2 matches also participate in ranking. Each child inherits part of its parent's score according to `final = α·child + (1-α)·parent`.
+
+Vector search can run alongside native openGauss BM25 or SQLite FTS. AGFS also supports `retrieval.mode: vector_free`. This mode requires team spaces, code search, scene memory, and skill distillation to be disabled.
+
+**Evidence selection** — A [decision model](docs/integrations/backends/decision-models.md) can select extraction tools, rerank candidates, and choose passages from the source text. Enable each feature separately. Passage selection requires a model that supports the selection protocol. Selected passages still count against the final context budget.
+
+**Namespace isolation** — The service determines which memories the caller can read based on the account, user, agent, and sharing grants. See [Team spaces and permissions](docs/features_en.md#memory-sharing--access-control).
+
+### ContextFS virtual filesystem
+
+ContextFS organizes context under `ctx://` URIs. SQL and AGFS expose the same operations for reading and writing nodes, traversing directories, moving nodes, and archiving data. The service checks the caller's tenant and space membership to limit reads and writes.
+
+L0 holds the abstract, L1 the overview, and L2 the full content. On AGFS, `RepairJob` can scan for and repair inconsistent nodes. You can also configure [CacheFS](docs/integrations/backends/cachefs-redis_en.md) to cache file and directory reads in Redis or another supported backend.
 
 ---
 
-## The Agent Context Lifecycle
+## Data flow: End-to-end walkthrough
 
-These six boundaries show where an agent can use oGMemory. Lifecycle coverage depends on the host and adapter.
-
-| Stage | When | What happens | Key invariant |
-| ----- | ---- | ------------ | ------------- |
-| ① message_received | Before inference | Optionally prefetch scoped candidates | Use the session and authorized memory scope |
-| ② bootstrap + ingest + compose | Before prompt assembly | Load startup context and assemble relevant facts and skills | Apply the configured context budget |
-| ③ before_tool_call + after_tool_call | Around tool execution | Capture tool traces and apply supported host hooks | Tool behavior depends on the integration and enabled features |
-| ④ afterTurn | After the agent responds | Buffer messages and extract when eligible or explicitly requested | Track write completion separately from index visibility |
-| ⑤ prepare_compaction + compact | When context needs compaction | Prepare extraction and compact session context | A prepare token is single use when the host uses both stages |
-| ⑥ session_end + dispose | Session closes | Finalize traces and persist or dispose of available session state | Preserve eligible records for later recall |
-
-Later sessions can retrieve eligible memories after persistence and indexing. The client can use the same authorized memory scope across sessions.
-
----
-
-## Data Flow: End-to-End Walkthrough
+How does a fact from one conversation reach the next? Follow Alice's occupation across two sessions for the same user.
 
 ```
-  Session 1 — Write Path: "I'm Alice, a backend engineer based in London"
-  ────────────────────────────────────────────────────────────────────────
-    User Message → Stage ④ afterTurn with forceExtract for this short example
-        → Incremental Extraction (name, role, location)
-        → CandidateMemory(category="profile")
-        → PolicyRouter → ProfilePolicy (merge)
-        → ContextWriter publishes to the configured storage backend
-        → OutboxEvent → worker projects the applicable index levels
+  Session 1: "My name is Alice. I am a backend engineer and live in London."
+  ──────────────────────────────────────────────────────────────────────────
 
-  Session 2 — Read Path: "What does Alice do for a living?"
-  ────────────────────────────────────────────────────────────────────────
-    User Message → Stage ① message_received (optional prefetch)
-        → Stage ② compose runs scoped recall and finds the profile
-        → Load the relevant record within the context budget
-        → Provide "Alice is a backend engineer" as context to the agent
+    User message ──▶ ④ afterTurn → /api/v1/after_turn
+                              │
+                              ▼
+                    Buffer until the threshold is met or extraction is forced
+                    LLM extracts the name, occupation and location
+                              │
+                              ▼
+                    CandidateMemory(category="profile")
+                              │
+                              ▼
+                    ContextWriter → PolicyRouter → ProfilePolicy
+                    Create a profile or check the version and merge updates
+                              │
+                              ▼
+                    ContextWriter → ContextFS
+                    SQL  ── Write the node and Outbox event in one transaction
+                    AGFS ── Write node files in order
+                            ① content.md
+                            ② .relations.json
+                            ③ .abstract.md + .overview.md
+                            ④ .meta.json (status=ACTIVE) ← commit point
+                              │
+                              ▼
+                    OutboxEvent → OutboxWorker updates indexes asynchronously
+                              │
+                              ▼
+                    build_index_records (profile vector index)
+                    L0: abstract → embed → upsert
+                    L2: full content → embed → upsert (if present)
+
+
+  Session 2: "What does Alice do for work?"
+  ──────────────────────────────────────────────────────────────────────────
+
+    User message ──▶ ② assemble (OpenClaw)
+                              │
+                              ▼
+                    Prefetch candidate memories if enabled
+                    Call /api/v1/compose
+                              │
+                              ▼
+                    Plan the budget → allocate tokens
+                    Load the user profile
+                    QueryPlanner identifies intent → retrieve relevant memories
+                    Hierarchical search can expand L0 hits to L2 content
+                    Rank by relevance → deduplicate → assemble context
+                    → Inject "Alice is a backend engineer."
+                              │
+                              ▼
+                    Agent replies: "Alice is a backend engineer."
 ```
 
-Check write completion and index visibility before testing recall in another session. Model, embedding, and storage configuration all affect latency.
+---
+
+## How oGMemory compares
+
+The basic vector RAG example below uses document chunking, vector search, and prompt assembly. Mem0's open-source edition (OSS) and hosted service (Platform) differ in how they retrieve and write memories.
+
+| Dimension | oGMemory | Basic vector RAG | Mem0 |
+| ---- | ---- | ---- | ---- |
+| **Lifecycle** | Extraction, structuring, storage, indexing, recall, compression, archiving | Ingestion, retrieval, generation | Memory extraction, storage, retrieval, management |
+| **Write policy** | Merge, append, or version updates by memory type | Chunk and index documents | Extract and deduplicate facts from conversations |
+| **Retrieval** | Recursive L0/L1/L2 expansion and score propagation | Top-K chunks by vector similarity | Multiple signals for recall, with graph memory on Platform |
+| **Context types** | Profiles, preferences, events, tool knowledge, skills, and more | Chunks and metadata | Facts scoped to a user, agent, or session |
+| **Tenant isolation** | Tenant and space checks, RBAC, and explicit sharing | Application and storage controls | Identity and metadata filters, with boundaries set by deployment and authorization |
+| **Concurrent writes** | Version checks, conditional updates, and backend locks | Backend-dependent | Depends on version and storage implementation |
+| **Asynchronous indexing** | Outbox with exponential backoff and dead-letter handling | Depends on indexing pipeline | Platform processes `add` asynchronously by default |
+| **Context assembly** | Load profiles and memories within budget, deduplicate, and select evidence | Combine retrieved chunks with the question | Return relevant memories for the application to assemble |
+| **Agent learning** | Learn tool usage, task strategies, and reusable skills from traces | Application extensions | Store and retrieve memories per agent |
+
+**Key difference** — oGMemory manages context throughout its lifecycle. It extracts memories from conversations, recalls them on demand, and carries reusable experience into later sessions.
+
+For Mem0 edition differences, see [How it works](https://docs.mem0.ai/core-concepts/how-it-works) and the [migration guide](https://docs.mem0.ai/migration/oss-v2-to-v3). See also [References](#references).
 
 ---
 
-## How It Differs
+## oGMemory evaluation results
 
-This table compares oGMemory's lifecycle integration with a basic vector search
-workflow and the documented [Mem0 Platform quickstart](https://docs.mem0.ai/platform/quickstart).
+In the LoCoMo long-term memory benchmark on openEuler 24.03 LTS SP5, OpenClaw with oGMemory answered 143 more questions correctly than OpenClaw with its built-in MemoryCore. **Accuracy rose from 81.10% to 90.39%**, and token usage during question answering fell by 81.82%.
 
-| Dimension | oGMemory lifecycle integration | Basic vector-search workflow | Mem0 Platform quickstart |
-| --- | --- | --- | --- |
-| **Lifecycle coverage** | Write, index, recall, compact, and archive through the service lifecycle | Query and return indexed records | Add and search memories |
-| **Write policies** | Schema-driven merge, aggregate, append, and skill/tool policies | The application decides how to write or update records | The client adds messages and can use separate update and delete APIs |
-| **Retrieval granularity** | Scoped L0/L1 expansion to L2, direct L2, and optional lexical or graph retrieval | Commonly returns the top matching chunks | Search returns matching memory records, with metadata filters available |
-| **Context types** | Typed memories and skills with category-specific handling | The application defines document and metadata types | Search results include memory text and associated metadata |
-| **Multi-tenant isolation** | Account and authorized owner scope in retrieval and canonical reads | Depends on the application's identity and filter configuration | The example adds and searches within a user ID |
-| **Concurrent writes** | Version checks and backend-specific updates | Depends on the application's storage policy | Outside the quickstart's scope |
-| **Atomicity** | Backend-specific record publication and durable outbox work | Depends on how canonical writes and index updates are coordinated | Outside the quickstart's scope |
-| **Compression** | Prepare and compact session context with supported hooks | The application implements session compaction if needed | Outside the quickstart's scope |
+Including cache reads, total token usage during question answering fell from 285,394,226 to 51,874,149. Average usage per question fell from 185,321 to 33,685 tokens.
 
-oGMemory exposes both direct memory APIs and agent lifecycle hooks. Choose the integration points that the client supports.
+The test used OpenClaw `2026.6.9` and oGMemory `64dd0bbe`. Both setups used the same dataset and models but differed in executors, prompt paths, memory access, and tool permissions. The results compare the two complete setups. Token counts cover question answering only and exclude history injection, memory-side model calls, grading, and embedding.
+
+See section 4.3.1 and appendix 6.1 of the [oGMemory feature test report in openEuler QA PR !1611](https://gitcode.com/openeuler/QA/pull/1611).
 
 ---
 
-## oGMemory Evaluation Results
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/tau2-benchmark-dark.svg">
-  <img alt="tau2-bench task success: Retail 72.50% without memory vs 81.56% with oGMemory; Airline 65.00% vs 70.63%." src="docs/images/tau2-benchmark-light.svg">
-</picture>
-
-This paired OpenClaw CE evaluation measured weighted task success of 70.00% without memory and 77.92% with oGMemory across 480 rollouts per arm. See the [tau2-bench report and runtime manifest](docs/benchmarks/tau2-bench/README.md).
-
----
-
-## Quick Start
+## Quick start
 
 ### Prerequisites
 
 - **Python 3.11+**
-- An existing [openGauss](docs/OGMEMORY_ENV_en.md#opengauss-700-version-matrix--empty-db-acceptance) database for the default local setup
-- **PostgreSQL** with [pgvector](https://github.com/pgvector/pgvector) extension (for PostgreSQL mode)
-- **LLM and embedding endpoints** with credentials and a matching embedding dimension
-- **Docker** (optional, for containerized deployment)
+- **Database** — The local wizard defaults to a running openGauss instance. You can also use PostgreSQL with [pgvector](https://github.com/pgvector/pgvector).
+- **Model services** — The vector search examples require LLM and embedding endpoints and credentials. Match the configured vector dimension to the embedding model's output.
+- **Docker** (optional for container deployments)
 
-### Install
+### Installation
 
 ```bash
-git clone https://gitcode.com/opengauss/oGMemory.git
-cd oGMemory
+git clone --branch master https://gitcode.com/opengauss/oGMemory.git && cd oGMemory
 python3 -m venv .venv && source .venv/bin/activate
+python -m pip install -e .
 ```
 
-<details>
-<summary><strong>Option A: Local OpenGauss mode (default)</strong></summary>
+#### Option A: Local openGauss (default)
 
 ```bash
-python -m pip install -e .
-# Local onboarding defaults to openGauss for SQL storage and vector search.
 ogmem onboard --mode local
+# Run only if you skipped startup in the wizard
+ogmem start local -d
 ogmem status
 ```
 
-Start openGauss separately before onboarding. On first setup, the wizard checks
-database connectivity and can enable hybrid retrieval when the openGauss
-vector database supports native BM25 and the role can create schema objects.
-The wizard offers to start the service. If you defer startup, run
-`ogmem start local -d` later. Use `ogmem start local -d --config /path/to/ogmem.yaml`
-for a custom configuration and `ogmem stop local` to stop the managed service.
-For an AGFS setup with Chroma, install `.[chroma]`, prepare the AGFS server as
-described in the [AGFS guide](agfs/README.md), and select
-`--vector-db chroma --storage-backend agfs`.
+Start openGauss separately. The wizard checks database connectivity before saving the configuration. In local mode, startup checks the configured SQL database before launching ContextEngine. In SQL mode, starting and stopping the service leaves AGFS untouched.
 
-Docker mode reuses the repository's `deploy/user-quickstart/deploy.sh` flow,
-including its OpenGauss, oGMemory, MCP, persistence, and OpenClaw checks.
-The current quickstart images and host script require ARM64 Linux, Docker,
-Bash, `ss`, and the standard GNU command-line tools:
+For a custom configuration, pass `-c /path/to/ogmem.yaml` to `ogmem start local`. The stop command uses the verified process record, so you can omit the configuration path.
+
+For local file storage with Chroma and AGFS, run `python -m pip install -e '.[chroma]'` and pass `--vector-db chroma --storage-backend agfs` to `ogmem onboard`. See [AGFS and CacheFS configuration](docs/OGMEMORY_ENV_en.md#agfs--cachefs-agfs).
+
+The default AGFS HTTP transport requires a local AGFS service (port `1833` by default) or the `agfs/build/agfs-server` executable. If AGFS is not running, install Go and Make and run `make -C agfs build` from the repository root. The CLI starts the server as needed.
+
+Docker mode runs `deploy/user-quickstart/deploy.sh` to check persistent directories and manage checks and startup for openGauss, oGMemory, MCP, and OpenClaw. The current quickstart image and host scripts require ARM64 Linux, Docker, Bash, `ss`, and standard GNU command-line tools.
+
+Set `EMBEDDING_DIMENSION` to the actual output dimension of the selected model. For example, run `export EMBEDDING_DIMENSION=1024` for a model that returns 1024 values per vector. The example uses host port `18090` to avoid a conflict with the local service on `8090`. If that port is in use, pass a free port to `--port`.
 
 ```bash
 ogmem onboard --non-interactive --mode docker --provider openai --api-key "$LLM_API_KEY" \
   --base-url "$LLM_BASE_URL" --model "$LLM_MODEL" \
   --embedding-provider openai --embedding-api-key "$EMBEDDING_API_KEY" \
   --embedding-base-url "$EMBEDDING_BASE_URL" \
-  --embedding-model "$EMBEDDING_MODEL" --embedding-dimension "$EMBEDDING_DIMENSION" \
-  --port 18090
+  --embedding-model "$EMBEDDING_MODEL" --embedding-dimension "$EMBEDDING_DIMENSION" --port 18090
 ```
 
-This non-interactive command starts containers after preflight. To generate configuration
-and start later, run `ogmem onboard --mode docker` and decline immediate startup.
-Docker supports OpenAI, Volcengine, DashScope and Zhipu; DashScope/Zhipu embeddings
-use the OpenAI-compatible adapter with the supplied endpoint and credentials.
-Mock providers are available in local mode only.
-Zhipu's default `embedding-3` configuration uses its native 2048 dimensions.
-The configured embedding dimension must match the service's returned vectors;
-it does not change a model's output dimension by itself.
+This non-interactive command starts the containers after the preflight checks pass. To generate the configuration and start later, run `ogmem onboard --mode docker` and decline startup when prompted.
 
-<details>
-<summary><strong>Non-interactive mode (CI / automation)</strong></summary>
+Docker mode supports OpenAI, Volcengine, DashScope, and Zhipu. The OpenAI-compatible embedding adapter for DashScope and Zhipu preserves the supplied endpoint and key. The mock provider works only in local mode. Zhipu's default `embedding-3` configuration uses the model's native 2048 dimensions. The configured dimension must match the service's output. Changing the setting alone does not change the returned vectors.
+
+##### Non-interactive mode (CI and automation)
 
 ```bash
 python -m pip install -e '.[chroma]'
@@ -400,45 +441,23 @@ ogmem onboard --non-interactive --mode local \
   --db-connection "$DB_CONNECTION"
 ```
 
-</details>
+#### Option B: PostgreSQL (direct SQL storage)
 
-</details>
-
-<details>
-<summary><strong>Option B: PostgreSQL mode (direct SQL storage)</strong></summary>
-
-**1. Install & configure PostgreSQL**
+**1. Install and configure PostgreSQL**
 
 ```bash
-# Ubuntu / Debian
-sudo apt-get install postgresql postgresql-contrib
-sudo apt-get install postgresql-16-pgvector   # adjust version to match your PG
-
-# macOS
-brew install postgresql@16
-brew install pgvector
-
-# Start PostgreSQL
-sudo service postgresql start   # Ubuntu
-brew services start postgresql@16  # macOS
-
-# Ubuntu / Debian example: create the database and enable pgvector.
+# Ubuntu / Debian: match the extension package to your PostgreSQL version
+sudo apt-get install postgresql-16 postgresql-16-pgvector
+sudo service postgresql start
 sudo -u postgres createdb ogmemory
-sudo -u postgres psql -d ogmemory -c 'CREATE EXTENSION IF NOT EXISTS vector;'
-# On macOS, run createdb and psql as the role that administers your local instance.
+sudo -u postgres psql -d ogmemory -c "CREATE EXTENSION IF NOT EXISTS vector;"
 ```
 
-**2. Install oGMemory**
+On macOS, run `brew install postgresql@16 pgvector` and `brew services start postgresql@16`. Check that the extension matches your PostgreSQL version, then create the database and enable the extension as a local database administrator.
 
-```bash
-python -m pip install -e .
-```
+**2. Configure the connection**
 
-**3. Configure connection**
-
-Set `DB_CONNECTION` to the PostgreSQL DSN for your application role. The vector
-backend key `opengauss` is also used for PostgreSQL with pgvector. If you prefer
-Chroma for vectors, install `.[chroma]` and select `--vector-db chroma`.
+Set `DB_CONNECTION` to a PostgreSQL connection string the application can use. The wizard uses `opengauss` for the pgvector-compatible vector backend. Choose `postgresql` as the primary storage dialect.
 
 ```bash
 ogmem onboard --mode local --storage-backend sql --sql-dialect postgresql \
@@ -447,48 +466,58 @@ ogmem onboard --mode local --storage-backend sql --sql-dialect postgresql \
 ogmem status
 ```
 
-</details>
+### Usage
 
-### Use It
+#### HTTP service (recommended)
 
-<details>
-<summary><strong>HTTP Server (recommended)</strong></summary>
+If the wizard did not start the service, run `ogmem start local -d` with your configuration. SQL mode checks database connectivity. Only the AGFS HTTP transport checks and starts AGFS as needed.
 
-**AGFS mode:** Point the service YAML at a running AGFS instance and choose a
-compatible vector backend. Start the configured service with `ogmem start local -d`.
-
-**SQL mode:** Start the SQL-backed instance with the wizard or
-`ogmem start local -d` after configuration.
-
-The next example uses the default local HTTP port. With role control enabled,
-send the tenant API key and account/user headers and provide an authorized
-agent ID. See [HTTP authentication](docs/integrations/apis/http-rest_en.md).
+The following example assumes a local development environment with role-based access control disabled. If you use Docker or enable role-based access control, follow the [HTTP integration guide](docs/integrations/apis/http-rest_en.md) to configure authentication. Use the same identity for writes, receipt lookups, and recall.
 
 ```bash
-# Submit a short turn and force extraction below the configured threshold.
-curl -fsS http://127.0.0.1:8090/api/v1/after_turn \
-  -H 'Content-Type: application/json' \
-  -d '{"userId":"user-1","sessionId":"write-demo","forceExtract":true,"wait":true,
-       "messages":[{"role":"user","content":"I am Alice, a backend engineer."},
-                   {"role":"assistant","content":"Nice to meet you, Alice."}]}'
+curl -fsS http://localhost:8090/api/v1/health
+
+# Write a short conversation and trigger extraction
+curl -X POST http://localhost:8090/api/v1/after_turn \
+  -H "Content-Type: application/json" \
+  -d '{
+    "userId": "user-1", "sessionId": "session-1",
+    "clientRequestId": "alice-001", "forceExtract": true, "wait": true,
+    "messages": [
+      {"role": "user", "content": "My name is Alice. I am a backend engineer and live in London."},
+      {"role": "assistant", "content": "Hello, Alice!"}
+    ]
+  }'
+
 ```
 
-After the write completes and indexing is ready, retrieve context from another session.
+`accumulating` means messages are still buffered. Even if `wait: true` returns `completed`, indexing may still be in progress. Look up the receipt using the same identity, original session ID, and `clientRequestId`. For each new write, use a fresh request ID in both the payload and the lookup URL.
 
 ```bash
-curl -fsS http://127.0.0.1:8090/api/v1/compose \
-  -H 'Content-Type: application/json' \
-  -d '{"userId":"user-1","sessionId":"read-demo","prompt":"What does Alice do for work?",
-       "messages":[{"role":"user","content":"What does Alice do for work?"}]}'
+curl -fsS "http://localhost:8090/api/v1/sessions/session-1/write-requests/alice-001?userId=user-1"
 ```
 
-</details>
+If `projection_status` is `PENDING`, check the receipt again later. Once `request_status` is `SUCCEEDED`, `writes_completed` is greater than zero, and `projection_status` is `DONE`, search with the same identity and a new session ID.
 
-<details>
-<summary><strong>Python SDK</strong></summary>
+```bash
+curl -X POST http://localhost:8090/api/v1/compose \
+  -H "Content-Type: application/json" \
+  -d '{"userId": "user-1", "sessionId": "session-2", "query": "What does Alice do for work?"}'
+```
 
-Use the configured service dependencies from a Python process. See the
-[Python API guide](docs/integrations/apis/python-api_en.md) for context and query options.
+Look for evidence in the returned `messages` that Alice works as a backend engineer. The profile can also supply this information, so use the receipt to verify indexing. Open `/memory-viewer/` to inspect memories and background tasks.
+
+#### Docker
+
+For a first deployment, run `cp .env.example .env` from the repository root. Skip the copy if `.env` already exists. Configure the root `.env` using the [Docker Compose guide (Chinese)](deploy/compose/README_zh.md), then start the service from the repository root.
+
+```bash
+bash deploy/compose/deploy.sh start
+```
+
+#### Python SDK
+
+This example uses `MemoryService`. For direct access to `MemoryWriteAPI` or `ReadAPI`, see the [Python API reference](docs/integrations/apis/python-api_en.md).
 
 ```python
 from providers.unified_config import OgMemConfig
@@ -500,8 +529,8 @@ try:
         "userId": "user-1",
         "sessionId": "sdk-demo",
         "messages": [
-            {"role": "user", "content": "I'm Alice, a backend engineer in London."},
-            {"role": "assistant", "content": "Nice to meet you, Alice."},
+            {"role": "user", "content": "My name is Alice. I am a backend engineer and live in London."},
+            {"role": "assistant", "content": "Hello, Alice!"},
         ],
         "forceExtract": True,
         "wait": True,
@@ -511,251 +540,162 @@ finally:
     memory.shutdown()
 ```
 
-</details>
-
-<details>
-<summary><strong>Docker / HTTP API Reference</strong></summary>
-
-```bash
-cp .env.example .env
-# Configure model endpoints and credentials in .env before starting.
-bash deploy/compose/deploy.sh start
-```
-
-To build the source deployment instead, configure the files in `deploy/` first.
-
-```bash
-# Multimodal stack: see deploy/README.md.
-cd deploy
-cp .env.example .env
-cp ogmemory.example.yaml ogmemory.yaml
-# Configure services, database credentials, and ports before starting.
-docker compose --profile with-db up -d
-```
-
-The root Compose stack runs oGMemory with AGFS for canonical storage and openGauss for vectors. Its default image set targets ARM64. It publishes HTTP on port 18090 and MCP on port 18091 by default, and keeps the database and AGFS ports internal. Set the image tags for the version you want to run.
-See [Docker Compose deployment and verification](deploy/compose/README_zh.md) for configuration,
-networking, model connectivity checks and cross-session persistence tests.
+#### HTTP API reference
 
 | Endpoint | Method | Description |
-| -------- | ------ | ----------- |
-| `/api/v1/compose` | POST | Search memory, return context for current turn |
-| `/api/v1/after_turn` | POST | Buffer a completed turn and extract when eligible or requested |
-| `/api/v1/sessions/{id}/write-requests/{request_id}` | GET | Check the status of an identified memory write |
-| `/api/v1/memories/write`, `/query`, `/read` | POST | Write or access memory directly. Direct writes require `mcp.enable_write_tools`. |
-| `/api/v1/ingest` | POST | Single message ingest |
-| `/api/v1/ingest_batch` | POST | Batch message ingest |
-| `/api/v1/prefetch` | POST | Best-effort pre-compose retrieval staged into the session topic buffer |
-| `/api/v1/prepare_compaction` | POST | Run pre-compaction extraction and return a one-time `prepareToken` |
-| `/api/v1/compact` | POST | Commit/archive the session and return compacted context; accepts `prepareToken` |
-| `/api/v1/bootstrap` | POST | Cold-start session with profile + preferences |
-| `/api/v1/dispose` | POST | Release session resources and persist session state |
-| `/api/v1/sessions/{id}/commit` | POST | Commit session: archive + extract |
-| `/api/v1/session_working_set` | GET/POST | List active sessions ordered by access time |
-| `/api/v1/evict_idle_sessions` | POST | Evict sessions idle longer than `maxIdleSeconds` |
-| `/api/v1/health` | GET | Report service and backend health |
-| `/api/v1/admin/*` | Various | Tenant admin (accounts, users, roles, agents) |
-
-</details>
+| ---- | ---- | ---- |
+| `/api/v1/compose` | POST | Retrieve memories and return context for this turn |
+| `/api/v1/after_turn` | POST | Buffer new messages and extract and write memories when conditions are met |
+| `/api/v1/sessions/{id}/write-requests/{request_id}` | GET | Look up a write receipt by request ID |
+| `/api/v1/ingest` | POST | Ingest one message |
+| `/api/v1/ingest_batch` | POST | Ingest a batch of messages |
+| `/api/v1/prefetch` | POST | Cache candidates in `SessionTopicBuffer` before composition |
+| `/api/v1/prepare_compaction` | POST | Extract incremental changes before compaction and return a single-use `prepareToken` |
+| `/api/v1/compact` | POST | Commit and archive the session synchronously and return compacted context. Accepts `prepareToken` |
+| `/api/v1/bootstrap` | POST | Acknowledge session initialization. `compose` loads the profile |
+| `/api/v1/dispose` | POST | Process remaining messages and release resources as needed. Background extraction may finish later |
+| `/api/v1/sessions/{id}/messages` | POST | Add messages to the session buffer |
+| `/api/v1/sessions/{id}/commit` | POST | Commit the session |
+| `/api/v1/sessions/{id}` | GET | Get session state |
+| `/api/v1/sessions/{id}/context` | GET | Get assembled session context |
+| `/api/v1/session_working_set` | GET/POST | List active sessions by access time |
+| `/api/v1/evict_idle_sessions` | POST | Evict sessions idle for longer than `maxIdleSeconds` |
+| `/api/v1/health` | GET | Check service health |
+| `/api/v1/admin/*` | Various | Manage tenants |
 
 ### Configuration
 
-The table lists service fallback values. The [reference YAML](config/ogmem.reference.yaml), local wizard, and deployment templates can select different settings. See [Configuration reference](docs/OGMEMORY_ENV.md) for precedence.
+These fallback values apply when the service has no setting for an option. The sample YAML, local wizard, and container templates may supply different values. Run `ogmem config show` to inspect your configuration. See the [full configuration reference](docs/OGMEMORY_ENV_en.md).
 
 | Variable | Default | Description |
-| -------- | ------- | ----------- |
-| `OGMEM_API_KEY` | — | LLM API key (OpenAI-compatible) |
+| ---- | ---- | ---- |
+| `OGMEM_API_KEY` | — | OpenAI-compatible LLM API key |
 | `OGMEM_BASE_URL` | — | Custom LLM API base URL |
-| `OGMEM_LLM_MODEL` | `gpt-4o-mini` | LLM model for extraction + classification |
+| `OGMEM_LLM_MODEL` | `gpt-4o-mini` | Model for extraction and classification |
 | `OGMEM_EMBEDDING_MODEL` | `text-embedding-ada-002` | Embedding model for vector indexing |
-| `OGMEM_EMBEDDING_API_KEY` | — | Separate key for embedding API (falls back to `OGMEM_API_KEY`) |
-| `VECTOR_DB_TYPE` | `chroma` | Vector backend: `memory`, `chroma`, `opengauss` (also for pgvector), or [`milvus`](docs/integrations/backends/milvus_en.md) |
-| `STORAGE_BACKEND` | `agfs` | Canonical storage: `agfs` or `sql`. The local wizard defaults to SQL. |
-| `SQL_DIALECT` | [Dialect selection rules](docs/OGMEMORY_ENV_en.md#sql-dialect-selection) | We recommend PG mode for manual openGauss setup. Existing A databases remain supported. |
-| `STORAGE_DB_CONNECTION_STRING` | — | Canonical SQL DSN. `SQL_CONNECTION_STRING` is a legacy alias. |
-| `OGMEM_HTTP_PORT` | `8090` | HTTP server listen port |
-| `OGMEM_CONFIG` | Project `config/ogmem.yaml` or `/etc/ogmem/config.yaml` | Path to the service YAML |
-| `OGMEM_AFTER_TURN_THRESHOLD` | `400` | Pending token threshold before automatic after-turn extraction |
-| `OGMEM_EXTRACTION_MODE` | `fast` | LLM extraction mode. Also accepts `eager` and `lazy`. |
-| `OGMEM_DUAL_PASS_ENABLED` | `false` | Enable a second native extraction pass where supported. |
-| `OGMEM_RETRIEVAL_HYBRID_ENABLED` | `false` | Enable native openGauss BM25 with SQL storage. Eligible first-time local onboarding can enable it. |
+| `OGMEM_EMBEDDING_API_KEY` | — | Separate embedding key. Defaults to `OGMEM_API_KEY` |
+| `VECTOR_DB_TYPE` | `chroma` | `memory` / `chroma` / `opengauss` / [milvus](docs/integrations/backends/milvus_en.md) |
+| `STORAGE_BACKEND` | `agfs` | `agfs` or `sql`. The local wizard defaults to SQL |
+| `SQL_DIALECT` | [Dialect selection](docs/OGMEMORY_ENV_en.md#sql-dialect-selection) | Use PG mode for new openGauss databases created manually. Existing A-mode databases remain supported |
+| `STORAGE_DB_CONNECTION_STRING` | — | SQL primary storage connection string. Also accepts the legacy name `SQL_CONNECTION_STRING` |
+| `OGMEM_HTTP_PORT` | `8090` | HTTP listening port |
+| `OGMEM_CONFIG` | Project `config/ogmem.yaml` or `/etc/ogmem/config.yaml` | Service configuration path |
+| `OGMEM_EXTRACTION_MODE` | Usually `fast` | Set `fast`, `eager`, or `lazy` explicitly or use [automatic selection](#memory-extraction-modes) |
+| `OGMEM_AFTER_TURN_THRESHOLD` | `400` | Pending token count that triggers automatic extraction in `after_turn` |
 | `OGMEM_ROLLING_COMPRESS_ENABLED` | `true` | Enable Layer 2 rolling session compression |
-| `OGMEM_ROLLING_COMPRESS_FALLBACK_ENABLED` | `false` | Use rule-based rolling fallback when LLM compression is unavailable |
-| `OGMEM_COMPACT_PREPARE_TOKEN_TTL` | `300` | One-time prepare token TTL in seconds |
-| `OGMEM_ARCHIVE_MAX_COUNT` | `10` | Target archive count after merge |
-| `OGMEM_ARCHIVE_MERGE_THRESHOLD` | `10` | Archive count threshold that triggers merge |
-| `OGMEM_PREFETCH_ENABLED` | `false` | Enable `/prefetch` staging before compose |
-| `OGMEM_PREFETCH_TOP_K` | `5` | Maximum staged prefetch hits |
-| `OGMEM_SESSION_STATE_BRIDGE_ENABLED` | `true` | Sync durable `SessionState` into `SessionWindowState` |
-| `OGMEM_SESSION_STATE_SYNC_INTERVAL_TURNS` | `1` | Minimum turns between state bridge syncs |
+| `OGMEM_ROLLING_COMPRESS_FALLBACK_ENABLED` | `false` | Fall back to rule-based compression when LLM compression is unavailable |
+| `OGMEM_COMPACT_PREPARE_TOKEN_TTL` | `300` | Lifetime of `prepareToken` in seconds |
+| `OGMEM_ARCHIVE_MAX_COUNT` | `10` | Target archive count after merging |
+| `OGMEM_ARCHIVE_MERGE_THRESHOLD` | `10` | Archive count that triggers a merge |
+| `OGMEM_PREFETCH_ENABLED` | `false` | Allow server-side prefetch. For OpenClaw, also enable `prefetchEnabled` or set `OGMEM_PREFETCH_ENABLED=true` in the plugin |
+| `OGMEM_PREFETCH_TOP_K` | `5` | Maximum number of candidates to prefetch |
+| `OGMEM_SESSION_STATE_BRIDGE_ENABLED` | `true` | Sync persisted `SessionState` to `SessionWindowState` |
+| `OGMEM_SESSION_STATE_SYNC_INTERVAL_TURNS` | `1` | Minimum number of turns between state synchronizations |
 
-### Repository Layout
+### Repository layout
 
-[Source directories](docs/architecture/repository-layout.md) · [Documentation](docs/README.md) · [Client integrations](docs/integrations/README.md)
-
----
-
-## Codex Integration
-
-For portable memory retrieval and writing across clients, see the
-[Agent Plugin package](plugins/agent-plugins/README.md) and
-[client tutorial](docs/integrations/agents/agent-plugins_en.md).
-
-The repository-local [`plugins/codex`](plugins/codex/) plugin (`ogmemory@ogmemory`) connects supported Codex lifecycle hooks to a local or remote oGMemory HTTP service. It captures sessions, prompts, tools, permissions, compaction, subagents, completed turns, and session shutdown. See the [Codex integration guide](docs/integrations/agents/codex_en.md).
+[Source tree](docs/architecture/README.md#13-repository-layout-29-top-level-directories) · [Documentation](docs/README.md) · [Client integrations](docs/integrations/README.md)
 
 ---
 
-## OpenCode Integration
+## Agent plugin integration
 
-The npm-ready [`plugins/opencode`](plugins/opencode/) package provides automatic memory recall, incremental conversation write-back, and canonical Trace capture through OpenCode lifecycle hooks. It targets OpenCode 1.15.11 or later and operates above MCP; MCP remains available for explicit memory tools.
+Native plugins hook into the agent loop to recall relevant memories before a response and write back the conversation after each turn. MCP clients can also call memory tools on demand through the generic plugin.
 
-For source installation, configuration, privacy controls, and verification steps, see the [plugin README](plugins/opencode/README.md).
+Support for automatic recall, write-back, compaction, execution traces, and skills varies by plugin.
 
----
-
-## DeepSeek Harness Integration
-
-The installable [`plugins/deepseek-harness`](plugins/deepseek-harness/) bundle connects
-DeepSeek Harness to an oGMemory HTTP service and provides automatic cross-session
-memory recall.
-
-See the [DeepSeek Harness integration guide](docs/integrations/agents/deepseek-harness.md).
+[Plugin capabilities and lifecycle matrix](docs/integrations/agents/README.md#2-agent-capability--lifecycle-matrix) · [Generate plugin configuration](docs/integrations/agents/plugin-config_en.md) · [Deep Agents middleware (Chinese)](docs/integrations/apis/deepagents.md) · [Interactive Deep Agents example](examples/deepagents_memory.py) · [Plugin source](plugins/)
 
 ---
 
-## LangChain Deep Agents Integration
+## Implementation status
 
-Install `python -m pip install '.[deepagents]'` and pass
-`OGMemoryMiddleware` from [`plugins.deepagents`](plugins/deepagents/) to
-`create_deep_agent(middleware=[...])` for automatic recall and turn capture.
-Both sync and async execution are supported, with `configurable.thread_id`
-isolating sessions. See the [Deep Agents integration guide](docs/integrations/apis/deepagents.md)
-and [example](examples/deepagents_memory.py).
+### Benchmark results (LoCoMo10)
 
-## Hermes Agent Integration
+**LoCoMo accuracy was 90.39% (1,392 correct answers out of 1,540 questions)** with `deepseek-v4.1-flash-1214` and `BGE-M3` embeddings. See [`tests/e2e/`](tests/e2e/) for the evaluation framework.
 
-The native [`plugins/hermes`](plugins/hermes/) provider adds automatic
-recall, turn write-back, session commit, and explicit `ogmemory_search` and
-`ogmemory_remember` tools to Hermes Agent.
+### Implemented capabilities
 
-See the [Hermes Agent integration guide](docs/integrations/agents/hermes.md).
+| Component | Capabilities |
+| ---- | ---- |
+| Core models and interfaces | Type definitions, URI parsing, caller identity, and authorization scope |
+| ContextFS | SQL or AGFS storage with backend-specific version checks and concurrency controls |
+| Extraction pipeline | Fast, Eager, Lazy, a separate deterministic engine, and a YAML-based SchemaRegistry |
+| Write path | Category-specific policies, durable receipts, retries, and recovery |
+| Hierarchical retrieval | QueryPlanner, hierarchical expansion or direct L2 search, optional hybrid search and decision models |
+| Asynchronous indexing | Outbox processing, index updates, and repair |
+| External adapters | LLMs, embeddings, independent decision models, and multiple index backends |
+| Service layer | MemoryWriteAPI, ReadAPI, and tenant isolation |
+| HTTP REST API | Flask, authentication, RBAC, and session management |
+| Sessions | SessionManager, SessionTopicBuffer, RollingCompressor, SessionCompressor, persistent SessionState, and ArchiveMerger |
+| Context compression | Two-phase compaction, `prepareToken` expiration, rolling compression, and background archiving after `after_turn` |
+| [Tool results](features/tool_result_externalization/README.md) | Store large results externally and fetch the original content on demand. Requires host support |
+| [Experience and skills](docs/features_en.md#skill-learning--reuse) | Enable tool learning and skill distillation independently for completed traces. Skill distillation on AGFS requires a single worker |
+| [Graphs and scenes](docs/features_en.md#memory-relationship-network) | SQL text relation graphs, heterogeneous memory graphs, scene aggregation and retrieval. Text relation graphs require SQL primary storage |
+| [Memory maintenance](docs/features_en.md#dreaming-background-consolidation) | Optional background consolidation with Dreaming |
+| [Team spaces](docs/features_en.md#memory-sharing--access-control) | Manage members, sources, and permissions. Requires a SQL metadata connection, role controls, and a privileged key |
+| [Code and knowledge bases](docs/features_en.md#code-understanding--editing) | Sync, search, and edit code in allowed directories. External document management requires RAGFlow, SQL, and role controls |
+| [Multimodal memory and M3](docs/features_en.md#multimodal-memory) | Document, image, audio, and video operators and video pipelines. Some vision operators default to mock backends |
+| [Workspaces](docs/features_en.md#interactive-workspaces-memory-viewer--memorybot) | Inspect memories and tasks in Memory Viewer. Optional memoryBot requires a SQL connection and AGFS file storage |
+| [Billing and quotas](docs/features_en.md#billing--quotas-memory-credits) | Optional Memory Credits ledger, usage tracking, and quotas |
+| [Migration](docs/deployment/memory-migration_en.md) | Snapshot export, preflight checks, import, and recovery. Online migration requires ROOT and imports require a maintenance window |
+| [Testing](docs/testing/README.md) | Contract, unit, integration, and end-to-end tests |
 
----
+### Documentation
 
-## QwenPaw Integration
-
-The native [QwenPaw adapter](docs/integrations/agents/qwenpaw.md) connects QwenPaw middleware to oGMemory. Follow its integration guide to install and configure it.
-
----
-
-## OpenClaw Integration
-
-```bash
-ogmem onboard --mode plugin
-
-# Or install manually from the plugin source directory
-cd plugins/openclaw && openclaw plugins install -l .
-```
-
-`ogmem onboard --mode plugin` exports connection configuration for an **existing
-Agent and independently deployed oGMemory service**. It does not install the
-Agent/plugin, change active Agent settings, install backend dependencies, or
-start services. Select OpenClaw, Claude Code, Codex, OpenCode, DeepSeek Harness,
-Hermes, or Deep Agents with `--agent`. Use `agent-plugins` to export the portable bundle. Other agent names generate HTTP MCP configuration.
-
-```bash
-ogmem onboard --mode plugin --agent openclaw --non-interactive \
-  --ogmem-url https://memory.example.com \
-  --account-id acct-1 --user-id user-1 --agent-id openclaw \
-  --ogmem-api-key-env OG_AUTH_API_KEY
-
-# Other Agents: supply the MCP endpoint explicitly; its port may differ from REST.
-ogmem onboard --mode plugin --agent my-agent --non-interactive \
-  --mcp-url https://memory.example.com:18091/mcp \
-  --ogmem-api-key-env OG_AUTH_API_KEY
-```
-
-Files are exported to `./ogmem-client-config/<adapter>/` (or `--output-dir`),
-including instructions to install the plugin, merge the configuration, and verify
-it on the Agent machine. Configuration export does not mean the integration is
-active. MCP provides tools; native lifecycle recall/writeback requires an adapter.
-See [Agent configuration export](docs/integrations/agents/plugin-config_en.md).
-
-```
-OpenClaw Agent
-  → og-memory-context-engine (Node context-engine plugin)
-  → ContextEngine HTTP API (`/prefetch`, `/compose`, `/after_turn`, `/prepare_compaction`, `/compact`)
-  → ContextFS / SQL storage + vector index
-```
-
-The plugin can run in `remote` mode against an existing oGMemory service, or in `local` mode to manage a local service based on its configured storage. It stages optional prefetch hits before compose, injects layered context messages, delegates turn-end extraction to `/after_turn`, and can let oG-Memory own compact result generation through the two-stage prepare/compact protocol.
-
----
-
-## Implementation Status
-
-**Current capabilities:** oGMemory supports schema-based extraction, scoped memory and skill retrieval, session state and compaction, source archives, durable write receipts, and outbox indexing. It also provides authorized memory access through HTTP and MCP, plus Memory Viewer for browsing records, background activity, and model usage. See the [feature guide](docs/features_en.md) and [Memory Viewer guide](docs/features_en.md#interactive-workspaces-memory-viewer--memorybot).
-
-### Benchmark Results (LoCoMo10)
-
-**LoCoMo benchmark: 92.21% accuracy across 1,540 scored questions (1,420 correct).** The November 2026 920B run used source revision `59d354ae8`, native OpenClaw CE, DeepSeek-V4.1-Flash-1017, and `BAAI/bge-m3`. All 272 session writes settled. The run used eager single-pass extraction and native openGauss BM25. Category 5 was excluded from scoring. See the [evaluation protocol](docs/testing/README.md) and [`tests/e2e/`](tests/e2e/).
-
-**Lifecycle stages covered:** Native adapters cover different sets of hooks. OpenClaw supports contextual recall, turn write-back, two-stage compaction, session finalization, and tool-call traces. See the [OpenClaw plugin guide](plugins/openclaw/README.md) and [integration matrix](docs/integrations/README.md).
-
-**Optional runtimes:** Enable the SQL text relationship graph to build and retrieve typed links. [Scenario memory](docs/architecture/graph-and-scene.md) has a separate configuration and groups related facts. [Agent tool and experience memory](deploy/agent-memory.md) can learn from finalized traces. The service also supports [skill management and learning](docs/features_en.md#skill-learning--reuse).
-
-**Tool integration:** Native adapters handle tool hooks according to the host. See the [context management guide](docs/features_en.md#context-management) for supported behavior.
-
-**Dev extensions:** [Code understanding and editing](docs/features_en.md#code-understanding--editing) supports workspace registration, search, and targeted edits when enabled. [Multimodal memory](docs/architecture/multimodal-and-m3.md) uses an [operator service](docs/architecture/multimodal-and-m3.md) for document, image, audio, and video inputs. Compatible hosts can also enable large tool-result externalization.
-
-**Documentation:** [Documentation Hub](docs/README.md) | [Feature Usage Guides](docs/guides/README.md) | [Feature Overview](docs/features_en.md) | [Environment & Config](docs/OGMEMORY_ENV_en.md) | [Client Integrations](docs/integrations/README.md) | [Codex](docs/integrations/agents/codex_en.md) | [DeepSeek Harness](docs/integrations/agents/deepseek-harness.md) | [Hermes Agent](docs/integrations/agents/hermes.md) | [Quickstart](docs/QUICKSTART.md) | [Deployment](docs/deployment/deployment_operations_guide_en.md) | [OpenClaw Plugin](plugins/openclaw/README.md) | [Benchmark](tests/e2e/) (LoCoMo evaluation)
-
-**MCP:** [Protocol compatibility](docs/integrations/apis/mcp-protocol-compatibility.md)
-
-**Optional ContextNode graph:** [Semantic graph ingestion and retrieval](docs/architecture/graph-and-scene.md) (opt-in SQL storage; no retrieval-time LLM)
-
-**Testing:** Install `.[dev]` and run `python -m pytest tests/unit -q` for unit tests or `python -m pytest tests/contract -v` for core contracts. To generate an HTML unit-test coverage report, run `python -m pytest tests/unit --cov=core --cov=fs --cov=service --cov-report=html`. See the [testing & evaluation guide](docs/testing/README.md) for integration and evaluation prerequisites.
+| Document | Description |
+| ---- | ---- |
+| [Documentation hub](docs/README.md) | Starting points by role |
+| [Feature guides](docs/guides/README.md) | Guides to the memory lifecycle, retrieval, skills, graphs, scenes, code, knowledge bases, multimodal memory, team spaces, and workspaces |
+| [Feature overview](docs/features_en.md) | Capabilities and configuration |
+| [Configuration reference](docs/OGMEMORY_ENV_en.md) | YAML settings and environment variables |
+| [Quick start](docs/QUICKSTART.md) | Local installation, startup, and cross-session verification |
+| [Client integration guide](docs/integrations/README.md) | REST, Python, MCP, and agent plugins |
+| [Deployment guide](docs/deployment/deployment_operations_guide_en.md) | Production deployment |
+| [OpenClaw with oGMemory Context Engine](docs/deployment/openclaw_context_engine_quickstart.md) | Single-host deployment and verification |
+| [OpenClaw dual integration (Chinese)](deploy/ogmem_opengauss_deploy.md) | Deploy the bundled Context Engine, configure MCP separately, and verify both integrations |
+| [Benchmarks](tests/e2e/) | LoCoMo evaluation framework |
 
 ---
 
 ## References
 
-### Benchmark & Evaluation
-- [LoCoMo: Evaluating Very Long-Term Conversational Memory of LLM Agents](https://aclanthology.org/2024.acl-long.747/) — Maharana et al., 2024 — long-context conversational memory benchmark used in our evaluation
+### Benchmarks and evaluation
+- [LoCoMo: Evaluating Long-Context Conversational Memory](https://arxiv.org/abs/2402.10790) — Maharana et al., 2024 — Long-context conversational memory benchmark
 
-### Memory Architectures for LLM Agents
-- [MemoryBank: Enhancing LLMs with Long-Term Memory](https://arxiv.org/abs/2305.10250) — Zhong et al., 2023 — sentiment-centric memory processing for persistent conversational memory
-- [A-MEM: Agentic Memory for LLM Agents](https://arxiv.org/abs/2502.12110) — 2025 — dynamic, agentic memory organization with dynamic indexing
-- [Mem0: Production-Ready AI Agents with Scalable Long-Term Memory](https://arxiv.org/abs/2504.19413) — 2025 — user/session/agent scoped memory with vector store + knowledge graph
-- [SeCom: Memory Construction and Retrieval for Personalized Conversational Agents](https://arxiv.org/abs/2502.05589) — 2025 — segment-level memory bank with conversation segmentation (related to our two-phase extraction)
+### Memory architectures for LLM agents
+- [MemoryBank: Enhancing LLMs with Long-Term Memory](https://arxiv.org/abs/2305.10250) — Zhong et al., 2023 — Emotion-aware memory processing
+- [A-MEM: Agentic Memory for LLM Agents](https://arxiv.org/abs/2502.12110) — 2025 — Dynamic memory organization and indexing
+- [Mem0: Production-Ready AI Agents with Scalable Long-Term Memory](https://arxiv.org/abs/2504.19413) — 2025 — User, session, and agent scopes
+- [SeCom: Memory Construction and Retrieval for Personalized Conversational Agents](https://arxiv.org/abs/2502.05589) — 2025 — Segment-level memory and conversation segmentation
 
-### Hierarchical Retrieval & Multi-Granularity
-- [ReadAgent: Gist Memory of Very Long Contexts](https://arxiv.org/abs/2402.09727) — Lee et al., 2024 — human-inspired reading agent with gist memory, 20x effective context length (related to our L0/L1/L2 hierarchy)
-- [MemoRAG: Memory-Augmented Retrieval](https://arxiv.org/abs/2409.05591) — Qian et al., 2024 — dual-system architecture with global memory + retrieval-augmented generation
-- [LATTICE: LLM-guided Hierarchical Retrieval](https://arxiv.org/abs/2510.13217) — Gupta et al., 2025 — hierarchical retrieval framework for large document collections
+### Hierarchical retrieval at multiple granularities
+- [ReadAgent: Gist Memory of Very Long Contexts](https://arxiv.org/abs/2402.09727) — Lee et al., 2024 — Gist memory for a 20× effective context length
+- [MemoRAG: Memory-Augmented Retrieval](https://arxiv.org/abs/2409.05591) — Qian et al., 2024 — Dual-system architecture
+- [LATTICE: LLM-guided Hierarchical Retrieval](https://arxiv.org/abs/2510.13217) — Gupta et al., 2025 — Hierarchical retrieval framework
 
-### Context Compression
-- [LLMLingua-2: Task-Agnostic Prompt Compression](https://arxiv.org/abs/2403.12968) — Pan et al., 2024 — data distillation for efficient prompt compression up to 20x
-- [LongLLMLingua: Question-Aware Compression for Long Context](https://aclanthology.org/2024.acl-long.91.pdf) — Jiang et al., 2024, ACL — coarse-to-fine compression with 17.1% improvement at 4x compression (related to our compression pipeline design)
-- [Prompt Compression for Large Language Models: A Survey](https://arxiv.org/abs/2410.12388) — 2024 — comprehensive survey of prompt and context compression techniques
+### Context compression
+- [LLMLingua-2: Task-Agnostic Prompt Compression](https://arxiv.org/abs/2403.12968) — Pan et al., 2024 — Efficient prompt compression up to 20×
+- [LongLLMLingua: Question-Aware Compression for Long Context](https://aclanthology.org/2024.acl-long.91.pdf) — Jiang et al., 2024, ACL — Coarse-to-fine compression
+- [Prompt Compression for Large Language Models: A Survey](https://arxiv.org/abs/2410.12388) — 2024 — Survey
 
-### Reasoning & Acting
-- [ReAct: Synergizing Reasoning and Acting in Language Models](https://arxiv.org/abs/2210.03629) — Yao et al., 2023, ICLR — interleaved reasoning traces and task-specific actions (our lazy extraction mode is based on this paradigm)
+### Reasoning and acting
+- [ReAct: Synergizing Reasoning and Acting in Language Models](https://arxiv.org/abs/2210.03629) — Yao et al., 2023, ICLR
 
-### Multi-Agent & Governance
-- [Governed Memory](https://arxiv.org/abs/2603.17787) — Taheri, 2026 — memory governance and access control
-- [Collaborative Memory](https://arxiv.org/abs/2505.18279) — multi-user memory sharing + dynamic ACL (related to our multi-tenant isolation)
+### Multi-agent systems and governance
+- [Governed Memory](https://arxiv.org/abs/2603.17787) — Taheri, 2026 — Memory governance and access control
+- [Collaborative Memory](https://arxiv.org/abs/2505.18279) — Multi-user memory sharing and dynamic ACLs
 - [Multi-Agent Memory Systems for Production](https://mem0.ai/blog/multi-agent-memory-systems) — Mem0, 2026
-- [Cemri et al.](https://arxiv.org/abs/2503.13657) — multi-agent coordination failure analysis
+- [Cemri et al.](https://arxiv.org/abs/2503.13657) — Analysis of multi-agent coordination failures
 
 ### Infrastructure
-- oGMemory can use AGFS or SQL to store persistent, scoped memory records
+- oGMemory supports SQL or AGFS for persistent memory and session data.
 - [AI Agent Memory Architectures](https://zylos.ai/research/2026-03-09-multi-agent-memory-architectures-shared-isolated-hierarchical) — Zylos Research, 2026
 
 ## SWE-bench reference workflow
 
-See [SWE-bench Lite testing guide and scripts](benchmarks/swebench/README.md) for baseline versus oGMemory with openGauss SQL storage, official evaluation, and usage reporting (guide in Chinese).
+See the [SWE-bench Lite guide and scripts (Chinese)](benchmarks/swebench/README.md) to compare the baseline with oGMemory using openGauss SQL storage. The guide covers single-task checks, batch runs, official scoring, and usage reporting.
 
 ## License
 
-[Mulan Permissive Software License v2](LICENSE). The package metadata currently declares Apache-2.0.
+The repository uses the [Mulan Permissive Software License, Version 2](LICENSE). The [Python package metadata](pyproject.toml) currently lists Apache-2.0. These declarations differ.
