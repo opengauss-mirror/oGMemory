@@ -170,7 +170,7 @@ Agent 循环不是黑盒。它有明确的执行阶段。关键设计选择：**
 | 组件 | 职责 |
 | --- | --- |
 | 接入层 | 原生 Agent 插件、HTTP REST、MCP 和 Python API 调用 `MemoryService` |
-| `MemoryService` | 校验身份与权限，管理会话，组装上下文 |
+| 服务层 | `MemoryService` 校验身份与权限，管理会话，组装上下文 |
 | 写入链路 | 从对话中抽取记忆，从执行轨迹中学习经验 |
 | 读取链路 | 查询规划 → 多路召回 → 排序 |
 | `ContextFS` | 为读写链路提供内容、摘要、关系与元数据访问，主存储为 SQL 或 AGFS |
@@ -202,7 +202,7 @@ HTTP REST 由 Flask 提供。Python 应用可以直接调用 `MemoryService`，�
 
 ### 读取路径
 
-`ReadAPI` 负责检索记忆，`MemoryService` 按预算组装上下文。下图以向量检索为例。
+`ReadAPI` 负责检索记忆，`MemoryService` 按预算组装上下文。以下步骤以向量检索为例。
 
 1. `QueryPlanner` 根据用户查询规划检索，限定可见范围。
 2. 执行向量召回，可与词法检索融合。

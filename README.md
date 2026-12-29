@@ -169,7 +169,7 @@ Set `memory.extraction.mode` to `eager` to prefetch existing memories before ext
 | Component | Role |
 | --- | --- |
 | Entry points | Native agent plugins, HTTP REST, MCP and the Python API call `MemoryService`. |
-| `MemoryService` | Check identity and access, manage sessions and assemble context. |
+| Service layer | `MemoryService` checks identity and access, manages sessions and assembles context. |
 | Write path | Extract memories from conversations and learn from traces. |
 | Read path | Plan queries, retrieve candidates and rank results. |
 | `ContextFS` | Access content, summaries, relations and metadata on both paths using SQL or AGFS storage. |
@@ -201,7 +201,7 @@ Conversation extraction and trace learning use different write policies. For exa
 
 ### Read path
 
-`ReadAPI` retrieves memories and `MemoryService` assembles context within the token budget. The diagram shows the vector search path.
+`ReadAPI` retrieves memories and `MemoryService` assembles context within the token budget. The following steps describe vector search.
 
 1. `QueryPlanner` selects queries and limits their scope.
 2. Run vector search, optionally combined with lexical search.
