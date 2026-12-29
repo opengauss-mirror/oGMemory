@@ -4,6 +4,7 @@ import re
 import runpy
 from pathlib import Path
 
+import pytest
 import yaml
 
 from providers.unified_config import OgMemConfig
@@ -248,11 +249,49 @@ def test_standalone_entrypoint_uses_one_process_with_threads():
     assert 'OGMEM_THREADS=${OGMEM_THREADS:-${OGMEM_WORKERS:-2}}' in entrypoint
 
 
-def test_mcp_integration_guide_uses_sdk_initialize_result_field():
-    guide = (ROOT / "docs" / "integrations" / "apis" / "mcp.md").read_text(encoding="utf-8")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("filename", ["mcp.md", "mcp_en.md"])
+async def test_mcp_integration_guide_sdk_examples_run(filename, monkeypatch):
+    import httpx2
+    from mcp import ClientSession
+    from mcp.client.streamable_http import streamable_http_client
 
-    assert "init.serverInfo.name" in guide
-    assert "init.server_info" not in guide
+    from server.mcp_server import create_mcp_server
+    from tests.unit.server.test_mcp_server import _FakeService
+
+    guide = (ROOT / "docs" / "integrations" / "apis" / filename).read_text(encoding="utf-8")
+    snippets = re.findall(r"```python\n(.*?)\n```", guide, re.DOTALL)
+    calls = []
+
+    def query(service, **kwargs):
+        calls.append(kwargs)
+        return {"hits": []}
+
+    monkeypatch.setattr("server.mcp_server.query_memory_tool", query)
+    mcp = create_mcp_server(service=_FakeService(), config=OgMemConfig())
+    app = mcp.streamable_http_app(json_response=True)
+
+    def http_client(headers):
+        return httpx2.AsyncClient(headers=headers, transport=httpx2.ASGITransport(app=app))
+
+    monkeypatch.setattr("mcp.shared._httpx_utils.create_mcp_http_client", http_client)
+    namespace = {"__name__": "mcp_guide_example"}
+    for snippet in snippets:
+        exec(compile(snippet, filename, "exec"), namespace)
+
+    async with app.router.lifespan_context(app):
+        await namespace["main"]()
+        async with http_client({"X-API-Key": "<tenant-key>"}) as client:
+            async with streamable_http_client(
+                "http://127.0.0.1:8091/mcp", http_client=client,
+            ) as (read_stream, write_stream):
+                async with ClientSession(read_stream, write_stream) as session:
+                    status = await namespace["verify"](session)
+
+    assert len(calls) == 1
+    assert calls[0]["transport_headers"]["x-api-key"] == "<tenant-key>"
+    assert calls[0]["allow_stdio_env_auth"] is False
+    assert '"status": "ok"' in status.contents[0].text
 
 
 def test_standalone_build_context_includes_cli_and_default_config():
