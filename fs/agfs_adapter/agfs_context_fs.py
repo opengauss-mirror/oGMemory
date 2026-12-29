@@ -2400,11 +2400,20 @@ class AGFSContextFS:
                 with self.session_recovery_lock(node.uri, ctx) as lease:
                     self._write_node_files(node_path, node, expected_version, mutation_lease=lease)
             else:
-                self._write_node_files(node_path, node, expected_version)
+                staged_meta = self._write_node_files(node_path, node, expected_version)
             if create_only:
                 if create_event is not None:
                     from commit.outbox_store import serialize_outbox_event
 
+                    if self.dreaming_enabled:
+                        from index.index_record_builder import creation_metadata
+
+                        # Both copies of the event and the move confirmation must
+                        # use the identity assigned while staging the node.
+                        node = replace(node, metadata=self._context_metadata(staged_meta))
+                        creation = creation_metadata(node)
+                        for record in create_event.payload["records"]:
+                            record["metadata"].update(creation)
                     directory = node_path + self.DIR_OUTBOX
                     self._client.mkdir(directory)
                     self._client.write(f"{directory}/{create_event.event_id}.json", serialize_outbox_event(create_event))
@@ -2752,8 +2761,8 @@ class AGFSContextFS:
         meta_path: str | None = None,
         existing_meta: dict | None = None,
         mutation_lease: _ResourceMutationLease | None = None,
-    ) -> None:
-        """Write a complete node into an already-created directory."""
+    ) -> dict:
+        """Write a complete node and return the metadata written to disk."""
 
         def write_file(path: str, content: str) -> None:
             if mutation_lease is None:
@@ -2820,6 +2829,7 @@ class AGFSContextFS:
             meta["session_state_layout"] = layout
         meta_json = json.dumps(meta, ensure_ascii=False, indent=2)
         write_file(meta_path, meta_json)
+        return meta
 
     @staticmethod
     def _session_state_layout(node: ContextNode, relations_json: str) -> dict | None:

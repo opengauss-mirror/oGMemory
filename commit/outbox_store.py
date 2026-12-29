@@ -193,7 +193,11 @@ class OutboxStore:
                 return True
             raise
         created = identity.get("node_created_at")
-        return bool(created and created != normalize_creation_time(meta.get("created_at")))
+        # Older events used the logical creation time even for dreaming nodes.
+        return bool(created and created not in (
+            normalize_creation_time(meta.get("_storage_created_at")),
+            normalize_creation_time(meta.get("created_at")),
+        ))
 
     def _finish_lexical_pending(self, node_uri: str, event_id: str) -> None:
         if self._invalidate_lexical_scopes is not None:

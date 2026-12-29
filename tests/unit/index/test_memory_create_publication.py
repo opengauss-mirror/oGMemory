@@ -89,10 +89,22 @@ def test_live_create_blocks_certified_lexical_readiness(unavailable):
     assert observer.projection_is_quiescent(account_id=ctx.account_id) is True
 
 
-def test_lost_create_response_confirms_node_and_event_without_repeating_write():
-    client, fs, store = make_runtime()
+@pytest.mark.parametrize("dreaming", [False, True])
+@capture_outbox_events
+def test_lost_create_response_confirms_node_and_event_without_repeating_write(dreaming):
+    client, fs, _ = make_runtime()
+    fs.dreaming_enabled = dreaming
+    store = OutboxStore(client, fs, invalidate_lexical_scopes=Mock())
     ctx = request_context()
     api = MemoryWriteAPI(fs, NoModel(), store, directory_summary_enabled=False)
+
+    build = store.build_write_event
+
+    def build_with_logical_creation_time(node):
+        node.metadata["created_at"] = "2020-01-01T00:00:00+00:00"
+        return build(node)
+
+    store.build_write_event = build_with_logical_creation_time
 
     def lost_response(source, target):
         if ".create-" in source.rsplit("/", 1)[-1]:
@@ -102,3 +114,18 @@ def test_lost_create_response_confirms_node_and_event_without_repeating_write():
     uri = api.write_memory(memory("receiver"), ctx)["target_uri"]
     assert fs.read_node(uri, ctx).metadata["version"] == 1
     assert store.count_unfinished(ctx.account_id)["total"] == 1
+    (target, event_id), = current_outbox_events()
+    assert target == uri
+    node = fs.read_node(uri, ctx)
+    if dreaming:
+        assert node.metadata["_storage_created_at"] != node.metadata["created_at"]
+    (_, event), = store.list_pending_events([(uri, event_id)])
+    assert fs._canonical_index_records(event.payload["records"]) == fs._canonical_node_index_records(node)
+    queue = store._lexical_queue(ctx.account_id)
+    assert client.read(f"{queue}/{event_id}.json") == client.read(fs._uri_to_agfs_path(uri) + f".outbox/{event_id}.json")
+    restarted = AGFSContextFS(client, dreaming_enabled=dreaming)
+    restored = OutboxStore(client, restarted, invalidate_lexical_scopes=Mock())
+    worker = OutboxWorker(InMemoryVectorIndex(16), MockEmbedder(16), fs=restarted)
+    assert worker.run_once(restored, [ctx.account_id])["succeeded"] == 1
+    assert worker.run_once(restored, [ctx.account_id])["processed"] == 0
+    assert restored.get_event_status(uri, event_id) == "DONE"
