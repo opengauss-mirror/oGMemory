@@ -1484,18 +1484,21 @@ class ReadAPI:
             raise CoreValidationError("query", "query must not be empty")
         return self._pipeline.seed_retriever.embed_query(text, fatal_errors=fatal_errors)
 
-    def append_graph_supplement(self, items, query, stats, ctx, budget, formatter):
+    def append_graph_supplement(self, items, query, stats, ctx, budget, formatter, *, observe=False):
         supplement = getattr(self._pipeline,"_graph_supplement",None)
         if not (self._cfg.enable_graph_expansion and self._cfg.graph_supplement_enabled and supplement):
             return items
         try:
-            return supplement.deliver(items,query,stats,ctx,budget,formatter)
+            return supplement.deliver(items, query, stats, ctx, budget, formatter, observe=observe)
         except (OperationDeadlineExceededError, UsagePersistenceError):
             raise
         except Exception as exc:
             logger.warning("Graph delivery failed; preserving baseline: %s",exc)
-            stats["graph_supplement_delivery"] = dict(error=type(exc).__name__,added_uris=[],
-                                                      baseline_prefix_unchanged=True)
+            failures = stats.get("graph_supplement_delivery", {}).get("read_failures")
+            fallback = dict(error=type(exc).__name__, added_uris=[], baseline_prefix_unchanged=True)
+            if failures:
+                fallback["read_failures"] = failures
+            stats["graph_supplement_delivery"] = fallback
             return items
 
     def search_memory(
@@ -1558,9 +1561,14 @@ class ReadAPI:
                                     else not categories and not memory_directories)
                 if (self._message_evidence_provider is not None and include_evidence and result is not None
                         and not target_uri and not resource_type and context_type in (None, "MEMORY")):
-                    evidence = self._message_evidence_provider(query, ctx, top_k=final_top_k or top_k)
-                    if evidence is not None:
-                        result.message_evidence = evidence.to_dict()
+                    try:
+                        evidence = self._message_evidence_provider(query, ctx, top_k=final_top_k or top_k)
+                        if evidence is not None:
+                            result.message_evidence = evidence.to_dict()
+                    except (AccessDeniedError, PermissionError):
+                        result.message_evidence = None
+                        if getattr(self._cfg, "feedback_observation_enabled", False) is True:
+                            result._feedback_denied = getattr(result, "_feedback_denied", 0) + 1
 
             if include_debug and result is not None and hasattr(result.trace, "phase_metrics") and spans is not None:
                 result.trace.phase_metrics = search_phase_metrics(spans)

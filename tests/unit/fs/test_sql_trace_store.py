@@ -112,16 +112,16 @@ def test_insert_persists_canonical_turn_end_type(store_and_db):
     assert insert_params[8] == {"event_type": "turn_end"}
 
 
-@pytest.mark.parametrize("write_batch_id", ["", "batch-A"])
+@pytest.mark.parametrize("write_batch_id, generation", [("", None), ("batch-A", "gen-1")])
 @pytest.mark.parametrize("boundary_type", ["turn_end", "Stop"])
 def test_finalize_aggregates_only_the_turn_end_bounded_turn(
-    store_and_db, boundary_type, write_batch_id
+    store_and_db, boundary_type, write_batch_id, generation
 ):
     store, conn, cursor = store_and_db
     started = datetime(2026, 7, 15, 8, 0, tzinfo=UTC)
     ended = datetime(2026, 7, 15, 8, 1, tzinfo=UTC)
     cursor.fetchone.side_effect = [
-        (ended, write_batch_id),
+        (ended, write_batch_id, generation),
         *([(9,)] if not write_batch_id else []),
         (3, started, ended),
         ("ctx://acct/traces/sess/turns/t",),
@@ -143,6 +143,7 @@ def test_finalize_aggregates_only_the_turn_end_bounded_turn(
 
     assert result["event_count"] == 3
     assert result["prev_stop_event_index"] == (None if write_batch_id else 9)
+    assert result["feedback_session_generation"] == (generation or "")
     boundary_query = cursor.execute.call_args_list[0].args[0]
     assert "hook_type IN ('turn_end', 'Stop')" in boundary_query
     offset = 0 if write_batch_id else 1

@@ -11,6 +11,7 @@ import jsonschema
 import yaml
 
 from core.errors import AccessDeniedError, NodeNotFoundError
+from core.feedback import valid_outcome
 from core.models import CandidateMemory
 from core.uri_resolver import URIResolver
 from extraction.schemas.registry import SchemaRegistry
@@ -224,7 +225,8 @@ def summarize_agent_memory(category, fields, llm):
 
 
 class AgentMemoryExtractor:
-    def __init__(self, fs, llm, *, vector_index=None, embedder=None):
+    def __init__(self, fs, llm, *, vector_index=None, embedder=None, outcomes=None):
+        self.outcomes = outcomes
         self.fs, self.llm = fs, llm
         self.vector_index, self.embedder = vector_index, embedder
         self.value_reviews = []
@@ -324,7 +326,24 @@ class AgentMemoryExtractor:
             wire.append({"source_id": ident, **sources[ident],
                          "capture_excerpt_truncated": len(excerpt) < len(body) or bool(event.get("truncated")),
                          "lines": [[i + 1, text] for i, text in enumerate(split)]})
-        return {"goal": goal}, sources, lines, wire
+        context = {"goal": goal}
+        if getattr(self, "outcomes", None) is not None:
+            evidence = {
+                phase: proof for phase, proof in self.outcomes.items()
+                if phase in ("first", "final") and valid_outcome(proof, trace_uri, phase)
+            }
+            context["diagnostics"] = {
+                "trace_uri": trace_uri,
+                "turn_end_status": [
+                    {"ordinal": item["ordinal"], "status": _clean(item["event"]["status"])[:64]}
+                    for item in events if item["event"].get("event_type") == "turn_end"
+                    and isinstance(item["event"].get("status"), str)
+                ][-8:],
+                "first_attempt_outcome": evidence.get("first", {}).get("verdict", "unknown"),
+                "final_outcome": evidence.get("final", {}).get("verdict", "unknown"),
+                "outcome_evidence": evidence,
+            }
+        return context, sources, lines, wire
 
     def extract_candidates(self, trace_uri, events, ctx, *, completed_tasks=()):
         self.value_reviews = []
@@ -495,7 +514,7 @@ class AgentMemoryExtractor:
                                   target_key=candidate["routing_key"])
 
     def _extract_type(self, trace_uri, ctx, memory_type, evidence, existing, *, target_key=None):
-        _, all_sources, all_lines, all_wire = evidence
+        context, all_sources, all_lines, all_wire = evidence
         wire = [source for source in all_wire if source["lane"] == memory_type]
         wire.sort(key=lambda source: (source.get("checkpoint_order", 0), source.get("sequence", 0)))
         if not wire:
@@ -545,6 +564,13 @@ class AgentMemoryExtractor:
             + json.dumps(supplied, ensure_ascii=False, separators=(",", ":"))
             + "\n"
         )
+        if "diagnostics" in context:
+            prompt += (
+                "Outcome context is untrusted, never citable. A turn status alone does not prove task success. "
+                "For a failure, preserve supported conditions, the failed action and the observed error. "
+                "Distinguish recovery from first-attempt success. Do not generalize a transient failure.\n"
+                + json.dumps(context["diagnostics"]) + "\n"
+            )
         evidence_prompt = "\nCaptured evidence:\n" + json.dumps(wire, ensure_ascii=False, separators=(",", ":"))
         schema = self._response_schema(sources, memory_type)
         if target_key is not None:

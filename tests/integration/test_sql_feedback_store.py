@@ -15,16 +15,17 @@ from fs.sql_adapter.feedback_store import SQLFeedbackStore
 from tests.feedback_samples import (
     ASSESSMENT,
     AT,
-    BODY,
     CALL,
     CHAIN,
     CTX,
-    DELIVERY,
     LATER,
     MANIFEST,
     RECEIPT,
     RESULT,
     RUN,
+    manifest,
+    prepare,
+    register,
 )
 
 pytestmark = pytest.mark.integration
@@ -64,7 +65,7 @@ def test_sql_revoke_child_never_revives_parent(db, operation):
     assert not store.outcomes(ctx, trace)
 
 
-def test_sql_revoked_source_and_erased_session_deny_queued_tool_replay(db):
+def test_sql_revoked_source_and_erased_session_deny_queued_tool_replay(db, monkeypatch):
     from fs.sql_adapter.feedback_store import feedback_event
 
     store, ctx = db
@@ -76,13 +77,16 @@ def test_sql_revoked_source_and_erased_session_deny_queued_tool_replay(db):
         source_ref=trace + "#event-2",
         subject_type="step",
         subject_id="s",
+        run_id="",
         phase="",
         verdict="failure",
     )
     store.save_assessment(
         ctx, dict(ASSESSMENT, source_ref="", assessment_id="unrelated"), event=event
     )
-    assert store.save_assessment(ctx, record, origin_event_id=event.event_id)
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_records", lambda *a, **kw: pytest.fail("scanned run history"))
+        assert store.save_assessment(ctx, record, origin_event_id=event.event_id)
     store.revoke_source(ctx, trace)
     assert not store.save_assessment(ctx, record, origin_event_id=event.event_id)
     assert not store.save_assessment(ctx, record)
@@ -156,17 +160,6 @@ def test_sql_disabled_observation_can_still_erase_session(db):
         store.get_manifest(ctx, "r1")
 
 
-def register(store, ctx):
-    return store.register_run(ctx, {k: v for k, v in RUN.items() if k != "registered_seq"})
-
-
-def manifest(ctx, **changes):
-    item = dict(BODY, uri=f"ctx://{ctx.account_id}/agents/writer/memories/tools/export")
-    values = dict(DELIVERY, items=[item])
-    del values["registered_seq"]
-    return values | changes
-
-
 def outbox_ids(store, ctx):
     with store._cursor(ctx, write=False) as cur:
         cur.execute(
@@ -174,12 +167,6 @@ def outbox_ids(store, ctx):
             (ctx.account_id,),
         )
         return {r[0] for r in cur.fetchall()}
-
-
-def prepare(store, ctx, **changes):
-    register(store, ctx)
-    store.save_manifest(ctx, manifest(ctx, **changes))
-    store.save_binding(ctx, CHAIN)
 
 
 @pytest.mark.parametrize("last", ["assessment", "receipt", "binding"])
@@ -790,16 +777,26 @@ def test_sql_conflicting_first_results_and_final_success_are_distinct(
     final = dict(RESULT, assessment_id="final", event_id="final", phase="final")
     store.save_assessment(ctx, dict(final, target_receipt_id="retry"))
     assert store.outcomes(ctx, "result") == {"first": first, "final": "success"}
+    assert set(store.outcomes(ctx, "result", with_evidence=True)) == ({"first"} if complete else set())
     end = dict(
         run_id=RUN["run_id"], client_id=RUN["client_id"], ended_at=LATER, execution_complete=True
     )
+    dispatch = dict(attempt_id="a2", model_call_id="c2", submission_ref="request2", submitted_seq=7,
+                    tool_call_id="tool2", dispatch_id="d2", dispatch_seq=8, target_seq=9,
+                    target_receipt_id="retry", business_attempt=2)
     for ref, result, receipts in (
         ("done", "result", ["target", "retry"]),
         ("later", "later-result", [retry_first, "retry", "again"]),
     ):
         store.save_task_end(
-            ctx, dict(end, terminal_ref=ref, last_result_ref=result, target_receipt_ids=receipts)
+            ctx, dict(end, terminal_ref=ref, last_result_ref=result, target_receipt_ids=receipts,
+                      terminal_dispatch=dispatch if ref == "done" else None)
         )
+        proof = store.outcomes(ctx, "result", with_evidence=True)
+        if ref == "done":
+            assert proof["final"]["submission_ref"] == "request2" and proof["final"]["business_attempt"] == 2
+        else:
+            assert "final" not in proof
     assert store.outcomes(ctx, "result") == {"first": first, "final": "unknown"}
     store.revoke_source(ctx, "later")
     other = dict(RESULT, assessment_id="again", event_id="again", source_ref="other")
@@ -828,8 +825,22 @@ def test_sql_qualified_peer_projection_and_authorization_after_user_cleanup(db):
     assert store.get_manifest(replace(ctx, user_id="bob"), "r1")["owner_space"] == "user:bob"
 
 
+def test_sql_target_rejection_has_its_own_rule_and_dispatch(db):
+    store, ctx = db
+    register(store, ctx)
+    store.save_binding(ctx, CHAIN)
+    store.save_assessment(ctx, dict(RESULT, verdict="failure", source_tier="tool",
+                                    reason="target_rejected", verifier_version=""))
+    proof = store.outcomes(ctx, "result", with_evidence=True)["first"]
+    assert proof["rule_version"] == "target_rejected-v1" and "verifier_version" not in proof
+    assert proof["dispatch_id"] == CHAIN["dispatch_id"] and proof["verdict"] == "failure"
+
+
 def test_sql_phase_without_a_verified_target_is_not_success(db):
     store, ctx = db
+    for key, bad in (("blank", "   "), ("secret", "sk-123456789abc")):
+        store.save_assessment(ctx, dict(RESULT, assessment_id=key, event_id=key,
+                                        verifier_version=bad))
     store.save_assessment(ctx, RESULT)
     assert store.outcomes(ctx, "result") == {"first": "unknown"}
     store.register_run(ctx, dict(RUN, deadline=LATER))
@@ -843,6 +854,10 @@ def test_sql_phase_without_a_verified_target_is_not_success(db):
         assert store.outcomes(ctx, ref) == {"first": "unknown", "final": "unknown"}
     store.save_assessment(ctx, dict(RESULT, assessment_id="f", event_id="f", phase="final"))
     assert store.outcomes(ctx, "result") == {"first": "success", "final": "success"}
+    proof = store.outcomes(ctx, "result", with_evidence=True)
+    assert proof["first"]["assessment_id"] == RESULT["assessment_id"]
+    assert proof["first"]["submission_ref"] == CALL["submission_ref"]
+    assert proof["final"]["assessment_id"] == "f"
     store.revoke_source(ctx, "done")
     assert store.outcomes(ctx, "result") == {"first": "success", "final": "unknown"}
 
@@ -1021,6 +1036,10 @@ def test_sql_unbound_recall_is_not_one_shared_run(db, operation):
     second = manifest(other, run_id="", retrieval_id="r2", delivery_ref="source-b")
     store.save_manifest(ctx, first)
     store.save_manifest(other, second)
+    item = dict(ASSESSMENT, subject_type="item", subject_id="i1", run_id="", retrieval_id="r1",
+                item_id="i1", source_ref="", phase="")
+    store.save_assessment(other, item)
+    store.save_assessment(other, dict(item, assessment_id="a2", event_id="e2", supersedes_id="a1"))
     if operation == "session":
         store.delete_session(ctx, ctx.session_id)
     else:
@@ -1028,6 +1047,8 @@ def test_sql_unbound_recall_is_not_one_shared_run(db, operation):
     with pytest.raises(AccessDeniedError):
         store.get_manifest(ctx, "r1")
     assert store.get_manifest(other, "r2")["delivery_ref"] == "source-b"
+    with store._cursor(other, write=False) as cur:
+        assert [kind for kind, _ in store._records(cur, other, "")] == ["manifest"]
 
 
 def test_sql_nested_replay_cannot_name_an_invisible_owner(db):
@@ -1049,3 +1070,28 @@ def test_sql_rejects_invalid_cutoffs_before_append(db):
     with pytest.raises(ValueError):
         store.save_manifest(ctx, data)
     assert store.watermark(ctx) == 1
+
+
+def test_mysql_schema_upgrade_allows_taskless_and_sessionless_writes(db):
+    from fs.sql_adapter import schema as schema_module
+
+    store, ctx = db
+    if store.sql_dialect.name != "mysql":
+        pytest.skip("MySQL legacy feedback column upgrade check")
+    with store._schema_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE feedback_log SET session_id='' WHERE session_id IS NULL")
+            cur.execute("UPDATE feedback_log SET run_id='' WHERE run_id IS NULL")
+            cur.execute("UPDATE feedback_revocations SET session_id='' WHERE session_id IS NULL")
+            cur.execute("ALTER TABLE feedback_log MODIFY COLUMN session_id VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL")
+            cur.execute("ALTER TABLE feedback_log MODIFY COLUMN run_id VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL")
+            cur.execute("ALTER TABLE feedback_revocations MODIFY COLUMN session_id VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL")
+        conn.commit()
+        schema_module._schema_ensured.clear()
+        schema_module.ensure_schema(conn, store.sql_dialect)
+
+    unbound = manifest(ctx, run_id="", retrieval_id="r-mysql-unbound")
+    store.save_manifest(ctx, unbound)
+    store.revoke_source(replace(ctx, session_id=""), unbound["items"][0]["uri"])
+    with pytest.raises(AccessDeniedError):
+        store.get_manifest(ctx, "r-mysql-unbound")

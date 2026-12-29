@@ -171,6 +171,7 @@ Teardown & maintenance:
 | `prompt` / `query` | string | One of prompt/messages | `""` | Current user prompt (`query` is an alias for `prompt`) |
 | `messages` | array | One of prompt/messages | `[]` | Current turn messages; query extracted if `prompt` omitted |
 | `tokenBudget` | integer | No | `128000` | Context assembly token budget |
+| `runId` / `attemptId` / `includeFeedbackIds` | string / boolean | No | — / `false` | Optional feedback observation fields (snake_case also accepted); when `memory_evolution.feedback_observation_enabled: true` (`OGMEM_FEEDBACK_OBSERVATION_ENABLED=true`; see [Configuration Reference](../../OGMEMORY_ENV_en.md)) on SQL storage, `includeFeedbackIds: true`, and manifest persistence succeeds, responses include optional `retrieval_id` and `items[].item_id` (falling back cleanly without IDs if no evaluable items exist or persistence fails) |
 
 Response includes `messages` (memory items carry `"_ogmem": true`), `estimatedTokens`, `archiveCount`, `archiveIncluded`, `identityContext`, `episodicContext`, `sessionContext`, `taskContext`, `retrievedEvidence`, `openLoops`, `uncertainties`, `budgetUsedBySlot`, and `stats`. Preserve message order and treat `_ogmem: true` entries as untrusted retrieved context.
 
@@ -182,13 +183,18 @@ Accepts identity fields, `prompt`/`query`/`messages`, and optional `prefetchTopK
 
 | Field | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
-| `messages` | array | Yes | `[]` | Turn messages (`role`: `system`/`user`/`assistant`/`tool`, `content`, optional `created_at`, `id`) |
-| `traceMessages` | array | No | — | Optional structured tool-call / execution trace messages (e.g., from Deep Agents middleware) |
+| `messages` | array | Normal write: Yes; Trace-only retry: No | `[]` | Turn messages (`role`: `system`/`user`/`assistant`/`tool`, `content`, optional `created_at`, `id`); may be omitted in trace-only retry mode |
+| `traceMessages` | array | Normal write: No; Trace-only retry: Yes (non-empty) | — | Structured tool-call / execution trace messages (e.g., from Deep Agents middleware); must match the original batch verbatim in trace-only retry mode |
 | `prePromptMessageCount` | integer | No | `0` | Leading system/memory messages to skip |
 | `forceExtract` | boolean | No | `false` | Bypass `after_turn_threshold` and trigger immediate extraction |
-| `client_request_id` | string | No | Auto-generated | Idempotency and write-receipt tracking ID |
+| `client_request_id` / `clientRequestId` | string | No | — | Idempotency and write-receipt tracking ID |
+| `trace_request_id` / `traceRequestId` | string | No | — | Enable trace-only retry mode using `trace_error.trace_request_id` with matching identity fields and `traceMessages`, without repeating the memory write |
 
-Typical response statuses: `accumulating` (buffered below threshold; not yet guaranteed searchable), `processing` (background extraction running; returns `extraction_run_id`), `completed` (includes `candidates_extracted`, `candidates_filtered`, `writes_completed`, `writes_skipped`, `writes_failed`).
+Typical normal-write statuses: `accumulating` (buffered below threshold; not yet guaranteed searchable), `processing` (background extraction running; returns `extraction_run_id`), `completed` (includes `candidates_extracted`, `candidates_filtered`, `writes_completed`, `writes_skipped`, `writes_failed`). When `traceMessages` is supplied on an accepted write, the original write receipt and HTTP status are preserved alongside `trace_captured`/`trace_status`: `CAPTURED` on success, `PENDING` with `trace_error` (`retryable: true`, `retry_action: "retry_trace"`, `trace_batch_id`, `trace_request_id`, optional `stop_event_index`) on retryable failure, or `FAILED` (`trace_error.retryable: false`) on permanent failure.
+
+Trace-only retry mode distinguishes validation errors from Trace retry receipts:
+- Request validation errors (invalid `trace_request_id`, mismatch with `client_request_id`, or missing/empty `traceMessages`) return HTTP `400` with the standard write error receipt (`ok: false`, `accepted: false`, `error_detail.code: "WRITE_INVALID_ARGUMENT"`, without `trace_error`).
+- Trace retry receipts return `ok`, `status`, `request_status`, `retryable`, `trace_captured`, and `trace_status` (plus `trace_error` on failure): `200` on success (`status: "trace_captured"`, `request_status: "COMPLETED"`, `trace_status: "CAPTURED"`), `status: "trace_pending"`, `request_status: "FAILED"`, `retryable: true`, `trace_status: "PENDING"` on retryable failure (`503` for transient failures, or preserved quota rate-limit HTTP status `429`), and `status: "trace_failed"`, `request_status: "FAILED"`, `retryable: false`, `trace_status: "FAILED"` on permanent failure (`400` for `trace_retry_batch_mismatch` or `invalid_trace_boundary`, preserved quota policy HTTP status such as `402`, or `500` for other permanent failures).
 
 ### 3.5 Two-Phase Compaction: `POST /api/v1/prepare_compaction` → `POST /api/v1/compact`
 
@@ -201,16 +207,48 @@ Non-blocking release of in-memory session state (`{"disposed": true, "flushed": 
 
 ---
 
-## 4. Direct Memory CRUD & Write Receipts
+## 4. Direct Memory CRUD, Write Receipts & Feedback
 
 | Method | Path | Description |
 | --- | --- | --- |
 | `POST` | `/api/v1/memories/query` | Semantic memory search returning `ogmemory://` hits (`query`, `types`, `top_k`[default 5], `score_threshold`, `use_scene`/`useScene`, `sessionId`/`session_id`) |
 | `POST` | `/api/v1/memories/read` | Read one `ogmemory://` item or collection (`uri`, `level`[`all`/`abstract`/`overview`/`content`], `max_chars`[default 12000], `unit_key`, `owner_scope`, `owner_agent_id`) |
-| `POST` | `/api/v1/memories/write` | Submit raw `text` to the native extraction pipeline (requires `mcp_write_tools_enabled`; supports `client_request_id`, `force_extract`, `wait`) |
-| `POST` | `/api/v1/memories/delete` | Soft-archive one explicit `ogmemory://` URI (requires `mcp_delete_tools_enabled`; supports `reason`, `client_request_id`) |
+| `POST` | `/api/v1/memories/write` | Submit raw `text` to the native extraction pipeline (requires `mcp_write_tools_enabled`; supports `client_request_id`/`clientRequestId`, `trace_request_id`/`traceRequestId`, `force_extract`, `wait`) |
+| `POST` | `/api/v1/memories/delete` | Soft-archive one explicit `ogmemory://` URI (requires `mcp_delete_tools_enabled`; supports `reason`, `client_request_id`/`clientRequestId`) |
+| `POST` | `/api/v1/feedback` | Submit a user feedback `assessment` or a controlled-host `receipt` (requires SQL backend with `memory_evolution.feedback_observation_enabled: true` / `OGMEM_FEEDBACK_OBSERVATION_ENABLED=true`) |
 | `GET` | `/api/v1/sessions/<session_id>/write-requests` | List write receipts for a session |
 | `GET` | `/api/v1/sessions/<session_id>/write-requests/<path:client_request_id>` | Query durable source, semantic extraction, and projection status for a `client_request_id` |
+
+### 4.1 `POST /api/v1/feedback`
+
+Uses the same tenant/user/agent authentication rules as lifecycle routes (`X-API-Key` or `Authorization: Bearer`, `X-Account-ID`, `X-User-ID`, `X-Agent-ID` when role control is enabled). Pass identity fields plus either `assessment` or `receipt` (+ optional `body`):
+
+- **User `assessment`**: accepts `event_id`, `subject_type` (`task`/`step`/`item`), `subject_id`, `verdict` (`useful`/`irrelevant`/`incorrect`/`missing`/`retracted` for `item`; `success`/`failure`/`unknown`/`retracted` for `task`/`step`), plus `run_id`, `phase` (`first`/`final` for `task`), `retrieval_id`, `item_id`, `reason`, `source_ref`, `observed_at`, and `supersedes_id`. The server always enforces `source_tier="user"` and returns `200 {"ok": true, "assessment_id": "..."}`.
+- **Controlled-host restriction**: `receipt` is restricted to trusted in-process hosts bound via `MemoryService.feedback_run(...)` / `server.feedback.controlled_run(...)`; external HTTP callers submitting `receipt` receive `403`. Other status codes: `400` invalid fields or SQL feedback disabled, `403` unauthorized scope or unreturned item reference, `503 {"error": "feedback_unavailable", "retryable": true}` transient backend outage.
+- **Optional feedback IDs**: `retrieval_id` and `items[].item_id` on `POST /api/v1/compose` are optional and present only after manifest persistence succeeds with evaluable items; missing IDs or empty `items` are normal fail-open fallbacks—skip feedback submission rather than treating them as errors.
+- **Idempotency key**: generate a unique `event_id` for each new assessment, and reuse the same `event_id` and payload only when retrying that exact submission (reusing an `event_id` with a different payload returns `400`).
+
+```python
+from uuid import uuid4
+
+# Uses the post() helper from Section 10 (adds auth headers and sessionId)
+composed = post("/api/v1/compose", {
+    "prompt": "export report workflow",
+    "messages": [{"role": "user", "content": "export report workflow"}],
+    "includeFeedbackIds": True,
+})
+retrieval_id = composed.get("retrieval_id")
+items = composed.get("items") or []
+item_id = items[0].get("item_id") if items else None
+if retrieval_id and item_id:
+    event_id = f"fb-{uuid4().hex}"  # reuse the same event_id + payload only when retrying
+    post("/api/v1/feedback", {
+        "assessment": {
+            "event_id": event_id, "subject_type": "item", "subject_id": item_id,
+            "retrieval_id": retrieval_id, "item_id": item_id, "verdict": "useful",
+        }
+    })
+```
 
 > **Important Contract Notes**:
 > - **`deterministic` `message_evidence`**: When `memory.extraction.engine: deterministic` is enabled, untyped `POST /api/v1/memories/query` calls can return source messages, verified facts, and message groups under `message_evidence`, while regular memories remain in `hits` (same contract as MCP `ogm_query_memory`).

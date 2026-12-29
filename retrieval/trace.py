@@ -39,6 +39,7 @@ class RetrievalTrace:
     level_histogram: dict[str, int] = field(default_factory=dict)
     graph_expansion: dict = field(default_factory=dict)
     phase_metrics: dict = field(default_factory=dict)
+    feedback: dict | None = field(default=None, repr=False, compare=False)
 
     def add_stage(self, stage: StageTrace) -> None:
         self.stages.append(stage)

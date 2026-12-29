@@ -103,6 +103,8 @@ class TaskEnd(_Scoped):
     execution_complete: bool
     target_receipt_ids: list[str]
     last_result_ref: str
+    # Host-observed request and dispatch for the last receipt after a retry.
+    terminal_dispatch: dict | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -412,10 +414,34 @@ def is_task_result(row):
     ):
         return False
     if row["source_tier"] == "verifier":
-        return bool(row.get("verifier_version"))
+        version = row.get("verifier_version")
+        return isinstance(version, str) and bool(version.strip())
     if row["source_tier"] == "tool":
         return row["verdict"] == "failure" and row.get("reason") == "target_rejected"
     return row["source_tier"] == "user"
+
+
+_REQUEST = ("attempt_id", "model_call_id", "submission_ref")
+_DISPATCH = ("business_attempt", "tool_call_id", "dispatch_id", "target_receipt_id")
+_SEQUENCE = ("submitted_seq", "dispatch_seq", "target_seq")
+_REJECTION_RULE = "target_rejected-v1"
+
+
+def _valid_terminal_dispatch(end):
+    dispatch = end.get("terminal_dispatch")
+    if dispatch is None:
+        return True
+    receipts = end["target_receipt_ids"]
+    return (
+        isinstance(dispatch, dict)
+        and dispatch.keys() == set(_REQUEST + _DISPATCH + _SEQUENCE)
+        and all(type(dispatch[k]) is int for k in (*_SEQUENCE, "business_attempt"))
+        and all(isinstance(dispatch[k], str) and dispatch[k].strip()
+                for k in (*_REQUEST, "tool_call_id", "dispatch_id"))
+        and dispatch["business_attempt"] == len(receipts) > 1
+        and dispatch["target_receipt_id"] == receipts[-1]
+        and 0 < dispatch["submitted_seq"] < dispatch["dispatch_seq"] < dispatch["target_seq"]
+    )
 
 
 def complete_task_end(task_end):
@@ -431,6 +457,7 @@ def complete_task_end(task_end):
         and bool(targets)
         and all(isinstance(t, str) and t.strip() for t in targets)
         and len(set(targets)) == len(targets)
+        and _valid_terminal_dispatch(task_end)
     )
 
 
@@ -452,7 +479,7 @@ def resolve_task_end(run, binding, task_ends) -> TaskEndResolution:
     if not run or not binding or not run.get("deadline") or not _same_task(run, binding):
         return TaskEndResolution()
     deadline = timestamp(run["deadline"])
-    selected = history = None
+    selected = history = terminal_dispatch = None
     for end in task_ends:
         if (
             not _same_task(run, end)
@@ -465,6 +492,11 @@ def resolve_task_end(run, binding, task_ends) -> TaskEndResolution:
         if history is not None and current != history:
             return TaskEndResolution(conflict=True)
         history = current
+        # Legacy records neither supply nor invalidate an explicit dispatch.
+        if end.get("terminal_dispatch") is not None:
+            if terminal_dispatch is not None and end["terminal_dispatch"] != terminal_dispatch:
+                return TaskEndResolution(conflict=True)
+            terminal_dispatch = end["terminal_dispatch"]
         if end["terminal_ref"] == binding.get("terminal_ref"):
             selected = end
     if history is not None:
@@ -518,6 +550,90 @@ def task_evidence(row, run, binding, *, task_end: TaskEndResolution = TaskEndRes
             and timestamp(row["observed_at"]) <= timestamp(record["ended_at"])
         )
     return row["source_tier"] == "verifier" or bool(first_calls(run, binding))
+
+
+def valid_outcome(proof, trace_uri, phase):
+    """One allowlist for choosing evidence and admitting it to the extraction prompt."""
+    from core.trace_redaction import sanitize_trace_text
+
+    if not isinstance(proof, dict) or proof.get("source_ref") != trace_uri:
+        return False
+    attempt = proof.get("business_attempt")
+    if type(attempt) is not int or attempt < 1 or (phase == "first" and attempt != 1):
+        return False
+    fields = {"run_id", "assessment_id", "source_ref", "source_tier", "verdict", *_REQUEST, *_DISPATCH}
+    if proof.get("source_tier") == "tool":
+        if proof.get("verdict") != "failure" or proof.get("rule_version") != _REJECTION_RULE:
+            return False
+        fields.add("rule_version")
+    elif proof.get("source_tier") == "verifier" and proof.get("verdict") in ("success", "failure"):
+        fields.add("verifier_version")
+    else:
+        return False
+    return proof.keys() == fields and all(
+        isinstance(v, str) and v.strip() and len(v) <= 512 and sanitize_trace_text(v) == v
+        for k, v in proof.items() if k != "business_attempt"
+    )
+
+
+def outcome_proof(row, run, binding, task_end):
+    """Project an already qualified assessment onto its own received dispatch."""
+    if row["target_receipt_id"] == binding["target_receipt_id"]:
+        calls = first_calls(run, binding)
+        if not calls:
+            return None
+        request, dispatch = calls[-1], binding
+    else:
+        dispatch = (task_end.record or {}).get("terminal_dispatch")
+        if (
+            row["phase"] != "final" or not dispatch
+            or dispatch["target_receipt_id"] != row["target_receipt_id"]
+            or dispatch["dispatch_id"] == binding["dispatch_id"]
+            or type(binding["dispatch_seq"]) is not int
+            or type(binding["target_seq"]) is not int
+            or dispatch["target_seq"] <= binding["target_seq"]
+        ):
+            return None
+        occupied = {binding["dispatch_seq"], binding["target_seq"]}
+        occupied.update(
+            call[k] for call in binding["calls"] for k in ("reserved_seq", "submitted_seq")
+            if type(call.get(k)) is int
+        )
+        if dispatch["dispatch_seq"] in occupied or dispatch["target_seq"] in occupied:
+            return None
+        # A single response can dispatch multiple calls. A later submission,
+        # however, cannot reuse the original request or its attempt ID.
+        if dispatch["attempt_id"] == run["initial_attempt_id"]:
+            if not any(
+                all(call.get(k) == dispatch[k] for k in (*_REQUEST, "submitted_seq"))
+                and dispatch["tool_call_id"] in call.get("tool_call_ids", [])
+                and dispatch["tool_call_id"] != binding["tool_call_id"]
+                for call in first_calls(run, binding)
+            ):
+                return None
+        elif (
+            dispatch["submitted_seq"] <= binding["dispatch_seq"]
+            or dispatch["submitted_seq"] in occupied
+            or any(
+                call.get("model_call_id") == dispatch["model_call_id"]
+                or call.get("submission_ref") == dispatch["submission_ref"]
+                for call in binding["calls"]
+            )
+        ):
+            return None
+        request = dispatch
+    proof = {
+        **{k: row[k] for k in ("run_id", "assessment_id", "source_ref", "source_tier", "verdict")},
+        **{k: request[k] for k in _REQUEST},
+        **{k: dispatch[k] for k in _DISPATCH},
+        **({"rule_version": _REJECTION_RULE} if row["source_tier"] == "tool" else {"verifier_version": row["verifier_version"]}),
+    }
+    return proof if valid_outcome(proof, row["source_ref"], row["phase"]) else None
+
+
+def is_clean_text(value, *, max_length: int = 128, required: bool = False) -> bool:
+    """Validate a bounded single-token or plain text identifier without outer whitespace or NUL bytes."""
+    return isinstance(value, str) and (bool(value) or not required) and len(value) <= max_length and value == value.strip() and "\x00" not in value
 
 
 _SIGNATURE = ("task_signature", "signature_method", "signature_version", "signature_input_ref")

@@ -1,5 +1,6 @@
 """Connect finalized traces to typed agent memory through the existing outbox."""
 
+import logging
 from dataclasses import asdict
 from hashlib import sha256
 
@@ -21,6 +22,10 @@ from extraction.agent_memory import (
     agent_memory_registry,
     agent_memory_quota_error,
 )
+from fs.trace_contract import iter_skill_trace_pages
+
+
+logger = logging.getLogger(__name__)
 
 
 def trace_memory_event(trace_uri: str, ctx: RequestContext) -> OutboxEvent:
@@ -38,7 +43,7 @@ def trace_memory_event(trace_uri: str, ctx: RequestContext) -> OutboxEvent:
 
 def process_trace_memory(event, *, trace_store, outbox, fs, llm,
                          directory_summary_enabled=False, vector_index=None, embedder=None,
-                         require_model_quota=None):
+                         require_model_quota=None, get_feedback_store=None):
     """Persist reviewed proposals before writing their versioned memory units."""
     ctx = RequestContext(**event.payload["context"])
     trace_uri = event.payload["trace_uri"]
@@ -70,18 +75,18 @@ def process_trace_memory(event, *, trace_store, outbox, fs, llm,
             require_model_quota()
         try:
             events, cursor = [], 0
-            while True:
-                page = trace_store.read_skill_trace_event_page(
-                    account_id=ctx.account_id, evidence_uri=trace_uri,
-                    after_ordinal=cursor, limit=32,
-                )
+            for page in iter_skill_trace_pages(trace_store, account_id=ctx.account_id, evidence_uri=trace_uri, limit=32):
                 events.extend(page["events"])
-                if page["done"]:
-                    break
-                if page["next_ordinal"] <= cursor:
-                    raise ValueError("trace paging did not advance")
                 cursor = page["next_ordinal"]
-            extractor = AgentMemoryExtractor(fs, llm, vector_index=vector_index, embedder=embedder)
+            outcomes = None
+            if get_feedback_store is not None:
+                try:
+                    feedback_store = get_feedback_store()
+                    outcomes = feedback_store.outcomes(ctx, trace_uri, with_evidence=True) if feedback_store is not None else {}
+                except Exception as exc:
+                    outcomes = {}
+                    logger.warning("Trace outcome lookup failed (%s)", type(exc).__name__)
+            extractor = AgentMemoryExtractor(fs, llm, vector_index=vector_index, embedder=embedder, outcomes=outcomes)
         except Exception as exc:
             quota_error = agent_memory_quota_error(exc)
             if quota_error is not None:
@@ -162,7 +167,7 @@ def process_trace_memory(event, *, trace_store, outbox, fs, llm,
                     ),
                     extraction_failures=failures,
                     extraction_pending=bool(failures) or quota_error is not None,
-                    cursor=page["next_ordinal"],
+                    cursor=cursor,
                 )
         outbox.save_payload(event)
         if quota_error is not None:

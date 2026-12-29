@@ -842,6 +842,33 @@ class AGFSTraceEventStore:
     def _due(candidate: dict) -> bool:
         return _parse_time(candidate.get("next_attempt_at")) <= _now()
 
+    def find_event(
+        self,
+        *,
+        event_id: str,
+        account_id: str,
+        owner_space: str,
+        agent_id: str,
+        session_id: str,
+        hook_type: str,
+    ) -> dict | None:
+        """Return an already-persisted authenticated trace event without consuming write quota."""
+        with self._lock:
+            existing = self._read_record(account_id, "events", event_id, session_id)
+            if existing is None or (
+                existing.get("owner_space"),
+                existing.get("agent_id"),
+                existing.get("hook_type"),
+            ) != (owner_space, agent_id, hook_type):
+                return None
+            return {
+                "ok": True,
+                "event_id": existing["event_id"],
+                "uri": existing["uri"],
+                "event_index": int(existing["event_index"]),
+                "inserted": False,
+            }
+
     def insert(
         self,
         *,
@@ -928,6 +955,7 @@ class AGFSTraceEventStore:
         agent_id: str,
         session_id: str,
         stop_event_index: int,
+        expected_batch_id: str | None = None,
     ) -> dict:
         if not session_id or session_id == "unknown":
             raise ValueError("valid session_id is required")
@@ -961,6 +989,8 @@ class AGFSTraceEventStore:
             if stop is None:
                 raise ValueError("turn-end event not found")
             batch_id = stop["content"].get("write_batch_id", "")
+            if expected_batch_id and batch_id != expected_batch_id:
+                raise ValueError("turn-end batch mismatch")
             session_events = [
                 item for item in session_events
                 if item["content"].get("write_batch_id", "") == batch_id
@@ -1031,6 +1061,7 @@ class AGFSTraceEventStore:
                 "stop_event_index": stop_event_index,
                 "prev_stop_event_index": prev_stop,
                 "status": "finalized",
+                "feedback_session_generation": str((stop.get("content") or {}).get("feedback_session_generation") or ""),
             }
 
     def enqueue_skill_candidate_from_trace(

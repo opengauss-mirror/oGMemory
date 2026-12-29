@@ -59,6 +59,7 @@ class SessionTopicBuffer:
         self._session_id = session_id
         self._slots: dict[str, SlotContent] = {}
         self._pending_injection: list[SeedHit] | None = None
+        self._staged_injection: list[SeedHit] | None = None
         self._injected_uris: set[tuple[str, str]] = set()
         self._current_topic: TopicDetection | None = None
         self._injection_lock = RLock()
@@ -149,18 +150,24 @@ class SessionTopicBuffer:
                 self._pending_injection = [hit for hit in hits or []
                     if memory_identity(hit.uri, hit.metadata) not in self._injected_uris] or None
 
-    def set_pending_injection(self, hits: list[SeedHit]) -> None:
-        """Set pending prefetch results from PrefetchManager.
-
-        Args:
-            hits: List of SeedHit from L0 vector recall
-        """
+    def set_pending_injection(self, hits: list[SeedHit], *, staged: bool = False) -> None:
+        """Keep observed batches private until their manifest write completes."""
         with self._injection_lock:
-            self._pending_injection = hits
+            self._staged_injection = hits if staged else None
+            if not staged:
+                self._pending_injection = hits
+
+    def publish_injection(self, hits: list[SeedHit]) -> None:
+        """A late write must not replace a newer batch or undo a clear."""
+        with self._injection_lock:
+            if self._staged_injection is hits:
+                self._pending_injection = hits
+                self._staged_injection = None
 
     def clear_pending_injection(self) -> None:
         """Clear pending prefetch results after consumption."""
         with self._injection_lock:
+            self._staged_injection = None
             self._pending_injection = None
 
     # ---------------------------------------------------------------------

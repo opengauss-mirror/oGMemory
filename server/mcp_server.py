@@ -26,9 +26,12 @@ from pydantic import (
 from billing.context import billing_scope
 from billing.models import QuotaExceededError
 from core.write_contract import (
+    CLIENT_REQUEST_ID_MAX_LENGTH,
     error_fields,
+    normalize_client_request_id,
     normalize_write_result,
     public_write_result,
+    safe_client_request_id,
     write_http_status,
 )
 from features.tool_result_externalization.store_base import (
@@ -52,7 +55,9 @@ from server.mcp_security import (
     has_mcp_http_request,
     headers_from_mcp_context,
     identity_from_mcp_context,
+    request_bytes_from_mcp_context,
 )
+from server.payload_limits import validate_request_size
 from server.mcp_tools import delete_memory as delete_memory_tool
 from server.mcp_tools import delete_skill as delete_skill_tool
 from server.mcp_tools import edit_file as edit_file_tool
@@ -487,6 +492,9 @@ def create_mcp_server(
             BeforeValidator(_raw_string_argument),
             Field(description="Authorized agent scope; omit to use the configured default."),
         ] = None,
+        run_id: Annotated[str | None, Field(max_length=128, description="Host task ID shared across related calls.")] = None,
+        attempt_id: Annotated[str | None, Field(max_length=128)] = None,
+        include_feedback_ids: StrictBool = False,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
         """Semantically recall prior generic memory that may affect the current answer.
@@ -509,6 +517,9 @@ def create_mcp_server(
             use_scene=use_scene,
             session_id=session_id,
             agent_id=agent_id,
+            **({"run_id": run_id} if run_id else {}),
+            **({"attempt_id": attempt_id} if attempt_id else {}),
+            **({"include_feedback_ids": include_feedback_ids} if include_feedback_ids else {}),
             **_auth_kwargs_from_context(ctx),
         )
 
@@ -772,6 +783,11 @@ def create_mcp_server(
             BeforeValidator(_raw_string_argument),
             Field(description="Authorized agent scope; omit to use the configured default."),
         ] = None,
+        run_id: Annotated[str | None, Field(max_length=128, description="Host task ID shared across related calls.")] = None,
+        attempt_id: Annotated[str | None, Field(max_length=128)] = None,
+        include_feedback_ids: StrictBool = False,
+        source_retrieval_id: Annotated[str | None, Field(max_length=128)] = None,
+        source_item_id: Annotated[str | None, Field(max_length=128)] = None,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
         """Read an exact ogmemory:// URI when a search hit or list summary is insufficient.
@@ -801,6 +817,11 @@ def create_mcp_server(
             recover_original=recover_original,
             session_id=session_id,
             agent_id=agent_id,
+            **({"run_id": run_id} if run_id else {}),
+            **({"attempt_id": attempt_id} if attempt_id else {}),
+            **({"include_feedback_ids": include_feedback_ids} if include_feedback_ids else {}),
+            **({"source_retrieval_id": source_retrieval_id} if source_retrieval_id else {}),
+            **({"source_item_id": source_item_id} if source_item_id else {}),
             **_auth_kwargs_from_context(ctx),
         )
 
@@ -1107,6 +1128,16 @@ def create_mcp_server(
                     description="Optional stable ID for client-side retry correlation and audit."
                 ),
             ] = None,
+            trace_request_id: Annotated[
+                str | None,
+                BeforeValidator(_raw_string_argument),
+                Field(
+                    description=(
+                        "Optional reusable trace retry token returned in trace_error.trace_request_id. "
+                        "Resend the exact original session_id, agent_id, and text or messages to retry only the original trace batch without repeating the memory write."
+                    )
+                ),
+            ] = None,
             force_extract: Annotated[
                 bool,
                 Field(
@@ -1137,6 +1168,12 @@ def create_mcp_server(
             """
 
             validate_write_arguments(_raw_tool_arguments())
+            normalized_client_id = normalize_client_request_id(client_request_id, max_length=CLIENT_REQUEST_ID_MAX_LENGTH) or None
+            if trace_request_id is None and (http_bytes := request_bytes_from_mcp_context(ctx)) is not None:
+                from server.mcp_trace import trace_retry_request_fits
+
+                if not trace_retry_request_fits(http_bytes, runtime.max_request_body_size, normalized_client_id):
+                    raise ValueError(f"MCP request exceeds mcp_max_request_bytes ({runtime.max_request_body_size})")
             result = write_memory_tool(
                 service,
                 text=text,
@@ -1144,6 +1181,7 @@ def create_mcp_server(
                 session_id=session_id,
                 agent_id=agent_id,
                 client_request_id=client_request_id,
+                trace_request_id=trace_request_id,
                 force_extract=force_extract,
                 wait=wait,
                 **_auth_kwargs_from_context(ctx),
@@ -1152,6 +1190,21 @@ def create_mcp_server(
             return CallToolResult(content=[TextContent(type="text", text=json.dumps(result, ensure_ascii=False))],
                                   structuredContent=result,
                                   isError=result.get("request_status") in {"FAILED", "DEGRADED", "NEEDS_CONFIRMATION"})
+
+        from server.feedback import feedback_observation_supported
+
+        if feedback_observation_supported(cfg, service=service):
+            @mcp.tool(name="ogm_submit_feedback")
+            def submit_feedback(session_id: str, assessment: dict[str, Any] | None = None,
+                                receipt: dict[str, Any] | None = None, body: str | None = None,
+                                agent_id: str | None = None, ctx: Context | None = None) -> dict[str, Any]:
+                """Submit a user assessment or a regular injection receipt from a bound host."""
+                params = dict(session_id=session_id, agent_id=agent_id, assessment=assessment, receipt=receipt, body=body)
+                validate_request_size(service, params)
+                params["_ctx"] = build_mcp_context(
+                    service, {"session_id": session_id, "agent_id": agent_id}, **_auth_kwargs_from_context(ctx),
+                )
+                return service.submit_feedback(params)
 
         @mcp.tool(name="ogm_get_write_request_status")
         def get_write_request_status(session_id: str, client_request_id: str,
@@ -1473,7 +1526,7 @@ def create_mcp_http_app(mcp: Any, service: MemoryService):
             result = await anyio.to_thread.run_sync(service.dispose, params)
             return JSONResponse(public_write_result(result), status_code=write_http_status(result))
         except Exception as exc:
-            fields = error_fields(exc, str(params.get("clientRequestId") or params.get("client_request_id") or ""))
+            fields = error_fields(exc, safe_client_request_id(params))
             if fields["error_detail"]["code"] == "WRITE_INTERNAL_ERROR":
                 return _mcp_http_error_response(exc)
             result = normalize_write_result({"ok": False, "accepted": False, **fields},
@@ -1693,6 +1746,7 @@ class _MCPHttpTransportGuard:
             if not message.get("more_body", False):
                 break
 
+        scope.setdefault("state", {})["ogmem_mcp_request_bytes"] = received_bytes
         replay_messages = iter(
             [
                 {"type": "http.request", "body": bytes(body), "more_body": False},

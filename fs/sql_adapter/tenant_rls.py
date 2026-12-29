@@ -87,6 +87,7 @@ _STATIC_POLICIES = {
         )},
         "tool_result_artifacts": ("tenant_isolation", TOOL_RESULT_PREDICATE),
         "outbox_events": ("tenant_isolation", OUTBOX_PREDICATE),
+        "feedback_sessions": ("tenant_isolation", FEEDBACK_PREDICATE),
         "feedback_log": ("tenant_isolation", FEEDBACK_PREDICATE),
         "feedback_dependencies": ("tenant_isolation", FEEDBACK_PREDICATE),
         "feedback_revocations": ("tenant_isolation", FEEDBACK_PREDICATE),

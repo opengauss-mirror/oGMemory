@@ -852,13 +852,22 @@ CREATE TABLE IF NOT EXISTS feedback_clock (
     PRIMARY KEY (account_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
 
+-- Removing the active generation invalidates in-flight observations, including on session ID reuse.
+CREATE TABLE IF NOT EXISTS feedback_sessions (
+    account_id VARCHAR(128) NOT NULL,
+    owner_space VARCHAR(191) NOT NULL,
+    session_id VARCHAR(128) NOT NULL,
+    generation VARCHAR(32) NOT NULL,
+    PRIMARY KEY (account_id, owner_space, session_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+
 CREATE TABLE IF NOT EXISTS feedback_log (
     account_id VARCHAR(128) NOT NULL,
     owner_space VARCHAR(191) NOT NULL,
     agent_id VARCHAR(128) NOT NULL,
     scope_id VARCHAR(64) NOT NULL,
-    session_id VARCHAR(128) NOT NULL,
-    run_id VARCHAR(191) NOT NULL,
+    session_id VARCHAR(128),
+    run_id VARCHAR(191),
     kind VARCHAR(16) NOT NULL,
     entry_key VARCHAR(64) NOT NULL,
     event_key VARCHAR(64) NOT NULL,
@@ -869,6 +878,10 @@ CREATE TABLE IF NOT EXISTS feedback_log (
     PRIMARY KEY (account_id, seq),
     INDEX idx_feedback_log (account_id, scope_id, run_id, seq)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+
+CREATE INDEX idx_feedback_session ON feedback_log (account_id, owner_space, session_id, scope_id);
+CREATE INDEX idx_feedback_retrieval ON feedback_log
+    (account_id, scope_id, (CAST(payload->>'$.retrieval_id' AS CHAR(191)) COLLATE utf8mb4_0900_bin));
 
 CREATE TABLE IF NOT EXISTS feedback_utility_history (
     account_id VARCHAR(128) NOT NULL,
@@ -898,7 +911,8 @@ CREATE TABLE IF NOT EXISTS feedback_revocations (
     owner_space VARCHAR(191) NOT NULL,
     agent_id VARCHAR(128) NOT NULL,
     scope_id VARCHAR(64) NOT NULL,
-    session_id VARCHAR(128) NOT NULL,
+    session_id VARCHAR(128),
     source_hash VARCHAR(64) NOT NULL,
     PRIMARY KEY (account_id, scope_id, source_hash)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+CREATE INDEX idx_feedback_revocations_owner ON feedback_revocations (account_id, owner_space, agent_id, source_hash);

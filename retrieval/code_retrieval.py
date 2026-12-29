@@ -986,6 +986,7 @@ def format_code_evidence_entries(
     items: list[dict[str, Any]],
     *,
     body_budget_chars: int,
+    rendered_entries: list | None = None,
 ) -> list[str]:
     """Format code evidence while preserving every complete locator."""
 
@@ -1008,7 +1009,8 @@ def format_code_evidence_entries(
         ]
         qualifier_text = " | ".join(value for value in qualifiers if value)
         header = locator if not qualifier_text else f"{locator} | {qualifier_text}"
-        body = str(item.get("content") or item.get("overview") or item.get("abstract") or "")
+        field = next((k for k in ("content", "overview", "abstract") if item.get(k)), None)
+        original = body = str(item[field]) if field else ""
         if per_item_body and len(body) > per_item_body:
             marker = "\n... [code body clipped] ..."
             if per_item_body <= len(marker):
@@ -1017,6 +1019,11 @@ def format_code_evidence_entries(
                 body = body[: per_item_body - len(marker)].rstrip() + marker
         elif per_item_body == 0:
             body = ""
+        if rendered_entries is not None:
+            kind = "title" if not body else field
+            if body and field == "content":
+                kind = "full_content" if body == original else "passages"
+            rendered_entries.append((item, original, body, kind))
         entries.append(f"- [code] {header}" + (f"\n{body}" if body else ""))
     return entries
 

@@ -2,7 +2,7 @@
 
 [接入总览](../README_zh.md) · [协议兼容性](mcp-protocol-compatibility_zh.md) · [English](mcp_en.md) | 中文
 
-oGMemory 基于 MCP Python SDK 2.x（`mcp[cli]>=2.0.0,<3`）暴露 **19 个业务工具**与 **10 类 `ogmemory://` 资源 URI**，支持 stdio、Streamable HTTP 与旧版 SSE 三种传输方式。
+oGMemory 基于 MCP Python SDK 2.x（`mcp[cli]>=2.0.0,<3`）暴露 **20 个业务工具**与 **10 类 `ogmemory://` 资源 URI**，支持 stdio、Streamable HTTP 与旧版 SSE 三种传输方式。
 
 ---
 
@@ -55,7 +55,7 @@ mcp:
 
 ---
 
-## 2. 工具集（Toolset）与 19 个工具门控矩阵
+## 2. 工具集（Toolset）与 20 个工具门控矩阵
 
 oGMemory 提供 6 个工具集：`read-only`、`read-write`、`all`、`full`、`code` 与 `search-edit`。在 `read-only` 模式下可通过 `enable_write_tools` / `enable_delete_tools` 精细控制记忆与 Skill 写删；`code` 仅提供代码任务相关工具（源码编辑仍由 `enable_code_edit_tools` 控制），且屏蔽普通记忆写删开关。
 
@@ -85,6 +85,7 @@ oGMemory 提供 6 个工具集：`read-only`、`read-write`、`all`、`full`、`
 | 17 | `list_tool_result_artifacts` | 需开关 | 需开关 | 需开关 | 否 | 否 | 须开启 `tool_result_externalization.enabled: true` |
 | 18 | `read_tool_result_artifact` | 需开关 | 需开关 | 需开关 | 否 | 否 | 同上；按字节分页读取外置工具产物 |
 | 19 | `search_tool_result_artifacts` | 需开关 | 需开关 | 需开关 | 否 | 否 | 同上；检索外置工具产物的精确结构化片段 |
+| 20 | `ogm_submit_feedback` | 仅当 `enable_write_tools` | 是 | 是 | 否 | 否 | 需同时开启 `memory_evolution.feedback_observation_enabled: true`（等效环境变量 `OGMEM_FEEDBACK_OBSERVATION_ENABLED=true`，SQL 后端）；提交用户反馈或受控宿主回执 |
 
 ---
 
@@ -182,13 +183,13 @@ ogmem mcp --transport sse --host 0.0.0.0 --port 8191 --path /mcp
 
 ---
 
-## 4. 19 个 MCP 工具详解
+## 4. 20 个 MCP 工具详解
 
 ### 4.1 记忆读取与盘点（3 个）
 
 #### `ogm_query_memory`
 
-语义召回跨会话记忆。参数：`query`（必填）、`types`（可选，须为 `ogmemory://types` 公布的类型）、`top_k`（默认 `5`，范围 `1–20`）、`score_threshold`（可选）、`use_scene`（可选布尔值，控制是否启用场景记忆）、`session_id`、`agent_id`。
+语义召回跨会话记忆。参数：`query`（必填）、`types`（可选，须为 `ogmemory://types` 公布的类型）、`top_k`（默认 `5`，范围 `1–20`）、`score_threshold`（可选）、`use_scene`（可选布尔值，控制是否启用场景记忆）、`session_id`、`agent_id`，以及可选反馈观测参数 `run_id`、`attempt_id`、`include_feedback_ids`（默认 `false`；当 SQL 后端开启 `memory_evolution.feedback_observation_enabled: true` / `OGMEM_FEEDBACK_OBSERVATION_ENABLED=true` 且召回清单持久化成功、响应未超出 `max_response_chars` 预算时，设为 `true` 才会附加可选字段 `retrieval_id` 与各命中项 `item_id`，详见[配置参考](../../OGMEMORY_ENV.md)）。
 
 > **`deterministic` 抽取模式**：当服务端启用 `memory.extraction.engine: deterministic` 且请求未指定 `types` 时，响应中的 `message_evidence` 会返回命中的原始消息、已核验事实及消息分组，常规记忆仍从 `hits` 返回（与 `POST /api/v1/memories/query` 共用同一契约）。
 
@@ -198,18 +199,50 @@ ogmem mcp --transport sse --host 0.0.0.0 --port 8191 --path /mcp
 
 #### `ogm_read_memory`
 
-按精确 `ogmemory://` URI 读取记忆详情或集合内容。参数：`uri`（必填）、`level`（`abstract`/`overview`/`content`/`all`，默认 `all`）、`max_chars`（默认 `12000`，范围 `1–50000`）、`recover_original`（布尔值，默认 `false`；用于恢复被过滤器截断的工具输出原文）、`unit_key`（用于 Tool/Experience 命中项）、`owner_scope`、`owner_agent_id`、`session_id`、`agent_id`。
+按精确 `ogmemory://` URI 读取记忆详情或集合内容。参数：`uri`（必填）、`level`（`abstract`/`overview`/`content`/`all`，默认 `all`）、`max_chars`（默认 `12000`，范围 `1–50000`）、`recover_original`（布尔值，默认 `false`；用于恢复被过滤器截断的工具输出原文）、`unit_key`（用于 Tool/Experience 命中项）、`owner_scope`、`owner_agent_id`、`session_id`、`agent_id`，以及可选反馈观测参数 `run_id`、`attempt_id`、`include_feedback_ids`（默认 `false`）、`source_retrieval_id`、`source_item_id`（将精读结果关联回前序 `ogm_query_memory` 命中项）。
 
 > **Case 记忆来源消歧**：读取案例记忆时，应将查询命中返回的 `owner_scope: "user"` 或 `owner_agent_id` 与 `uri` 原样一并传入，防止用户空间与 Agent 空间同名案例冲突（`agent_id` 仍代表调用者 Agent）。`resources/read` 仅接受 URI，遇到歧义时请改用 `ogm_read_memory` 传入来源字段。在 `code` 工具集下，本工具仅开放 `recover_original=true` 用于恢复过滤后的工具输出。
 
-### 4.2 记忆写入、回执查询与遗忘（3 个）
+### 4.2 记忆写入、回执查询、反馈与遗忘（4 个）
 
 #### `ogm_write_memory`
 
-默认关闭（由 `read-write`/`all`/`full` 或 `enable_write_tools` 开启）。参数：`session_id`（必填）、`text` 或 `messages`（二选一，不可同传；`messages[].role` 为 `system`/`user`/`assistant`/`tool`）、`agent_id`、`client_request_id`、`force_extract`（默认 `false`）、`wait`（默认 `false`）。
+默认关闭（由 `read-write`/`all`/`full` 或 `enable_write_tools` 开启）。参数：`session_id`（必填）、`text` 或 `messages`（二选一，不可同传；`messages[].role` 为 `system`/`user`/`assistant`/`tool`）、`agent_id`、`client_request_id`、`trace_request_id`（可选，仅用于按 `trace_error.trace_request_id` 重试原 Trace 批次）、`force_extract`（默认 `false`）、`wait`（默认 `false`）。
 
-- 写入受理后，统一入口自动脱敏并按顺序记录本次消息 Trace（每条上限 10,000 字符），并以 `turn_end` 汇总提交；携带相同 `client_request_id` 重试会复用事件 ID。
-- 若返回 `request_status` 为 `FAILED`、`DEGRADED` 或 `NEEDS_CONFIRMATION`，MCP 响应的 `CallToolResult.isError` 将置为 `true` 并附带 `structuredContent`。
+- 写入受理后，统一入口自动脱敏并按顺序记录本次消息 Trace（每条上限 10,000 字符），并以 `turn_end` 汇总提交；携带相同 `client_request_id` 重试会复用事件 ID。若仅 Trace 捕获/入队可重试失败（`trace_captured=false`、`trace_status="PENDING"`），响应保留原写入回执并在 `trace_error.trace_request_id` 返回绑定原批次的重试标识（同时附带 `trace_batch_id` 与可选 `stop_event_index`）；不可重试失败则置 `trace_captured=false`、`trace_status="FAILED"` 且 `trace_error.retryable=false`。使用 `trace_request_id` 重试时须原样重发 `session_id`、`agent_id` 及 `text`/`messages`（如同时传 `client_request_id` 须与重试标识中的请求 ID 一致），仅处理原批次而不重复写入记忆。
+- 若返回 `request_status` 为 `FAILED`、`DEGRADED` 或 `NEEDS_CONFIRMATION`（含仅重试 Trace 失败），MCP 响应的 `CallToolResult.isError` 将置为 `true` 并附带 `structuredContent`。
+
+#### `ogm_submit_feedback`
+
+在非 `code`/`search-edit` 工具集、开启写工具且服务端配置 `memory_evolution.feedback_observation_enabled: true`（等效环境变量 `OGMEM_FEEDBACK_OBSERVATION_ENABLED=true`，SQL 存储，见[配置参考](../../OGMEMORY_ENV.md)）时注册。参数：`session_id`（必填）、`assessment`（用户评估对象）或 `receipt`（注入回执对象，可选附带 `body`）、`agent_id`。
+
+- **`assessment` 字段**：`event_id`、`subject_type`（`task`/`step`/`item`）、`subject_id`、`verdict`（`item` 为 `useful`/`irrelevant`/`incorrect`/`missing`/`retracted`，`task`/`step` 为 `success`/`failure`/`unknown`/`retracted`），按需提供 `run_id`、`phase`（`task` 必填 `first`/`final`）、`retrieval_id`、`item_id`（`item` 必填且须为已返回命中项）、`reason`、`source_ref`、`observed_at`、`supersedes_id`。服务端强制写入 `source_tier="user"`。
+- **受控宿主限制**：`receipt` 仅允许已在同一进程内通过 `MemoryService.feedback_run(...)` / `server.feedback.controlled_run(...)` 绑定任务运行的受控宿主提交；普通外部 MCP 客户端提交 `receipt` 会被拒绝（`AccessDeniedError`）。
+- **无标识回退**：召回响应中的 `retrieval_id` 与 `item_id` 均为可选字段（清单落盘失败或响应预算不足时会省略并回退基础结果），客户端应先检查二者存在再提交评价，缺少标识时跳过提交。
+- **幂等键约束**：每次新建评价须生成独立的 `event_id`；仅重试同一笔提交时保留原 `event_id` 与相同载荷（复用同一 `event_id` 提交不同内容会被拒绝）。
+
+最小召回 → 反馈示例：
+
+```python
+from uuid import uuid4
+
+res = await session.call_tool("ogm_query_memory", {
+    "query": "导出报表步骤", "session_id": "s-1", "include_feedback_ids": True,
+})
+data = res.structured_content or {}
+hits = data.get("hits") or []
+retrieval_id = data.get("retrieval_id")
+item_id = hits[0].get("item_id") if hits else None
+if retrieval_id and item_id:
+    event_id = f"fb-{uuid4().hex}"  # 仅在重试同一笔提交时复用原 event_id 与载荷
+    await session.call_tool("ogm_submit_feedback", {
+        "session_id": "s-1",
+        "assessment": {
+            "event_id": event_id, "subject_type": "item", "subject_id": item_id,
+            "retrieval_id": retrieval_id, "item_id": item_id, "verdict": "useful",
+        },
+    })
+```
 
 #### `ogm_get_write_request_status`
 
