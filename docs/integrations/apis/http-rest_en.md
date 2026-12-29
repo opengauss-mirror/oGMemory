@@ -189,10 +189,64 @@ Accepts identity fields, `prompt`/`query`/`messages`, and optional `prefetchTopK
 | `messages` | array | Yes | `[]` | Turn messages (`role`: `system`/`user`/`assistant`/`tool`, `content`, optional `created_at`, `id`) |
 | `traceMessages` | array | No | — | Optional structured tool-call / execution trace messages (e.g., from Deep Agents middleware) |
 | `prePromptMessageCount` | integer | No | `0` | Leading system/memory messages to skip |
-| `forceExtract` | boolean | No | `false` | Bypass `after_turn_threshold` and trigger immediate extraction |
-| `client_request_id` | string | No | Auto-generated | Idempotency and write-receipt tracking ID |
+| `forceExtract` | boolean | No | `false` | Set to `true` to bypass `after_turn_threshold`. This does not control whether the call waits. |
+| `clientRequestId` (or `client_request_id`) | string | No | — | Supply a unique nonempty ID (up to 128 characters) for each new request for idempotent retries and receipt lookup. |
+| `wait` | boolean | No | Unspecified | Whether to wait for extraction when triggered. See the write modes below. |
 
-Typical response statuses: `accumulating` (buffered below threshold; not yet guaranteed searchable), `processing` (background extraction running; returns `extraction_run_id`), `completed` (includes `candidates_extracted`, `candidates_filtered`, `writes_completed`, `writes_skipped`, `writes_failed`).
+#### Choose synchronous or asynchronous writes
+
+Use a unique `clientRequestId` for each new request and set `wait` explicitly.
+
+| Write mode | When the call returns | Concurrency limits |
+| --- | --- | --- |
+| Synchronous (`wait=true`) | If this turn triggers extraction, the call waits for extraction and commit. | Limit concurrency. Sessions share write slots, so even distinct sessions can time out with `409 SESSION_WRITE_BUSY`. |
+| Asynchronous queue (nonempty `clientRequestId` after trimming whitespace, `wait` set to JSON boolean `false`) | The call returns on acceptance. The background queue handles any extraction triggered by this turn. | Suitable for concurrent submissions. Background work still queues, and `409` responses remain possible under load. |
+
+With a request ID, omitting `wait` makes the call wait synchronously when extraction is triggered. To use the queue, set `wait=false` explicitly on new requests and keep the existing extraction policy.
+
+Without a request ID, setting `wait=false` or omitting `wait` can still start a background thread and return `processing`. This path bypasses the queue. Background extraction competes with incoming requests for shared write slots, so concurrent submissions can still receive `409 SESSION_WRITE_BUSY`.
+
+#### Extraction threshold
+
+Both modes use `after_turn_threshold` by default. Below the threshold, even `wait=true` may only buffer messages. If you did not supply a request ID, you may have no tracking ID in this case. Set `forceExtract=true` only to bypass the threshold for this turn.
+
+#### Asynchronous request and receipt
+
+This example uses the default threshold. To verify completion with this short message alone, add `"forceExtract": true` before the first POST. With the default threshold, check for completion after later messages trigger extraction. Waiting or polling alone does not trigger extraction.
+
+```json
+{
+  "sessionId": "demo-114",
+  "agentId": "agent-1",
+  "clientRequestId": "demo-114-turn-1",
+  "messages": [{"role": "user", "content": "I prefer uploading 100 records per batch."}],
+  "wait": false
+}
+```
+
+`status=accumulating` means messages are buffered and can appear even when background extraction has been triggered. `processing` indicates work in progress. A `completed` response can include `candidates_extracted`, `candidates_filtered`, `writes_completed`, `writes_skipped`, and `writes_failed`.
+
+**Check completion.** HTTP `202` with `accepted=true` confirms acceptance only. Neither `status=duplicate` nor `retry_action=none` proves extraction finished or warrants resubmitting with a new ID. Look up the receipt as the same tenant, user, and agent. For example, reuse the authentication, account, and user headers and specify the agent in the query string.
+
+```http
+GET /api/v1/sessions/demo-114/write-requests/demo-114-turn-1?agentId=agent-1
+```
+
+#### How to check completion
+
+A successful receipt GET returns HTTP `200`. Check `request_status` in the response body.
+
+| Receipt or action | What to do |
+| --- | --- |
+| Extraction was triggered and the receipt still shows `ACCEPTED`, or `retry_action=poll` | Query periodically with the original ID until your deadline. A newly queued request may initially show `source_status=BUFFERED` and `retry_action=none`. You can start checking before you see `poll`. |
+| `SUCCEEDED` | The request succeeded. Verify retrieval separately if you need to confirm searchability. |
+| `UNKNOWN` | Even `accepted=false` is inconclusive here. The original request may not yet be persisted. Check again within a time limit. If still uncertain, investigate manually without resubmitting automatically. |
+| `NEEDS_CONFIRMATION`, `DEGRADED`, or `retry_action=manual_review` in other states | Stop automatic retries and investigate manually. |
+
+#### When to retry a write
+
+- **If acceptance is unclear, check the receipt with the original request ID first.** This applies after a client timeout, an unusable response, `409 WRITE_REQUEST_IN_PROGRESS`, or `504 WRITE_DEADLINE_EXCEEDED`. The original request may still be running even if the POST returns `accepted=false` and `retry_same_request`. If the receipt shows `UNKNOWN`, check again until your deadline, then investigate manually if still uncertain. Do not resubmit automatically while the outcome is unclear.
+- For structured errors such as `409 SESSION_WRITE_BUSY` and `503 MIGRATION_MAINTENANCE`, check `error_detail.code`, `accepted`, and `retry_action`. Retry only if you have confirmed the original request was not accepted and the server indicates `retry_same_request`. Honor `Retry-After`, use exponential backoff with a retry limit, and keep the identity, session, request ID, messages, and operation parameters unchanged.
 
 ### 3.5 Two-Phase Compaction: `POST /api/v1/prepare_compaction` → `POST /api/v1/compact`
 
@@ -386,8 +440,10 @@ def before_model(user_text: str, messages: list[dict]) -> list[dict]:
         "tokenBudget": 32000,
     })["messages"]
 
-def after_model(user_text: str, assistant_text: str) -> dict:
+def after_model(user_text: str, assistant_text: str, request_id: str) -> dict:
     return post("/api/v1/after_turn", {
+        "clientRequestId": request_id,
+        "wait": False,
         "messages": [
             {"role": "user", "content": user_text},
             {"role": "assistant", "content": assistant_text},
@@ -395,4 +451,6 @@ def after_model(user_text: str, assistant_text: str) -> dict:
     })
 ```
 
-Production clients should use bounded exponential backoff for `408`, `429`, and `5xx`, never auto-retry `400`/`401`/`403`, and fail open on `compose`/write errors so the main conversation continues uninterrupted.
+If `after_model` raises `requests.HTTPError`, read the error body with `exc.response.json()` inside `except requests.HTTPError as exc`. Treat a missing or unparseable response as unknown acceptance.
+
+For `after_turn`, follow the retry rules in §3.4. For other endpoints, use bounded exponential backoff for `408`, `429`, and `5xx`. Never auto-retry `400`/`401`/`403`. Fail open on `compose`/write errors so the main conversation continues uninterrupted.
