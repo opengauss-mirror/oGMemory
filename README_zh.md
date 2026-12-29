@@ -1,6 +1,6 @@
 <div align="center">
 
-### oGMemory：面向 AI Agent 的 <br> 上下文生命周期引擎
+# oGMemory：面向 AI Agent 的 <br> 上下文生命周期引擎
 
 贯穿 Agent 循环的每一个阶段，<br>
 管理什么**进入**上下文窗口、什么**被保留**、什么**被淘汰**、以及什么能够被**重新召回**。<br>

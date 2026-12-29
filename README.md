@@ -1,6 +1,6 @@
 <div align="center">
 
-### oGMemory: A Context Lifecycle Engine <br> for AI Agents
+# oGMemory: A Context Lifecycle Engine <br> for AI Agents
 
 Throughout the agent loop, oGMemory manages what **enters** the context window, what **stays**, what gets **evicted**, and what the agent can **recall** later.<br>
 User memory, agent memory, team memory, scene memory, and multimodal memory. Three levels of retrieval. One virtual filesystem.<br>
