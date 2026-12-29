@@ -53,11 +53,15 @@ curl -fsS http://127.0.0.1:8090/api/v1/health
 X-API-Key: <tenant-key>          # 或 Authorization: Bearer <tenant-key>
 X-Account-ID: acct-1
 X-User-ID: user-1
-X-Agent-ID: agent-1              # 可选；生命周期接口亦接受请求体 agentId
 Content-Type: application/json
 ```
 
-`agentId` 必须位于当前用户可见的 Agent 列表中。可配置 `service.http_ip_allowlist` 限制来源 IP。
+**使用 Agent 身份写入、查询回执和召回时**，请保持租户、用户和 Agent 一致，并选择当前用户有权访问的 Agent。
+
+- 写入和召回（`POST /api/v1/after_turn`、`POST /api/v1/compose`）：在两个 JSON 请求体中都填写 `"agentId": "agent-1"`。这两个接口不会从 `X-Agent-ID` 请求头读取 Agent 身份。
+- 查询回执（`GET /api/v1/sessions/{session_id}/write-requests/{client_request_id}`）：使用写入时的会话 ID 和请求 ID，通过查询参数 `?agentId=agent-1` 或请求头 `X-Agent-ID: agent-1` 传入同一个 Agent ID。身份与回执所有者不匹配时，接口会返回 `403`。
+
+可配置 `service.http_ip_allowlist` 限制来源 IP。
 
 | HTTP 状态码 | 含义 |
 | --- | --- |

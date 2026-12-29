@@ -53,11 +53,15 @@ curl -fsS http://127.0.0.1:8090/api/v1/health
 X-API-Key: <tenant-key>          # Or Authorization: Bearer <tenant-key>
 X-Account-ID: acct-1
 X-User-ID: user-1
-X-Agent-ID: agent-1              # Optional; lifecycle routes also accept agentId in JSON body
 Content-Type: application/json
 ```
 
-`agentId` must belong to the authenticated user's visible agents. Optional IP filtering is controlled via `service.http_ip_allowlist`.
+**When acting as an agent**, use the same tenant, user, and agent for writes, receipt lookups, and recall. Choose an agent the user is authorized to access.
+
+- **Write and recall** (`POST /api/v1/after_turn` and `POST /api/v1/compose`): Include `"agentId": "agent-1"` in both JSON request bodies. Neither endpoint reads the agent identity from the `X-Agent-ID` header.
+- **Look up a receipt** (`GET /api/v1/sessions/{session_id}/write-requests/{client_request_id}`): Use the session ID and request ID from the write. Pass the same agent ID in the query string (`?agentId=agent-1`) or the `X-Agent-ID: agent-1` header. The endpoint returns `403` if the identity does not match the receipt owner.
+
+Use `service.http_ip_allowlist` to restrict source IP addresses.
 
 | HTTP Status | Meaning |
 | --- | --- |
