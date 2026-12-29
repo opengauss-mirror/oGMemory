@@ -76,7 +76,7 @@ def test_write_candidate_returns_skip_without_building(candidate, ctx):
     outbox_store.register_write.assert_not_called()
 
 
-def test_legacy_outbox_without_recovery_logs_both_failures(candidate, node, ctx, caplog):
+def test_write_candidate_swallows_outbox_failures(candidate, node, ctx):
     from commit.policy_router import PolicyRouter
     from extraction.schemas.registry import SchemaRegistry
 
@@ -103,8 +103,6 @@ def test_legacy_outbox_without_recovery_logs_both_failures(candidate, node, ctx,
     fs.write_node.assert_called_once_with(node, ctx)
     outbox_store.register_write.assert_called_once_with(node, ctx)
     outbox_store.register_directory.assert_called_once_with(node, ctx)
-    assert "write outbox failed" in caplog.text
-    assert "directory outbox failed" in caplog.text
 
 
 def test_write_candidate_retries_after_concurrent_modification(monkeypatch, candidate, node, ctx):

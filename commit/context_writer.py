@@ -11,7 +11,7 @@ from datetime import UTC, datetime
 from typing import cast
 
 from commit.archive_builder import ArchiveBuilder
-from commit.outbox_store import OutboxStore, supports_memory_projection
+from commit.outbox_store import OutboxStore
 from commit.policy_router import PolicyRouter
 from commit.write_receipts import (
     WriteDeadlineExceededError,
@@ -471,11 +471,12 @@ class ContextWriter:
                     register_once = self._get_real_method(self._outbox_store, "register_once")
                     event = (build_write_event(node) if build_write_event is not None
                              and persist_action in ("create", "merge") else None)
+                    create_memory = self._get_real_method(self._fs, "create_memory_with_outbox")
+                    publish_create = self._get_real_method(self._outbox_store, "publish_memory_create")
                     if candidate.write_operation_id and event is not None and (atomic_write_allowed or register_once):
                         from commit.write_receipts import PROJECTION_RECEIPTS_KEY
                         node.metadata.setdefault(PROJECTION_RECEIPTS_KEY, {})[candidate.write_operation_id] = {
                             "event_id": event.event_id}
-                    write_memory = self._get_real_method(self._outbox_store, "publish_memory")
                     if self._is_code_resource(node) and (
                         atomic_write is None
                         or not atomic_write_allowed
@@ -490,17 +491,17 @@ class ContextWriter:
                         and build_write_event is not None
                         and persist_action in ("create", "merge")
                     ):
-                        handles_event = True
+                        use_atomic = True
                         persist = atomic_write
                         write_args: tuple[object, ...] = (node, ctx, event)
-                    elif (not candidate.write_operation_id and node.context_type == "MEMORY"
-                          and event is not None and write_memory is not None
-                          and supports_memory_projection(self._fs)):
-                        handles_event = True
-                        persist = write_memory
-                        write_args = (node, ctx, event)
+                    elif (persist_action == "create" and node.context_type == "MEMORY"
+                          and not candidate.write_operation_id and node.metadata.get("_expected_version") == 0
+                          and event is not None and create_memory is not None and publish_create is not None):
+                        use_atomic = True
+                        persist = publish_create
+                        write_args = (node, ctx, event, create_memory)
                     else:
-                        handles_event = False
+                        use_atomic = False
                         persist = self._fs.write_node
                         write_args = (node, ctx)
                     _check_prewrite_deadline()
@@ -511,7 +512,7 @@ class ContextWriter:
                     try:
                         if on_persistence is not None:
                             on_persistence(True)
-                        registered = persist(*write_args)
+                        persist(*write_args)
                     except (ConcurrentModificationError, WriteRejectedBeforePersistenceError):
                         if on_persistence is not None:
                             on_persistence(False)
@@ -524,7 +525,7 @@ class ContextWriter:
                         raise
 
                     if event is not None and (
-                        handles_event or (candidate.write_operation_id and register_once is not None)
+                        use_atomic or (candidate.write_operation_id and register_once is not None)
                     ):
                         from commit.outbox_scope import record_persisted_event
                         record_persisted_event(node.uri, event.event_id)
@@ -533,14 +534,9 @@ class ContextWriter:
                     if cache_operation:
                         self._executed_ops.add(fp)
 
-                    if persist is write_memory and registered is False:
-                        plan.merged_fields["outbox_events"] = [[node.uri, event.event_id]]
-                        plan.merged_fields["status"] = "index_pending"
-                        if self._require_index_event:
-                            raise WriteOutcomeUnknownError("memory committed, index registration pending")
-
-                    # Adapters without integrated publication still register separately.
-                    if not handles_event and self._outbox_store and persist_action in ("create", "merge"):
+                    # Step 4: Outbox - register event for async index synchronization
+                    # Skip when atomic path already inserted the event in the same txn
+                    if not use_atomic and self._outbox_store and persist_action in ("create", "merge"):
                         try:
                             if candidate.write_operation_id and event is not None and register_once is not None:
                                 register_once(event, ctx)

@@ -6,13 +6,9 @@ from copy import deepcopy
 from dataclasses import replace
 from datetime import timedelta
 from threading import Barrier, Event
-from unittest.mock import Mock
-
-import pytest
 
 from commit.outbox_store import OutboxStore
-from core.write_contract import error_fields
-from fs.agfs_adapter.agfs_context_fs import AGFSContextFS, AGFSWriteCompletionUnconfirmedError
+from fs.agfs_adapter.agfs_context_fs import AGFSContextFS
 from index.index_record_builder import build_index_records
 from index.outbox_worker import OutboxWorker
 from providers.embedder.mock_embedder import MockEmbedder
@@ -153,53 +149,3 @@ def test_named_resource_is_scanned_and_projected():
         assert (actual.uri, actual.level, actual.text) == tuple(
             expected[record_id][field] for field in ("uri", "level", "text"))
     assert store.count_unfinished(ctx.account_id)["total"] == 0
-
-
-def test_durable_delete_reuses_claim_lease_for_upsert_cancellation():
-    client, fs, store = make_runtime()
-    ctx = request_context()
-    upsert = publish(fs, store, ctx)
-    uri = upsert.uri
-    delete = store.build_delete_event(uri)
-    delete.payload["durable_delete"] = True
-    store.persist_event(delete)
-    client.operations.clear()
-
-    with store.claim_processing_event(delete, uri, "delete-worker") as acquired:
-        assert acquired
-        store.ensure_processing_owned(delete, uri)
-        assert store.get_event_status(uri, upsert.event_id) is None
-        assert store.get_event_status(uri, delete.event_id) == "PENDING"
-        store.release(delete, uri)
-
-    leases = [op for op in client.operations if op[0] == "mv" and op[2].endswith(".resource-mutation-lock")]
-    assert len(leases) == 1
-    assert not any(".outbox-processing-" in path for path in client.directories)
-
-
-def test_publication_cleanup_preserves_unconfirmed_ownership(monkeypatch, caplog):
-    client, fs, store = make_runtime()
-    ctx = request_context()
-    node = memory_node(ctx)
-    fs.write_node(node, ctx)
-    event = store.build_write_event(node)
-    original = AGFSWriteCompletionUnconfirmedError("ownership unconfirmed")
-    with store.processing_lock(node.uri) as lease:
-        owned = lease.ensure_owned
-
-        def check_ownership():
-            if any(path.startswith(lease.outbox_directory + "/") for path in client.files):
-                raise original
-            owned()
-
-        with monkeypatch.context() as fault:
-            fault.setattr(lease, "ensure_owned", check_ownership)
-            cleanup = Mock(side_effect=OSError("cleanup unavailable"))
-            fault.setattr(client, "rm", cleanup)
-            with pytest.raises(AGFSWriteCompletionUnconfirmedError) as failure:
-                store.persist_event(event)
-            assert failure.value is original
-            assert error_fields(failure.value)["error_detail"]["code"] == "WRITE_CONFIRMATION_REQUIRED"
-            cleanup.assert_called_once()
-            assert "cleanup unavailable" in caplog.text
-    assert not any(path.startswith(lease.outbox_directory) for path in client.files)

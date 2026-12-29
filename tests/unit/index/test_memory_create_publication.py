@@ -1,0 +1,104 @@
+"""Publication and recovery of ordinary new AGFS memories."""
+
+from unittest.mock import Mock
+
+import pytest
+
+from commit.outbox_scope import capture_outbox_events, current_outbox_events
+from commit.outbox_store import OutboxStore
+from fs.agfs_adapter.agfs_context_fs import AGFSContextFS
+from index.index_record_builder import build_index_records
+from index.outbox_worker import OutboxWorker
+from providers.embedder.mock_embedder import MockEmbedder
+from providers.vector_index.in_memory_index import InMemoryVectorIndex
+from service.api import MemoryWriteAPI
+from tests.unit.commit.test_memory_identity import memory
+from tests.unit.commit.test_request_outbox_events import make_runtime, request_context
+from tests.unit.server.test_extraction_batch_recovery import NoModel
+
+
+@capture_outbox_events
+def test_create_publishes_one_durable_event_without_a_second_registration():
+    client, fs, store = make_runtime()
+    ctx = request_context()
+    store.persist_event = Mock(side_effect=OSError("registration unavailable"))
+    api = MemoryWriteAPI(fs, NoModel(), store, directory_summary_enabled=False)
+    result = api.write_memory(memory("receiver", content="Delivered."), ctx)
+    store.persist_event.assert_not_called()
+    (uri, event_id), = current_outbox_events()
+    assert uri == result["target_uri"]
+    restarted = AGFSContextFS(client)
+    restored = OutboxStore(client, restarted)
+    node = restarted.read_node(uri, ctx)
+    assert node.metadata["version"] == 1
+    assert restored.count_unfinished(ctx.account_id)["pending"] == 1
+    pending = restored.list_pending_events([(uri, event_id)])
+    assert pending == restored.list_pending(ctx.account_id)
+    index = InMemoryVectorIndex(16)
+    worker = OutboxWorker(index, MockEmbedder(16), fs=restarted)
+    assert worker.run_once(restored, [ctx.account_id], pending_events=pending)["succeeded"] == 1
+    assert restored.get_event_status(uri, event_id) == "DONE"
+    assert worker.run_once(restored, [ctx.account_id])["processed"] == 0
+    for record in build_index_records(node):
+        assert index.get_record(record.id).text == record.text
+
+
+def test_unpublished_create_is_invisible_to_pollers():
+    client, fs, store = make_runtime()
+    ctx = request_context()
+    api = MemoryWriteAPI(fs, NoModel(), store, directory_summary_enabled=False)
+
+    def interrupted(source, target):
+        if ".create-" in source.rsplit("/", 1)[-1]:
+            assert store.count_unfinished(ctx.account_id)["total"] == 0
+            assert store.list_pending(ctx.account_id) == []
+            raise OSError("create unpublished")
+
+    client.before_mv = interrupted
+    with pytest.raises(OSError, match="create unpublished"):
+        api.write_memory(memory("receiver"), ctx)
+    assert store.list_pending(ctx.account_id) == []
+    assert not any(".create-" in path for path in client.directories)
+
+
+@pytest.mark.parametrize("unavailable", [False, True])
+def test_live_create_blocks_certified_lexical_readiness(unavailable):
+    client, fs, _ = make_runtime()
+    ctx = request_context()
+    store = OutboxStore(client, fs, invalidate_lexical_scopes=Mock())
+    observer = OutboxStore(client, AGFSContextFS(client), invalidate_lexical_scopes=Mock())
+    assert observer.prepare_lexical_projection(account_id=ctx.account_id)
+    api = MemoryWriteAPI(fs, NoModel(), store, directory_summary_enabled=False)
+    if unavailable:
+        publish = store._publish_event_file
+        store._publish_event_file = Mock(side_effect=OSError("lexical unavailable"))
+        with pytest.raises(OSError, match="lexical unavailable"):
+            api.write_memory(memory("receiver"), ctx)
+        assert observer.list_pending(ctx.account_id) == []
+        assert observer.projection_is_quiescent(account_id=ctx.account_id) is True
+        assert not any(path.endswith("/content.md") for path in client.files)
+        store._publish_event_file = publish
+    result = api.write_memory(memory("receiver"), ctx)
+    assert fs.read_node(result["target_uri"], ctx).metadata["version"] == 1
+    assert observer.count_unfinished(ctx.account_id)["pending"] == 1
+    assert observer.projection_is_quiescent(account_id=ctx.account_id) is False
+
+    worker = OutboxWorker(InMemoryVectorIndex(16), MockEmbedder(16), fs=fs)
+    assert worker.run_once(observer, [ctx.account_id])["succeeded"] == 1
+    assert worker.run_once(observer, [ctx.account_id])["processed"] == 0
+    assert observer.projection_is_quiescent(account_id=ctx.account_id) is True
+
+
+def test_lost_create_response_confirms_node_and_event_without_repeating_write():
+    client, fs, store = make_runtime()
+    ctx = request_context()
+    api = MemoryWriteAPI(fs, NoModel(), store, directory_summary_enabled=False)
+
+    def lost_response(source, target):
+        if ".create-" in source.rsplit("/", 1)[-1]:
+            raise OSError("response lost")
+
+    client.after_mv = lost_response
+    uri = api.write_memory(memory("receiver"), ctx)["target_uri"]
+    assert fs.read_node(uri, ctx).metadata["version"] == 1
+    assert store.count_unfinished(ctx.account_id)["total"] == 1

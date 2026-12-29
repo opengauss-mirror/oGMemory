@@ -26,7 +26,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import PurePosixPath
 from threading import Event, Thread
-from typing import NamedTuple, cast
+from typing import cast
 from urllib.parse import unquote
 
 from pyagfs import AGFSClient
@@ -140,11 +140,6 @@ class _ResourceMutationLease:
             raise AGFSWriteCompletionUnconfirmedError(
                 f"lost AGFS code-resource mutation lock for {self.uri}"
             )
-
-
-class _MemoryProjection(NamedTuple):
-    event: OutboxEvent
-    lease: _ResourceMutationLease
 
 
 RESOURCE_LOCK_SUFFIX = ".resource-mutation-lock"
@@ -2326,50 +2321,21 @@ class AGFSContextFS:
             return raw.encode("utf-8")
         raise RuntimeError(f"invalid AGFS file payload: {path}")
 
-    @staticmethod
-    def _update_lock_path(node_path: str) -> str:
-        path = PurePosixPath(node_path.rstrip("/"))
-        return str(path.parent) + f"/.{path.name}.update-lock"
-
-    def memory_projection_committed(self, event: OutboxEvent, *, recover_stale: bool = False) -> bool:
-        node_path = self._uri_to_agfs_path(event.uri)
-        # A processing lease can change hands before the independent node
-        # update publishes its metadata. The old version cannot settle it.
-        lock_path = self._update_lock_path(node_path)
-        marker_path = lock_path + "/transaction.json"
-        marker = self._read_update_marker(marker_path)
-        metadata = self._read_existing_meta(node_path)
-        version = metadata.get("version", 0)
-        if marker is not None and version <= marker["expected_version"]:
-            if not recover_stale or not self._recover_update_lock(node_path, lock_path, marker_path):
-                raise ConcurrentModificationError(event.uri, marker["expected_version"], version)
-            # The writer may have committed before its staging file was retired.
-            # Recheck once, read-only, against the surviving metadata.
-            return self.memory_projection_committed(event)
-        return (metadata.get("uri") == event.uri and metadata.get("context_type") == "MEMORY"
-                and metadata.get("status") == NodeStatus.ACTIVE.value
-                and metadata.get("_projection_event_id") == event.event_id)
-
-    def validate_memory_projection(self, node: ContextNode, ctx: RequestContext, event: OutboxEvent) -> None:
-        """Validate before the publisher creates any lease or account-level files."""
-        self._validate_write_access(node.uri, ctx)
-        if (node.context_type != "MEMORY" or event.uri != node.uri
-                or event.event_type != "UPSERT_CONTEXT" or str(uuid.UUID(event.event_id)) != event.event_id):
-            raise ValueError("expected a memory UPSERT for this node")
-
-    def write_memory_with_projection(
-        self, node: ContextNode, ctx: RequestContext, event: OutboxEvent, *, lease,
+    def create_memory_with_outbox(
+        self, node: ContextNode, ctx: RequestContext, event: OutboxEvent, *, lease, before_publish,
     ) -> None:
-        """Bind a prepared UPSERT to the same commit point as the memory."""
-        self.validate_memory_projection(node, ctx, event)
-        self._write_node(node, ctx, projection=_MemoryProjection(event, lease))
+        """Only a new memory can publish all node files and a pending event by directory move."""
+        if (node.context_type != "MEMORY" or node.metadata.get("_expected_version") != 0
+                or event.uri != node.uri or event.event_type != EventType.UPSERT_CONTEXT.value
+                or event.status != "PENDING" or str(uuid.UUID(event.event_id)) != event.event_id):
+            raise ValueError("expected a new memory and its pending UPSERT")
+        self._write_node(node, ctx, create_event=event, lease=lease, before_publish=before_publish)
 
     def write_node(self, node: ContextNode, ctx: RequestContext) -> None:
-        self._validate_write_access(node.uri, ctx)
         self._write_node(node, ctx)
 
     def _write_node(
-        self, node: ContextNode, ctx: RequestContext, *, projection: _MemoryProjection | None = None,
+        self, node: ContextNode, ctx: RequestContext, *, create_event=None, lease=None, before_publish=None,
     ) -> None:
         """Write a node to AGFS with atomic 4-step write order.
 
@@ -2386,6 +2352,8 @@ class AGFSContextFS:
         Raises:
             AccessDeniedError: If account_id doesn't match URI prefix
         """
+        # Step 0: Access control check
+        self._validate_write_access(node.uri, ctx)
         if self.dreaming_enabled and (relations := node.metadata.get("_relations")):
             from fs.agfs_adapter.dreaming import bind_relation_target
 
@@ -2404,7 +2372,7 @@ class AGFSContextFS:
         final_node_path = self._uri_to_agfs_path(node.uri)
         create_only = expected_version == 0
         if expected_version is not None and not create_only:
-            self._replace_node(final_node_path, node, expected_version, projection=projection)
+            self._replace_node(final_node_path, node, expected_version)
             if self._on_node_change is not None:
                 self._on_node_change(node.uri)
             return
@@ -2415,21 +2383,16 @@ class AGFSContextFS:
             final_path = PurePosixPath(final_node_path.rstrip("/"))
             parent_path = str(final_path.parent) + "/"
             self._mkdir_p(parent_path)
-            if projection is not None:
-                # Takeover must retire the unpublished directory before lexical
-                # reconciliation can drop the account's preparation marker.
-                projection.lease.ensure_owned()
-                parent_path = projection.lease.outbox_directory + "/"
-            staging_path = (
-                f"{parent_path}.{final_path.name}.create-{uuid.uuid4().hex}/"
-            )
+            if create_event is not None:
+                parent_path = lease.outbox_directory + "/"
+            staging_path = f"{parent_path}.{final_path.name}.create-{uuid.uuid4().hex}/"
             node_path = staging_path
         else:
             node_path = final_node_path
 
         try:
-            if create_only and projection is not None:
-                # Never recreate a retired lease directory via recursive mkdir.
+            if create_event is not None:
+                lease.ensure_owned()
                 self._client.mkdir(node_path.rstrip("/"))
             else:
                 self._mkdir_p(node_path)
@@ -2437,24 +2400,41 @@ class AGFSContextFS:
                 with self.session_recovery_lock(node.uri, ctx) as lease:
                     self._write_node_files(node_path, node, expected_version, mutation_lease=lease)
             else:
-                self._write_node_files(node_path, node, expected_version, projection=projection)
+                self._write_node_files(node_path, node, expected_version)
             if create_only:
-                if projection is not None:
-                    projection.lease.ensure_owned()
+                if create_event is not None:
+                    from commit.outbox_store import serialize_outbox_event
+
+                    directory = node_path + self.DIR_OUTBOX
+                    self._client.mkdir(directory)
+                    self._client.write(f"{directory}/{create_event.event_id}.json", serialize_outbox_event(create_event))
+                    before_publish()
+                    lease.ensure_owned()
                 try:
                     self._client.mv(
                         node_path.rstrip("/"), final_node_path.rstrip("/")
                     )
-                except AGFSClientError as exc:
-                    if rejection_status(exc) != 409:
+                except Exception as exc:
+                    if rejection_status(exc) == 409:
+                        try:
+                            existing = json.loads(self._read_file(final_node_path + self.FILE_META))
+                        except (NodeNotFoundError, json.JSONDecodeError):
+                            raise exc
+                        raise _settled_agfs_rejection(
+                            ConcurrentModificationError(node.uri, 0, existing.get("version", 1))
+                        ) from exc
+                    if create_event is None:
                         raise
                     try:
-                        existing = json.loads(
-                            self._read_file(final_node_path + self.FILE_META)
+                        outcome = self._inspect_new_code_resource_publish(
+                            node, ctx, create_event, self._canonical_node_index_records(node),
                         )
-                    except (NodeNotFoundError, json.JSONDecodeError):
-                        raise exc
-                    raise _settled_agfs_rejection(ConcurrentModificationError(node.uri, 0, existing.get("version", 1))) from exc
+                    except Exception as inspect_exc:
+                        raise AGFSWriteCompletionUnconfirmedError("memory publication unconfirmed") from inspect_exc
+                    if outcome == "ABSENT":
+                        raise
+                    if outcome != "COMMITTED":
+                        raise AGFSWriteCompletionUnconfirmedError("memory publication unconfirmed") from exc
         except BaseException as exc:
             body_error = exc
             raise
@@ -2474,13 +2454,14 @@ class AGFSContextFS:
         node: ContextNode,
         expected_version: int,
         *,
-        projection: _MemoryProjection | None = None,
         update_metadata: Callable[[dict], None] | None = None,
     ) -> None:
         """Publish a version-checked replacement through an atomic metadata swap."""
 
+        final_path = PurePosixPath(final_node_path.rstrip("/"))
+        parent_path = str(final_path.parent) + "/"
         token = uuid.uuid4().hex
-        lock_path = self._update_lock_path(final_node_path)
+        lock_path = f"{parent_path}.{final_path.name}.update-lock"
         candidate_lock_path = f"{lock_path}-{token}"
         marker_path = lock_path + "/transaction.json"
         temporary_meta_path = final_node_path + f".meta.update-{token}.json"
@@ -2551,7 +2532,6 @@ class AGFSContextFS:
                     final_node_path,
                     node,
                     expected_version,
-                    projection=projection,
                     meta_path=temporary_meta_path,
                     existing_meta=metadata,
                 )
@@ -2769,7 +2749,6 @@ class AGFSContextFS:
         node: ContextNode,
         expected_version: int | None,
         *,
-        projection: _MemoryProjection | None = None,
         meta_path: str | None = None,
         existing_meta: dict | None = None,
         mutation_lease: _ResourceMutationLease | None = None,
@@ -2818,29 +2797,6 @@ class AGFSContextFS:
                             and stored_meta.get("uri") == node.uri
                             and stored_meta.get("session_state_layout") == layout)
 
-        if projection is not None:
-            from commit.outbox_store import prepared_memory_name, serialize_outbox_event
-
-            # Stage before changing any payload. Only the committed metadata
-            # authorizes promotion, including after a lost write response.
-            directory = node_path + self.DIR_OUTBOX
-            if expected_version == 0:
-                self._client.mkdir(directory)
-            else:
-                self._mkdir_p(directory)
-            prepared = directory + "/" + prepared_memory_name(projection.event.event_id)
-            temporary = prepared + ".tmp"
-            try:
-                self._client.write(temporary, serialize_outbox_event(projection.event))
-                self._client.mv(temporary, prepared)
-            except Exception:
-                self._remove_file_if_present(temporary)
-                raise
-
-            # Once visible, the node preparation blocks lexical cleanup.
-            # Confirm ownership after publishing it and before changing payload.
-            projection.lease.ensure_owned()
-
         # Step ①: Write content.md (largest file, do first)
         # If this fails, no .meta.json exists, node doesn't exist → skip in repair
         write_file(content_path, node.content)
@@ -2860,8 +2816,6 @@ class AGFSContextFS:
         meta = self._build_node_metadata(
             node, expected_version, existing_meta=stored_meta if isinstance(stored_meta, dict) else None,
         )
-        if projection is not None:
-            meta["_projection_event_id"] = projection.event.event_id
         if layout is not None:
             meta["session_state_layout"] = layout
         meta_json = json.dumps(meta, ensure_ascii=False, indent=2)
@@ -2937,7 +2891,8 @@ class AGFSContextFS:
         """Read payload fields from one completed node publication."""
         self._ensure_accessible(uri, ctx)
         node_path = self._uri_to_agfs_path(uri)
-        lock_path = self._update_lock_path(node_path)
+        final_path = PurePosixPath(node_path.rstrip("/"))
+        lock_path = str(final_path.parent) + f"/.{final_path.name}.update-lock"
         marker_path = lock_path + "/transaction.json"
         deadline = time.monotonic() + _RESOURCE_MUTATION_LOCK_TIMEOUT_SECONDS
         observed_version = 0
