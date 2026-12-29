@@ -101,3 +101,16 @@ def test_mysql_dialect_relaxes_legacy_feedback_not_null_columns():
     current = _Cur([[]])
     d._migrate_feedback_nullable_columns(current)
     assert len(current.statements) == 1
+
+
+def test_mysql_dialect_widens_legacy_owner_space_columns():
+    d = MySQLDialect()
+    legacy = _Cur([[("trace_events",), ("trace_sessions",)]])
+    d._widen_owner_space_columns(legacy)
+    assert [s for s, _ in legacy.statements[1:]] == [
+        "ALTER TABLE trace_events MODIFY COLUMN owner_space VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL",
+        "ALTER TABLE trace_sessions MODIFY COLUMN owner_space VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL",
+    ]
+    current = _Cur([[]])
+    d._widen_owner_space_columns(current)
+    assert len(current.statements) == 1
