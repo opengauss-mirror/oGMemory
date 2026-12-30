@@ -223,6 +223,27 @@ const acceptedTurn = {
   messages: [{ role: "user", content: "Remember blue." }, { role: "assistant", content: "OK" }],
 };
 
+test("compose logs only the session whose recall ultimately failed", async t => {
+  const errors = [];
+  t.mock.method(console, "error", line => errors.push(line));
+  const attempts = new Map();
+  const { url } = await receiptServer(t, false, "fixture", ({ sessionId }) => {
+    const attempt = (attempts.get(sessionId) ?? 0) + 1;
+    attempts.set(sessionId, attempt);
+    if (sessionId === "q1" && attempt === 2) return [502, {}];
+    if (sessionId === "q2" && attempt === 1) return [503, { status: "processing", retryable: true }];
+    return [200, { messages: [] }];
+  });
+  const engine = receiptEngine(url);
+  const recall = sessionId => engine.assemble({ sessionId, sessionKey: `agent:main:${sessionId}`, messages: [] });
+  await recall("q1");
+  await Promise.all([recall("q1"), recall("q2"), recall("q3")]);
+  assert.equal(attempts.get("q2"), 2);
+  const failures = errors.filter(line => line.includes("compose returned null"));
+  assert.equal(failures.length, 1);
+  assert.match(failures[0], /sessionKey=agent:main:q1, sessionId=q1\b/);
+});
+
 test("commitTurn distinguishes identical turns and replays the same request after recreation", async (t) => {
   const seen = new Set();
   const { url, calls } = await receiptServer(t, false, "fixture", ({ clientRequestId }) => {
