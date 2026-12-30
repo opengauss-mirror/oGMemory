@@ -13,7 +13,7 @@ oGMemory 的全部特性可通过三类入口体验：**已对接的 Agent 客�
 | 能力域 | 推荐体验入口 | 覆盖能力与主要观测点 |
 | --- | --- | --- |
 | [记忆生命周期管理指南](memory-lifecycle.md) | **已对接 Agent** + **记忆前台** + CLI/API | Agent 跨会话写入与事实更正、Memory Viewer 目录树（L0/L1/L2）与 Dreaming 元数据核对、memoryBot/MCP 遗忘、AGFS CacheFS 读加速观测 |
-| [记忆检索与上下文治理指南](retrieval-and-context.md) | **已对接 Agent** + **记忆前台** + API | Memory Viewer 语义/混合检索预览、Agent 分层召回（L0→L1→L2）、混合 BM25 / 无向量 / JEV 重排对比、宿主压缩 Hook / 两阶段压缩与超长工具结果外置化 |
+| [记忆检索与上下文治理指南](retrieval-and-context.md) | **已对接 Agent** + **记忆前台** + API | Memory Viewer 语义/混合检索预览、Agent 分层召回（L0→L1→L2）、混合 BM25 / 无向量 / JEV 重排与片段筛选、宿主压缩 Hook / 两阶段压缩与超长工具结果外置化 |
 | [技能沉淀与 Agent 经验记忆指南](skills-and-agent-memory.md) | **已对接 Agent** + **记忆前台** + CLI | Viewer **Agent Skill** 浏览 `imported`/`generated` 技能、Agent 执行轨迹自动沉淀与 `ogmem skill sync` 同步复用、Agent 工具与经验记忆（`tool_evidence` / `experience`）召回 |
 | [记忆关系图与场景记忆指南](graph-and-scenes.md) | **已对接 Agent** + **记忆前台** + API | Agent 依赖链跨轮次写入与 1/2 跳扩展召回、Memory Viewer **场景记忆（`#scenes`）**浏览时间脉络与关联成员、场景热更新与自动聚类 |
 | [代码理解与知识库文档指南](code-and-knowledge.md) | **已对接 Coding Agent（MCP）** + **记忆前台** | Coding Agent 经 MCP 调用 `ogm_search_code` / `ogm_edit_file` 完成源码定位与精确编辑；Viewer **资源管理（`#knowledge`）**与 memoryBot 可视化管理知识库、权限与文档检索 |

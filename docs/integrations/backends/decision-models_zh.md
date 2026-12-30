@@ -33,24 +33,37 @@ decision:
 - `timeout_seconds` 为单次请求 I/O 超时。在已有操作截止时间（deadline）内，网络超时会自动截断至剩余时间；到期按截止时间错误而非供应商错误上报，且不会创建新的全局流水线预算。
 - `DecisionBatch` 返回耗时与供应商响应（含用量元数据）用于诊断。传输错误仅暴露安全错误类与 HTTP 状态码；每次实际请求记录一条独立 Decision 用量事件，并按当前账户/owner 持久化，与 LLM 和 Embedding 用量分账统计。
 
-## 可选检索重排
+<a id="可选检索重排"></a>
 
-仅配置 `decision` 不会自动开启检索重排，需显式启用：
+## 可选检索重排与片段筛选
+
+两个开关默认均为 `false`，独立于 `fast`、`eager`、`lazy` 抽取模式和抽取工具选型。启用任一项都需要有效的 `decision` 配置。以下示例同时开启两项。将字段合入现有 YAML 的对应段，在服务进程中设置 `OGMEM_DECISION_API_KEY`。生产环境按进程缓存配置。更改 YAML 或环境变量后，须重启所有相关服务进程才能生效。请先确认端点有权处理查询、记忆正文和相关元数据。
 
 ```yaml
+decision:
+  provider: jev
+  base_url: https://ai-gateway.vercel.sh/typesafe
+  model: typesafe-ai/jev-1.14.0
+  timeout_seconds: 30
 retrieval:
   decision_rerank_enabled: true
+  passage_selection_enabled: true
 ```
 
-- 默认值为 `false`，启用时要求存在合法的 `decision` 配置块。
-- YAML 优先级高于环境变量 `OGMEM_RETRIEVAL_DECISION_RERANK_ENABLED`。
-- 与抽取模式（`fast`/`eager`/`lazy`）相互独立。
-- 通用模型（包括 `typesafe-ai/jev`、`multilingual`）保留原有单请求协议，只排序，不淘汰。 `jev-1.14.0` 和 `typesafe-ai/jev-1.14.0` 仅评分授权读取后正文非空白的普通记忆与摘要，排除代码、技能、图邻居及场景扩展；合格候选不足两条时不发请求。
-- 每个独立 Noul 问题发送标题、正文及本次授权读取所得的非空 `when`、`who`（分别整理为单行、最多 256 字符），查询放在共享 `state`。端点必须获准处理这些数据。
-- 原始 UTF-8 正文不超过 8,192 字节且请求容量允许时全文发送；否则按字符边界保留头尾，`\n...\n` 计入字节上限，首尾各至少保留一个字符。 首次请求前准备并检查全部候选编码；最小头尾摘录仍超容或编码非法时，零请求回退。这仅保护重排新增请求，不解决整个 Compose 的编码恢复或 HTTP 序列化。
-- 按容量分批，候选编号跨批唯一；每批仅发送一次请求，不自动重试，每次真实调用独立记账。
-- 全批成功后按概率稳定降序，保留所有分数 >= 0.35 的候选，并保底前三条有分候选（不足三条则全留）。未评分项保持遍历顺序，原生分数、准入与渲染预算沿用。 固定容量模型在 SQL 图检索、无向量、混合检索纯词法以及本次查询向量实际为空时跳过，先判断再构造客户端；通用模型维持既有行为。
-- 任一批失败均返回完整输入列表；操作截止时间与用量持久化错误原样传播。`timeout_seconds` 仍为单次请求超时，单次 Compose 分批会增加总耗时、调用数与成本。 授权元数据覆盖或删除索引残留 `when`、`who`；关闭重排时，已删除的旧时间也不再显示在标题中。
+| `retrieval.decision_rerank_enabled` | `retrieval.passage_selection_enabled` | Compose 行为 |
+|---|---|---|
+| false | false | 原生交付，两项均不请求决策服务 |
+| true | false | 只重排候选节点 |
+| false | true | 在原生工作集内筛选原文 |
+| true | true | 先重排，再对当前工作集独立筛选 |
+
+YAML 显式值优先于 `OGMEM_RETRIEVAL_DECISION_RERANK_ENABLED` 和 `OGMEM_RETRIEVAL_PASSAGE_SELECTION_ENABLED`。要恢复原生检索，请关闭两项并重启所有相关服务进程。抽取工具选型可保留原配置。
+
+### 核对运行效果
+
+- **没有片段请求**。核对模型名是否精确为 `jev-1.14.0` 或 `typesafe-ai/jev-1.14.0`。通用别名 `typesafe-ai/jev` 和 `multilingual` 仍可重排，但会跳过片段筛选。没有可评分正文时也会跳过。
+- **节点保留但没有正文**。检查 Compose 的检索统计（如有）中 `decision_rerank` 和 `passage_selection` 的 `request_count`、`fallback`，再核对实际交付。重排的前三保底不适用于片段，所有片段都可能落选。预算也可能裁掉已选内容。
+- **请求慢或失败**。分批会增加调用次数与累计等待时间。重排普通失败恢复原顺序，筛选普通失败保留当前排序并解除区间限制。详见[设计、准入规则与回退边界](../../architecture/decision-retrieval_zh.md)。
 
 ### 用量统计
 
@@ -61,7 +74,7 @@ retrieval:
 
 ## 抽取模式
 
-Eager 和 Lazy 的 JEV 前置选型需有效 `decision` 并显式设置 `memory.extraction.decision_tool_selection_enabled: true`（或 `OGMEM_EXTRACTION_DECISION_TOOL_SELECTION_ENABLED=true`），默认 `false`。迁移时，已有 `decision` 或仅检索重排部署保持原生抽取，不发送抽取上下文；需要选型的部署须显式开启，独立于 `retrieval.decision_rerank_enabled`。Fast、deterministic 和图激活路径不受影响。
+Eager 和 Lazy 的 JEV 前置选型需有效 `decision` 并显式设置 `memory.extraction.decision_tool_selection_enabled: true`（或 `OGMEM_EXTRACTION_DECISION_TOOL_SELECTION_ENABLED=true`），默认 `false`。迁移时，已有 `decision` 或仅检索重排部署保持原生抽取，不发送抽取上下文；需要选型的部署须显式开启，独立于节点重排与片段筛选。Fast、deterministic 和图激活路径不受影响。
 
 选型请求向配置的决策端点发送格式化对话原文（使用邻近上下文时包含该上下文，部分 profile 抽取场景包含当前输入批次）、当前用户 ID、工具使用统计，以及工具名称、描述和类型规则。请将 `decision` 指向获准处理这些数据的端点。
 
