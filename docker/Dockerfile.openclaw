@@ -4,6 +4,7 @@ USER root
 
 RUN mkdir -p /opt/ogmem-openclaw-defaults/extensions
 
+COPY LICENSE /opt/ogmem-openclaw-defaults/LICENSE
 COPY plugins/openclaw/ /opt/ogmem-openclaw-defaults/extensions/og-memory-context-engine/
 COPY config/openclaw/ogmem.template.json /opt/ogmem-openclaw-defaults/openclaw.template.json
 COPY docker/entrypoint-openclaw.sh /usr/local/bin/entrypoint-openclaw.sh

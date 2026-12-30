@@ -56,6 +56,10 @@ RUN python3 -c "import nltk; [nltk.download(r, download_dir='/usr/local/nltk_dat
 RUN pip install --no-cache-dir -q "faster-whisper==1.2.1" && \
     python3 -c "from faster_whisper import WhisperModel; print('faster-whisper OK')"
 
+COPY agfs/LICENSE /usr/local/share/agfs/LICENSE
+COPY docker/python_notice.py /usr/local/share/docker/python_notice.py
+RUN python3 -I /usr/local/share/docker/python_notice.py > /opt/ogmem/Third_Party_Open_Source_Software_Notice
+
 # HF model cache (the ~1.6 GB large-v3-turbo download lands here on first
 # use). Container-local by default and world-writable (sticky bit) so it
 # works for ANY --user; bind-mount for persistence and cross-run sharing:

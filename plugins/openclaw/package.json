@@ -2,6 +2,7 @@
   "name": "og-memory-context-engine",
   "version": "1.0.0",
   "description": "Production-ready context engine plugin for OpenClaw. Manages long-term memory with semantic search, knowledge extraction, and hierarchical retrieval. Auto-starts AGFS + ContextEngine services.",
+  "license": "MulanPSL-2.0",
   "type": "module",
   "main": "index.js",
   "scripts": {
@@ -19,6 +20,7 @@
     "node": ">=18"
   },
   "files": [
+    "LICENSE",
     "index.js",
     "trace.js",
     "session-agent.js",

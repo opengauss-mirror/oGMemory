@@ -1,3 +1,15 @@
+/*
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ * oGMemory is licensed under Mulan PSL v2.
+ * You can use this software according to the terms and conditions of the Mulan PSL v2.
+ * You may obtain a copy of Mulan PSL v2 at:
+ *          http://license.coscl.org.cn/MulanPSL2
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+ * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+ * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+ * See the Mulan PSL v2 for more details.
+ */
+
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { readFile } from "node:fs/promises";
@@ -1490,7 +1502,7 @@ test("plugin configuration and registration enable trace hooks before the contex
   assert.ok(registrations.indexOf("hook:session_start") < registrations.indexOf("context-engine"));
 });
 
-test("published package contains the trace runtime", () => {
+test("published package contains the trace runtime and license", () => {
   const command = process.platform === "win32" ? process.env.ComSpec || "cmd.exe" : "npm";
   const args = process.platform === "win32"
     ? ["/d", "/s", "/c", "npm pack --dry-run --json"]
@@ -1501,6 +1513,7 @@ test("published package contains the trace runtime", () => {
   });
   assert.equal(packed.status, 0, packed.error?.message || packed.stderr);
   const [{ files }] = JSON.parse(packed.stdout);
+  assert.equal(files.some(({ path }) => path === "LICENSE"), true);
   assert.equal(files.some(({ path }) => path === "trace.js"), true);
 });
 

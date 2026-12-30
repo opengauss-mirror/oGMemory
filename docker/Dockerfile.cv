@@ -40,6 +40,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 \
     && chown -R cv:cv /home/cv/.insightface
 COPY --from=builder /opt/venv /opt/venv
 COPY docker/requirements-cv.txt /opt/cv/requirements.txt
+COPY LICENSE /opt/cv/
+COPY docker/licenses/ /usr/local/share/docker/licenses/
+COPY docker/python_notice.py /usr/local/share/docker/python_notice.py
+RUN python3 -I /usr/local/share/docker/python_notice.py > /opt/cv/Third_Party_Open_Source_Software_Notice
 COPY scripts/cv_service.py /opt/cv/cv_service.py
 RUN python -c "from insightface.app import FaceAnalysis; import onnxruntime"
 

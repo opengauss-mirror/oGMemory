@@ -12,7 +12,7 @@ RUN apt-get update && \
 RUN pip install --no-cache-dir \
     -i https://mirrors.aliyun.com/pypi/simple/ \
     --timeout 120 \
-    flask gunicorn openai psycopg2-binary pyagfs rich requests apscheduler httpx pyyaml jinja2 \
+    flask gunicorn openai psycopg2-binary pyagfs==1.4.0 rich requests apscheduler httpx pyyaml jinja2 \
     pydantic python-dotenv json-repair networkx "jsonschema>=4.20.0" rank-bm25 nltk \
     "mcp[cli]==2.0.0" "volcengine-python-sdk[ark]"
 
@@ -27,6 +27,10 @@ RUN case "$VECTOR_DB_EXTRA" in \
     esac
 
 # Copy oGMemory source
+COPY LICENSE /opt/ogmem/
+COPY agfs/LICENSE /usr/local/share/agfs/LICENSE
+COPY docker/python_notice.py /usr/local/share/docker/python_notice.py
+RUN python3 -I /usr/local/share/docker/python_notice.py > /opt/ogmem/Third_Party_Open_Source_Software_Notice
 COPY core/       /opt/ogmem/core/
 COPY retrieval/  /opt/ogmem/retrieval/
 COPY extraction/ /opt/ogmem/extraction/
@@ -120,6 +124,7 @@ ENV AGFS_DEFAULT_TRANSPORT=native
 COPY --from=agfs-builder /libagfsbinding.so /opt/agfs/libagfsbinding.so
 COPY --chown=ogmem:ogmem --from=agfs-builder /agfs-server /opt/agfs/agfs-server
 COPY --chown=ogmem:ogmem config/agfs/config.reference.yaml /opt/agfs/config.yaml
+COPY agfs/LICENSE /opt/agfs/LICENSE
 USER root
 RUN mkdir -p /data/agfs && chown -R ogmem:ogmem /data/agfs /opt/agfs
 USER ogmem

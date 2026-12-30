@@ -22,7 +22,7 @@ RUN apt-get update && \
     apt-get install -y --no-install-recommends libpq-dev curl ca-certificates && \
     apt-get clean && rm -rf /var/lib/apt/lists/*
 RUN pip install --no-cache-dir --index-url "${PIP_INDEX_URL}" --timeout 120 \
-    flask gunicorn openai psycopg2-binary pyagfs rich requests apscheduler httpx pyyaml jinja2 \
+    flask gunicorn openai psycopg2-binary pyagfs==1.4.0 rich requests apscheduler httpx pyyaml jinja2 \
     pydantic python-dotenv json-repair "jsonschema>=4.20.0" rank-bm25 nltk \
     "mcp[cli]==2.0.0" "volcengine-python-sdk[ark]" "chromadb==1.5.7"
 
@@ -33,6 +33,10 @@ RUN CGO_ENABLED=1 go build -trimpath -buildmode=c-shared -ldflags="-w -s" -o /ou
 FROM python-deps AS runtime
 
 # Copy oGMemory source
+COPY LICENSE /opt/ogmem/
+COPY agfs/LICENSE /usr/local/share/agfs/LICENSE
+COPY docker/python_notice.py /usr/local/share/docker/python_notice.py
+RUN python3 -I /usr/local/share/docker/python_notice.py > /opt/ogmem/Third_Party_Open_Source_Software_Notice
 COPY billing/    /opt/ogmem/billing/
 COPY core/       /opt/ogmem/core/
 COPY retrieval/  /opt/ogmem/retrieval/
@@ -56,6 +60,7 @@ COPY scene/      /opt/ogmem/scene/
 COPY --from=agfs-builder /out/agfs-server /opt/agfs/agfs-server
 COPY --from=agfs-builder /out/libagfsbinding.so /opt/agfs/libagfsbinding.so
 COPY config/agfs/config.reference.yaml /opt/agfs/config.yaml
+COPY agfs/LICENSE /opt/agfs/LICENSE
 
 # Copy entrypoint
 COPY docker/entrypoint-compose.sh /opt/entrypoint.sh

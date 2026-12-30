@@ -1,7 +1,11 @@
 # This image needs neither benchmark data nor local configuration/secrets.
 # BuildKit uses this tighter allowlist instead of the root .dockerignore.
 **
+!LICENSE
 !docker/
+!docker/python_notice.py
+!docker/licenses/
+!docker/licenses/*.txt
 !docker/Dockerfile.cv
 !docker/requirements-cv.txt
 !scripts/

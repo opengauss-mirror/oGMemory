@@ -8,6 +8,7 @@ version = "0.1.0"
 description = "Long-term memory infrastructure for AI Agents"
 readme = "README.md"
 license = { text = "MulanPSL-2.0" }
+license-files = ["LICENSE", "Third_Party_Open_Source_Software_Notice", "agfs/LICENSE"]
 requires-python = ">=3.11"
 authors = [
     { name = "ContextEngine Team" }
@@ -177,6 +178,8 @@ include = [
     "/cli",
     "/README.md",
     "/LICENSE",
+    "/Third_Party_Open_Source_Software_Notice",
+    "/agfs/LICENSE",
     "/core",
     "/fs",
     "/extraction",
