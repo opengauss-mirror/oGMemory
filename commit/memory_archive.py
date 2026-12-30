@@ -1,9 +1,9 @@
 """Coordinate memory archival with index outbox registration."""
 
-from contextlib import ExitStack
+from contextlib import nullcontext
 from copy import deepcopy
 
-from core.errors import ConcurrentModificationError, OutboxPublishOutcomeUnknownError
+from core.errors import OutboxPublishOutcomeUnknownError
 from core.interfaces import ContextFS
 from core.logging_config import get_logger
 from core.models import ContextNode, RequestContext
@@ -11,30 +11,13 @@ from core.models import ContextNode, RequestContext
 logger = get_logger(__name__)
 
 
-def _has_bound_projection(fs, outbox, node: ContextNode) -> bool:
-    try:
-        from commit.outbox_store import OutboxStore
-        from fs.agfs_adapter import AGFSContextFS
-    except ImportError:  # AGFS is optional.
-        return False
-    return isinstance(fs, AGFSContextFS) and isinstance(outbox, OutboxStore) and fs.has_bound_projection(node)
-
-
 def archive_memory(fs: ContextFS, outbox, node: ContextNode, ctx: RequestContext) -> str | None:
     """Archive an authorized memory and roll back only on definite registration failure."""
     uri = node.uri
-    with ExitStack() as locks:
-        lease = None
-        if _has_bound_projection(fs, outbox, node):
-            # Exclude deletion first, then prevent recovery of a provisional archive.
-            locks.enter_context(fs.memory_identity_lock(uri.rsplit("/", 1)[0], ctx))
-            lease = locks.enter_context(outbox.processing_lock(uri, timeout_seconds=5))
-            original = fs.read_node(uri, ctx)
-            if not fs.matches_projection_binding(node, original.metadata):
-                raise ConcurrentModificationError(uri, node.metadata["version"], original.metadata["version"])
-        else:
-            original = deepcopy(node)
-
+    original = deepcopy(node)
+    guard = getattr(fs, "memory_archive_guard", None)
+    protection = guard(original, ctx, outbox) if callable(guard) and outbox is not None else nullcontext()
+    with protection as rollback:
         fs.archive_node(uri, ctx)
         if outbox is None:
             return None
@@ -52,9 +35,8 @@ def archive_memory(fs: ContextFS, outbox, node: ContextNode, ctx: RequestContext
             raise
         except Exception:
             try:
-                if lease is not None:
-                    lease.ensure_owned()
-                    fs.rollback_memory_archive(original, ctx)
+                if rollback is not None:
+                    rollback()
                 else:
                     fs.write_node(original, ctx)
             except Exception:

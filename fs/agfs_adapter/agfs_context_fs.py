@@ -3429,21 +3429,36 @@ class AGFSContextFS:
         meta["updated_at"] = now
         self._write_file(meta_path, json.dumps(meta, ensure_ascii=False, indent=2))
 
-    @staticmethod
-    def has_bound_projection(node: ContextNode) -> bool:
-        return bool(node.metadata.get("_projection_event_id"))
+    @contextmanager
+    def memory_archive_guard(self, node: ContextNode, ctx: RequestContext, outbox):
+        """Exclude deletion and projection recovery until registration or rollback."""
+        from commit.write_receipts import projection_receipts
 
-    def matches_projection_binding(self, node: ContextNode, metadata: Mapping) -> bool:
-        return (self.has_bound_projection(node)
-                and metadata.get("_projection_event_id") == node.metadata["_projection_event_id"])
+        bindings = projection_receipts(node.metadata)
+        if not bindings:
+            yield None
+            return
 
-    def rollback_memory_archive(self, node: ContextNode, ctx: RequestContext) -> None:
-        """Restore metadata without rewriting the bound payload.
+        uri = node.uri
+        with self.memory_identity_lock(uri.rsplit("/", 1)[0], ctx), outbox.processing_lock(
+            uri, timeout_seconds=5,
+        ) as lease:
+            current = self.read_node(uri, ctx)
+            if (projection_receipts(current.metadata) != bindings
+                    or current.metadata["version"] != node.metadata["version"]
+                    or current.metadata.get("created_at") != node.metadata.get("created_at")):
+                raise ConcurrentModificationError(uri, node.metadata["version"], current.metadata["version"])
 
-        The caller must hold the directory identity lock, then the URI processing
-        lease, from before archive through rollback, and verify lease ownership
-        before calling. The identity lock excludes deletion and recreation.
-        """
+            def rollback():
+                lease.ensure_owned()
+                self._rollback_memory_archive(current, ctx)
+
+            yield rollback
+
+    def _rollback_memory_archive(self, node: ContextNode, ctx: RequestContext) -> None:
+        """Restore only the original metadata while both archive locks are held."""
+        from commit.write_receipts import projection_receipts
+
         self._validate_write_access(node.uri, ctx)
         path = self._uri_to_agfs_path(node.uri)
         meta = self._read_existing_meta(path)
@@ -3451,7 +3466,8 @@ class AGFSContextFS:
         expected = version + int(self.dreaming_enabled)
         if (meta.get("uri") != node.uri or meta.get("context_type") != "MEMORY"
                 or meta.get("status") != NodeStatus.ARCHIVED.value or meta.get("version") != expected
-                or not self.matches_projection_binding(node, meta)
+                or projection_receipts(meta) != projection_receipts(node.metadata)
+                or meta.get("created_at") != node.metadata.get("created_at")
                 or self.is_tombstoned(node.uri, ctx)):
             raise ConcurrentModificationError(node.uri, expected, meta.get("version", 0))
         meta.update(status=NodeStatus.ACTIVE.value, version=version, updated_at=node.metadata["updated_at"])

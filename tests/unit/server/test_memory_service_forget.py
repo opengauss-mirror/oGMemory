@@ -153,25 +153,36 @@ def test_forget_memory_allows_admin_for_agent_scoped_memory():
     assert fs.archived == [uri]
 
 
+def _write_bound_memory(fs, store, ctx, operation_id="forget-test"):
+    from commit.write_receipts import receipt_projection
+    from service.api import MemoryWriteAPI
+    from tests.unit.commit.test_memory_identity import memory
+    from tests.unit.server.test_extraction_batch_recovery import NoModel
+
+    writer = MemoryWriteAPI(fs, NoModel(), store, directory_summary_enabled=False)
+    candidate = memory("receiver", content="The receiver was repaired.", write_operation_id=operation_id)
+    plan = writer._writer.write_candidate(candidate, ctx)
+    node = fs.read_node(plan.target_uri, ctx)
+    event_id = receipt_projection(node, candidate.write_operation_id)["event_id"]
+    assert store.get_event_status(node.uri, event_id) == "PENDING"
+    return node
+
+
 @pytest.mark.parametrize("dreaming", [False, True])
 def test_agfs_forget_rollback_preserves_bound_memory(dreaming, monkeypatch):
     import json
     from concurrent.futures import ThreadPoolExecutor
 
+    from commit.write_receipts import projection_receipts
     from fs.agfs_adapter import agfs_context_fs
     from tests.unit.commit.test_request_outbox_events import make_runtime, memory_node, request_context
 
     client, fs, store = make_runtime()
     fs.dreaming_enabled = dreaming
     ctx = request_context()
-    node = memory_node(ctx)
-    fs.write_node(node, ctx)
-    event = store.build_write_event(node)
-    # A stored projection binding is internal metadata, not a caller write field.
+    node = _write_bound_memory(fs, store, ctx)
     path = fs._uri_to_agfs_path(node.uri) + fs.FILE_META
     meta = json.loads(client.read(path))
-    meta["_projection_event_id"] = event.event_id
-    client.write(path, json.dumps(meta).encode())
 
     def try_claim():
         with store.processing_lock(node.uri):
@@ -209,10 +220,34 @@ def test_agfs_forget_rollback_preserves_bound_memory(dreaming, monkeypatch):
     assert not any(".outbox-processing-" in path for path in client.directories)
     fs.delete_node(node.uri, ctx)
     replacement = memory_node(ctx, text="Replacement.")
+    replacement.uri = node.uri
     fs.write_node(replacement, ctx)
     current = fs.read_node(node.uri, ctx)
     assert current.content == replacement.content
-    assert "_projection_event_id" not in current.metadata
+    assert not projection_receipts(current.metadata)
+
+
+def test_agfs_archive_guard_rechecks_receipts_through_wrapped_backends():
+    from commit.memory_archive import archive_memory
+    from core.errors import ConcurrentModificationError
+    from tests.unit.commit.test_request_outbox_events import make_runtime, request_context
+
+    class Wrapper:
+        def __init__(self, target):
+            self.target = target
+
+        def __getattr__(self, name):
+            return getattr(self.target, name)
+
+    _, fs, store = make_runtime()
+    ctx = request_context()
+    original = _write_bound_memory(fs, store, ctx)
+    fs.delete_node(original.uri, ctx)
+    replacement = _write_bound_memory(fs, store, ctx, "replacement")
+    assert replacement.uri == original.uri
+    with pytest.raises(ConcurrentModificationError):
+        archive_memory(Wrapper(fs), Wrapper(store), original, ctx)
+    assert fs.read_node(original.uri, ctx).metadata == replacement.metadata
 
 
 @pytest.mark.parametrize("bound", [False, True])
@@ -227,13 +262,12 @@ def test_forget_does_not_restore_active_memory_when_archive_publish_is_unconfirm
 
     client, fs, store = make_runtime()
     ctx = request_context()
-    node = memory_node(ctx)
-    fs.write_node(node, ctx)
-    path = fs._uri_to_agfs_path(node.uri) + fs.FILE_META
     if bound:
-        meta = json.loads(client.read(path))
-        meta["_projection_event_id"] = store.build_write_event(node).event_id
-        client.write(path, json.dumps(meta).encode())
+        node = _write_bound_memory(fs, store, ctx)
+    else:
+        node = memory_node(ctx)
+        fs.write_node(node, ctx)
+    path = fs._uri_to_agfs_path(node.uri) + fs.FILE_META
 
     move, read = client.mv, client.read
     published = None
