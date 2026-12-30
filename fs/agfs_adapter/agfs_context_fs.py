@@ -2331,7 +2331,22 @@ class AGFSContextFS:
             return raw.encode("utf-8")
         raise RuntimeError(f"invalid AGFS file payload: {path}")
 
+    def create_memory_with_outbox(
+        self, node: ContextNode, ctx: RequestContext, event: OutboxEvent, *, lease, before_publish,
+    ) -> None:
+        """Only a new memory can publish all node files and a pending event by directory move."""
+        if (node.context_type != "MEMORY" or node.metadata.get("_expected_version") != 0
+                or event.uri != node.uri or event.event_type != EventType.UPSERT_CONTEXT.value
+                or event.status != "PENDING" or str(uuid.UUID(event.event_id)) != event.event_id):
+            raise ValueError("expected a new memory and its pending UPSERT")
+        self._write_node(node, ctx, create_event=event, lease=lease, before_publish=before_publish)
+
     def write_node(self, node: ContextNode, ctx: RequestContext) -> None:
+        self._write_node(node, ctx)
+
+    def _write_node(
+        self, node: ContextNode, ctx: RequestContext, *, create_event=None, lease=None, before_publish=None,
+    ) -> None:
         """Write a node to AGFS with atomic 4-step write order.
 
         Write order (strictly enforced, Repair Job depends on this):
@@ -2378,35 +2393,67 @@ class AGFSContextFS:
             final_path = PurePosixPath(final_node_path.rstrip("/"))
             parent_path = str(final_path.parent) + "/"
             self._mkdir_p(parent_path)
-            staging_path = (
-                f"{parent_path}.{final_path.name}.create-{uuid.uuid4().hex}/"
-            )
+            if create_event is not None:
+                parent_path = lease.outbox_directory + "/"
+            staging_path = f"{parent_path}.{final_path.name}.create-{uuid.uuid4().hex}/"
             node_path = staging_path
         else:
             node_path = final_node_path
 
         try:
-            self._mkdir_p(node_path)
+            if create_event is not None:
+                lease.ensure_owned()
+                self._client.mkdir(node_path.rstrip("/"))
+            else:
+                self._mkdir_p(node_path)
             if recovery is not None and node.uri == recovery[0].uri and expected_version is None:
                 with self.session_recovery_lock(node.uri, ctx) as lease:
                     self._write_node_files(node_path, node, expected_version, mutation_lease=lease)
             else:
-                self._write_node_files(node_path, node, expected_version)
+                staged_meta = self._write_node_files(node_path, node, expected_version)
             if create_only:
+                if create_event is not None:
+                    from commit.outbox_store import serialize_outbox_event
+
+                    if self.dreaming_enabled:
+                        from index.index_record_builder import creation_metadata
+
+                        # Both copies of the event and the move confirmation must
+                        # use the identity assigned while staging the node.
+                        node = replace(node, metadata=self._context_metadata(staged_meta))
+                        creation = creation_metadata(node)
+                        for record in create_event.payload["records"]:
+                            record["metadata"].update(creation)
+                    directory = node_path + self.DIR_OUTBOX
+                    self._client.mkdir(directory)
+                    self._client.write(f"{directory}/{create_event.event_id}.json", serialize_outbox_event(create_event))
+                    before_publish()
+                    lease.ensure_owned()
                 try:
                     self._client.mv(
                         node_path.rstrip("/"), final_node_path.rstrip("/")
                     )
-                except AGFSClientError as exc:
-                    if rejection_status(exc) != 409:
+                except Exception as exc:
+                    if rejection_status(exc) == 409:
+                        try:
+                            existing = json.loads(self._read_file(final_node_path + self.FILE_META))
+                        except (NodeNotFoundError, json.JSONDecodeError):
+                            raise exc
+                        raise _settled_agfs_rejection(
+                            ConcurrentModificationError(node.uri, 0, existing.get("version", 1))
+                        ) from exc
+                    if create_event is None:
                         raise
                     try:
-                        existing = json.loads(
-                            self._read_file(final_node_path + self.FILE_META)
+                        outcome = self._inspect_new_code_resource_publish(
+                            node, ctx, create_event, self._canonical_node_index_records(node),
                         )
-                    except (NodeNotFoundError, json.JSONDecodeError):
-                        raise exc
-                    raise _settled_agfs_rejection(ConcurrentModificationError(node.uri, 0, existing.get("version", 1))) from exc
+                    except Exception as inspect_exc:
+                        raise AGFSWriteCompletionUnconfirmedError("memory publication unconfirmed") from inspect_exc
+                    if outcome == "ABSENT":
+                        raise
+                    if outcome != "COMMITTED":
+                        raise AGFSWriteCompletionUnconfirmedError("memory publication unconfirmed") from exc
         except BaseException as exc:
             body_error = exc
             raise
@@ -2724,8 +2771,8 @@ class AGFSContextFS:
         meta_path: str | None = None,
         existing_meta: dict | None = None,
         mutation_lease: _ResourceMutationLease | None = None,
-    ) -> None:
-        """Write a complete node into an already-created directory."""
+    ) -> dict:
+        """Write a complete node and return the metadata written to disk."""
 
         def write_file(path: str, content: str) -> None:
             if mutation_lease is None:
@@ -2792,6 +2839,7 @@ class AGFSContextFS:
             meta["session_state_layout"] = layout
         meta_json = json.dumps(meta, ensure_ascii=False, indent=2)
         write_file(meta_path, meta_json)
+        return meta
 
     @staticmethod
     def _session_state_layout(node: ContextNode, relations_json: str) -> dict | None:

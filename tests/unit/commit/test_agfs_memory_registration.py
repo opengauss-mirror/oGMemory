@@ -8,7 +8,7 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
-"""Bounded registration of ordinary AGFS memory events after a successful write."""
+"""Bounded registration of ordinary AGFS merge events after a successful write."""
 
 from contextvars import Context
 from unittest.mock import Mock
@@ -45,16 +45,14 @@ def transport_error(status):
         raise AGFSClientError("registration unavailable")
 
 
-@pytest.mark.parametrize("merge", [False, True])
 @pytest.mark.parametrize("fault", ["timeout", 502, 503, 504])
 @capture_outbox_events
-def test_transient_failure_reuses_original_event_without_rewriting_memory(merge, fault):
+def test_transient_failure_reuses_original_event_without_rewriting_memory(fault):
     client, fs, _ = make_runtime()
     store = OutboxStore(client, fs, invalidate_lexical_scopes=Mock())
     ctx = request_context()
     api = MemoryWriteAPI(fs, NoModel(), store, directory_summary_enabled=False)
-    if merge:
-        fs.write_node(memory_node(ctx, text="Delivered."), ctx)
+    fs.write_node(memory_node(ctx, text="Delivered."), ctx)
 
     events = []
     build = store.build_write_event
@@ -76,8 +74,8 @@ def test_transient_failure_reuses_original_event_without_rewriting_memory(merge,
     client.before_mv = fail_first_move
     result = api.write_memory(memory("receiver", content="Repaired."), ctx)
     uri = result["target_uri"]
-    assert result["action"] == ("merge" if merge else "create")
-    assert fs.read_node(uri, ctx).metadata["version"] == (2 if merge else 1)
+    assert result["action"] == "merge"
+    assert fs.read_node(uri, ctx).metadata["version"] == 2
     (event_id,) = events
     assert moves == [fs._uri_to_agfs_path(uri) + ".outbox/" + event_id + ".json"] * 2
     assert current_outbox_events() == [(uri, event_id)]
@@ -94,6 +92,7 @@ def test_failed_registration_does_not_report_a_durable_event(fault):
     _, fs, store = make_runtime()
     ctx = request_context()
     api = MemoryWriteAPI(fs, NoModel(), store, directory_summary_enabled=False)
+    fs.write_node(memory_node(ctx, text="Delivered."), ctx)
     api._writer._require_index_event = fault == "strict"
     attempts = []
 
@@ -110,9 +109,9 @@ def test_failed_registration_does_not_report_a_durable_event(fault):
     elif fault == "expired":
         event = store.build_write_event(memory_node(ctx))
         with operation_deadline_at(0), pytest.raises(AGFSClientError):
-            store.register_memory_write(event, ctx)
+            store.register_memory_merge(event, ctx)
     else:
-        assert api.write_memory(memory("receiver"), ctx)["action"] == "create"
+        assert api.write_memory(memory("receiver"), ctx)["action"] == "merge"
     assert len(attempts) == (2 if fault == "persistent" else 1)
     assert len(set(attempts)) == 1
     assert current_outbox_events() == []
@@ -122,6 +121,7 @@ def test_failed_registration_does_not_report_a_durable_event(fault):
 def test_retry_finds_existing_event_after_lost_acknowledgement():
     _, fs, store = make_runtime()
     ctx = request_context()
+    fs.write_node(memory_node(ctx, text="Delivered."), ctx)
     persist = store.persist_event
 
     def lost(event, *args):
@@ -137,3 +137,40 @@ def test_retry_finds_existing_event_after_lost_acknowledgement():
     event = store.persist_event.call_args.args[0]
     assert current_outbox_events() == [(uri, event.event_id)]
     assert store.get_event_status(uri, event.event_id) == "PENDING"
+
+
+@pytest.mark.parametrize("fault", ["timeout", 502, 503, 504])
+@capture_outbox_events
+def test_create_retries_as_one_atomic_publication_after_lexical_failure(fault):
+    client, fs, _ = make_runtime()
+    ctx = request_context()
+    store = OutboxStore(client, fs, invalidate_lexical_scopes=Mock())
+    api = MemoryWriteAPI(fs, NoModel(), store, directory_summary_enabled=False)
+    store.register_memory_merge = Mock()
+    queue = store._lexical_queue(ctx.account_id)
+    attempts = []
+
+    def interrupt(source, destination):
+        if destination.startswith(queue + "/"):
+            attempts.append(destination)
+            transport_error(fault)
+
+    client.before_mv = interrupt
+    with pytest.raises(AGFSClientError):
+        api.write_memory(memory("receiver"), ctx)
+    assert len(attempts) == 1
+    assert not any(path.endswith("/content.md") for path in client.files)
+    assert current_outbox_events() == []
+    assert store.list_pending(ctx.account_id) == []
+
+    client.before_mv = None
+    uri = api.write_memory(memory("receiver"), ctx)["target_uri"]
+    assert fs.read_node(uri, ctx).metadata["version"] == 1
+    ((target, event_id),) = current_outbox_events()
+    assert target == uri
+    assert store.get_event_status(uri, event_id) == "PENDING"
+    store.register_memory_merge.assert_not_called()
+    worker = OutboxWorker(InMemoryVectorIndex(16), MockEmbedder(16), fs=fs)
+    assert worker.run_once(store, [ctx.account_id])["succeeded"] == 1
+    assert worker.run_once(store, [ctx.account_id])["processed"] == 0
+    assert store.get_event_status(uri, event_id) == "DONE"

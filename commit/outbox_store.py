@@ -33,7 +33,7 @@ from commit.outbox_scope import record_persisted_event, remember_persisted_event
 from core.enums import EventType
 from core.errors import ConcurrentModificationError
 from core.interfaces import ContextFS
-from core.lexical import lexical_scopes_from_index_records
+from core.lexical import lexical_scopes_from_index_records, normalize_creation_time
 from core.logging_config import get_logger
 from core.models import ContextNode, IndexRecord, OutboxEvent, RequestContext
 from core.operation_deadline import operation_deadline_expired
@@ -82,7 +82,7 @@ class OutboxStore:
         'mark_done', 'mark_processing', 'move_to_dlq', 'persist_event',
         'prepare_lexical_projection', 'processing_lock', 'projection_is_quiescent',
         'register_archive', 'register_delete', 'register_directory', 'register_once',
-        'register_memory_write', 'register_relation', 'register_write', 'release', 'save_payload', 'try_acquire'
+        'register_memory_merge', 'register_relation', 'register_write', 'release', 'save_payload', 'try_acquire'
     })
 
     migration_read_methods = frozenset({
@@ -182,9 +182,33 @@ class OutboxStore:
                 try:
                     with self.processing_lock(uri):
                         if self.get_event_status(uri, event_id) is None:
+                            if self._unpublished_memory_create(uri, data):
+                                self._rm_if_present(path)
+                                continue
                             self._publish_event_file(self._uri_to_agfs_path(uri) + ".outbox", event_id, raw)
                 except (ConcurrentModificationError, TimeoutError):
                     continue
+
+    def _unpublished_memory_create(self, uri: str, data: dict) -> bool:
+        """Under the URI lease, reject a lexical entry left by an interrupted create."""
+        records = data["payload"].get("records", [])
+        if not records or records[0]["filters"].get("context_type") != "MEMORY":
+            return False
+        identity = records[0]["metadata"]
+        if identity.get("canonical_revision") != 1:
+            return False
+        try:
+            meta = json.loads(self._client.read(self._uri_to_agfs_path(uri) + ".meta.json"))
+        except Exception as exc:
+            if self._is_not_found_error(exc):
+                return True
+            raise
+        created = identity.get("node_created_at")
+        # Older events used the logical creation time even for dreaming nodes.
+        return bool(created and created not in (
+            normalize_creation_time(meta.get("_storage_created_at")),
+            normalize_creation_time(meta.get("created_at")),
+        ))
 
     def _finish_lexical_pending(self, node_uri: str, event_id: str) -> None:
         if self._invalidate_lexical_scopes is not None:
@@ -323,6 +347,17 @@ class OutboxStore:
         self._rm_if_present(completed)
         return True
 
+    def publish_memory_create(self, node: ContextNode, ctx: RequestContext, event: OutboxEvent, create) -> None:
+        """Fence lexical readiness before publishing the node and its live event together."""
+        self._check_agent_lease()
+        with self.processing_lock(node.uri, timeout_seconds=5) as lease:
+            def track():
+                if self._invalidate_lexical_scopes is not None:
+                    self._publish_event_file(self._lexical_queue(ctx.account_id), event.event_id,
+                                             serialize_outbox_event(event))
+
+            create(node, ctx, event, lease=lease, before_publish=track)
+
     def register_write(
         self,
         node: ContextNode,
@@ -344,8 +379,8 @@ class OutboxStore:
         self.persist_event(event, node.uri)
         return event
 
-    def register_memory_write(self, event: OutboxEvent, ctx: RequestContext) -> None:
-        """After an ordinary memory commit, retry only the same event, at most once."""
+    def register_memory_merge(self, event: OutboxEvent, ctx: RequestContext) -> None:
+        """After an ordinary memory merge, retry only the same event, at most once."""
         from fs.agfs_adapter.client import is_transient_agfs_error
 
         self._check_agent_lease()
