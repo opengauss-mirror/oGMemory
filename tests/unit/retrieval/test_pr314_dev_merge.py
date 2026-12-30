@@ -8,8 +8,8 @@ from core.models import RetrievalConfig
 from retrieval.identity import canonical_uri
 from retrieval.pipeline import RetrievalPipeline
 from service.api import ReadAPI
-from tests.unit.retrieval.test_graph_supplement import CTX, render
-from tests.unit.retrieval.test_graph_third_review import components, pipeline
+from tests.unit.retrieval.graph_scenario import CTX, components, pipeline
+from tests.unit.retrieval.test_graph_supplement import render
 from tests.unit.retrieval.test_pipeline_scene import setup as scene_setup
 
 

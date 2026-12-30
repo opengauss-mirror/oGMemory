@@ -31,6 +31,7 @@ from billing.context import billing_scope, copy_billing_context
 from billing.models import MeterKey, QuotaDecision, QuotaExceededError
 from commit.outbox_scope import capture_outbox_events, current_outbox_events
 from commit.write_receipts import WriteOutcomeUnknownError
+from core.enums import NON_INDEX_FEEDBACK_EVENTS
 from core.errors import (
     AccessDeniedError,
     ExtractionIncompleteError,
@@ -57,18 +58,22 @@ from core.models import (
 from core.operation_deadline import check_deadline, operation_deadline
 from core.resource_identity import ResourceIdentityError, normalize_posix_relative_path
 from core.write_contract import (
+    CLIENT_REQUEST_ID_MAX_LENGTH,
     OUTCOMES_KEY,
     PUBLIC_FIELDS,
     error_fields,
+    extract_client_request_id,
     needs_projection_refresh,
     normalize_write_result,
     projection_outcome,
+    safe_client_request_id,
     store_outcome,
     write_request_contract,
 )
 
 # Chunking support
 from extraction.chunking import ConversationChunker
+from fs.trace_contract import iter_skill_trace_pages
 from fs.sql_adapter.session_mutation import SessionMutationBusyError
 from providers.config import ProviderConfig
 from providers.llm import get_openai_llm
@@ -109,6 +114,7 @@ from server.auth import (
 from server.control_plane_store import ControlPlaneStore
 from server.internal_tool_usage import InternalToolUsageStore, InternalToolUsageTracker
 from server.mcp_security import CODE_EVIDENCE_UNTRUSTED_NOTICE
+from server.recall_observation import RecallObservation
 from server.tenant_admin import TenantAdminService
 from service.code_file_edit import CodeFileEditService
 from service.code_resource_lifecycle import CodeResourceLifecycleService
@@ -200,15 +206,15 @@ def _after_turn_deadline(function):
         timeout = params["timeoutSeconds"]
         if timeout is None:
             raise ValueError("timeoutSeconds must be a positive finite number")
-        synchronous = bool(str(params.get("clientRequestId") or params.get("client_request_id") or "").strip())
-        if not synchronous and not self._param_bool(params, "wait", "wait", default=False):
+        request_id = extract_client_request_id(params)
+        if not request_id and not self._param_bool(params, "wait", "wait", default=False):
             raise ValueError("timeoutSeconds requires wait=true or clientRequestId")
         try:
             with operation_deadline(timeout):
                 return function(self, params)
         except OperationDeadlineExceededError as exc:
             return {"ok": False, "status": "failed", "retryable": True, "error": str(exc),
-                    **error_fields(exc, str(params.get("clientRequestId") or params.get("client_request_id") or ""))}
+                    **error_fields(exc, request_id)}
     return bounded
 
 
@@ -261,7 +267,7 @@ def _run_session_mutation_guard(
                     and callable(getattr(guard, "identity_lock", None))):
                 from service.extraction_retry import background_retry_running
                 if (not background_retry_running() and (
-                        str(params.get("clientRequestId") or params.get("client_request_id") or "").strip()
+                        extract_client_request_id(params)
                         or service._param_bool(params, "wait", "wait", default=False))):
                     guard.wait_for_identity_lock = True
             if guard is not None and policy.force_request_wait_when_guarded:
@@ -286,8 +292,7 @@ def _run_session_mutation_guard(
         return {"ok": False, "status": "processing", "retryable": True,
                 "accepted": False, **error_fields(exc)}
     except WriteCompletionUnconfirmedError as exc:
-        request_id = str(params.get("clientRequestId") or params.get("client_request_id") or "").strip()
-        proof = normalize_write_result(acknowledged or {}, request_id)
+        proof = normalize_write_result(acknowledged or {}, safe_client_request_id(params))
         return {
             "ok": False, "status": "needs_confirmation", "request_status": "NEEDS_CONFIRMATION",
             "retryable": False, "error": str(exc), "accepted": proof["accepted"],
@@ -412,7 +417,7 @@ def _serialize_lazy_initialization(attribute: str, *, check_cached_storage: bool
                     cached = getattr(self, attribute, None)
                     admission = getattr(self, "_admission", None)
                     if (admission is not None and cached is None
-                            and attribute in {"_sql_pool", "_vector_index", "_trace_event_store", "_scene_manager"}):
+                            and attribute in {"_sql_pool", "_vector_index", "_trace_event_store", "_feedback_store", "_scene_manager"}):
                         with admission.scope(write=True):
                             return method(self, *args, **kwargs)
                     if cached is None or not check_cached_storage:
@@ -899,6 +904,7 @@ class MemoryService:
         "_get_shared_vector_index": "_vector_index",
         "_get_shared_projection_index": "_projection_index",
         "_get_trace_event_store": "_trace_event_store",
+        "_get_feedback_store": "_feedback_store",
         "_get_archive_store": "_archive_store",
         "_get_outbox_store": None,
         "_get_relation_store": None,
@@ -3182,7 +3188,8 @@ class MemoryService:
         query: str,
         ctx: RequestContext,
         *,
-        fatal_errors: tuple[type[BaseException], ...],
+        fatal_errors: tuple[type[BaseException], ...] = (),
+        observation=None,
     ) -> tuple[list[dict], list[dict], dict]:
         """Search memory and historical summaries using the configured retrieval pipeline.
 
@@ -3234,6 +3241,8 @@ class MemoryService:
                     **graph_kwargs,
                     hints={"include_all_memories": True},
                 )
+            if observation:
+                observation.search(result, "agfs" if agfs_retrieval else "vector", 15)
             if agfs_retrieval and result is not None:
                 stats["retrieval"] = {"mode": "vector_free", "status": "partial" if result.partial else "complete"}
             if self._graph_enabled() and result is not None and result.trace is not None:
@@ -3263,6 +3272,10 @@ class MemoryService:
                     items = self._truncate_by_score_gap(vector_items) + graph_items
                 elif not agfs_retrieval:
                     items = self._truncate_by_score_gap(items)
+                if observation:
+                    observation.score_gap = {
+                        memory_identity(h.uri, h.metadata) for h in ordinary_hits
+                    } - {memory_identity(i["uri"], i["metadata"]) for i in items}
 
             if getattr(self._cfg, "code_retrieval_enabled", False):
                 decision = classify_code_retrieval_intent(query)
@@ -3281,6 +3294,8 @@ class MemoryService:
                         items.extend(code_items)
                         stats.update(code_stats)
                     except Exception as exc:
+                        if observation:
+                            observation.failure(exc)
                         stats["code_retrieval_error"] = type(exc).__name__
                         logger.warning(
                             "Code retrieval degraded account=%s error=%s",
@@ -3291,6 +3306,8 @@ class MemoryService:
             # Historical session summary with source provenance.
             try:
                 summary_result = summary_futures[0].result() if summary_futures else summary_search()
+                if observation:
+                    observation.search(summary_result, "summary", 1)
                 if agfs_retrieval and summary_result is not None and summary_result.partial:
                     stats["retrieval"] = {"mode": "vector_free", "status": "partial"}
                 if summary_result and summary_result.hits:
@@ -3314,6 +3331,8 @@ class MemoryService:
             except fatal_errors:
                 raise
             except Exception as exc:
+                if observation:
+                    observation.failure(exc)
                 logger.debug("L0 summary search failed: %s", exc)
         except fatal_errors:
             raise
@@ -3330,6 +3349,8 @@ class MemoryService:
                         error = fut.exception()
                         if isinstance(error, fatal_errors):
                             raise error
+            if observation:
+                observation.failure(fallback_exc)
             logger.warning("Working set search failed: %s", fallback_exc)
             return (
                 [],
@@ -3492,7 +3513,7 @@ class MemoryService:
 
     def _format_working_set(
         self, working_set: list[dict], budget: dict[str, int], *,
-        query: str = "", delivery_stats: dict | None = None, allowed_ranges=None,
+        query: str = "", delivery_stats: dict | None = None, allowed_ranges=None, observation=None,
     ) -> str:
         """Build DYNAMIC working set as user message content.
 
@@ -3504,8 +3525,13 @@ class MemoryService:
             working_set: List of retrieved memory items
             budget: dict allocation from allocate()
         """
+        working_set_budget = budget.get("working_set", 20000)
+        max_chars = max(0, working_set_budget * 4)
+        if observation:
+            observation.budget = max_chars
         if not working_set:
             return ""
+        fragments = observation.fragments if observation else None
         ws_lines = [
             "## Retrieved Memories",
             "The following memories were retrieved from the user's long-term memory. "
@@ -3519,9 +3545,6 @@ class MemoryService:
                        if (item.get("metadata") or {}).get("retrieval_origin") != "graph_neighbor"]
         code_items = [item for item in working_set if item.get("category") == "code"]
         ordinary_items = [item for item in working_set if item.get("category") != "code"]
-        working_set_budget = budget.get("working_set", 20000)
-        max_chars = max(0, working_set_budget * 4)
-
         if code_items:
             locator_entries = format_code_evidence_entries(
                 code_items,
@@ -3536,6 +3559,7 @@ class MemoryService:
                 format_code_evidence_entries(
                     code_items,
                     body_budget_chars=code_body_budget,
+                    rendered_entries=observation.code_entries if observation else None,
                 )
             )
 
@@ -3545,7 +3569,8 @@ class MemoryService:
             embedder_factory = None if getattr(self, "_agfs_retrieval_enabled", False) else self._get_shared_embedder
             evidence, selection_stats = select_evidence(
                 ordinary_items, query, ordinary_budget, allowed_ranges=allowed_ranges,
-                embedder_factory=embedder_factory,
+                embedder_factory=embedder_factory, fragments=fragments,
+                replay=observation.replay if observation else None,
             )
             if delivery_stats is not None:
                 delivery_stats.update(selection_stats)
@@ -3575,12 +3600,19 @@ class MemoryService:
         for item in graph_items:
             body_budget = sum(len(str(item.get(k) or "")) for k in
                               ("uri", "abstract", "overview", "content", "category")) + 4096
-            evidence, graph_stats = select_evidence([item], "", body_budget, allowed_ranges=allowed_ranges)
+            additions = [] if fragments is not None else None
+            evidence, graph_stats = select_evidence(
+                [item], "", body_budget, allowed_ranges=allowed_ranges, fragments=additions,
+            )
             addition = "\n\n" + evidence if evidence else ""
             if addition and len(ws_text) + len(addition) <= max_chars:
                 ws_text += addition
+                if fragments is not None:
+                    fragments.extend(additions)
                 if delivery_stats is not None:
                     delivery_stats.setdefault("delivered_uris", []).extend(graph_stats["delivered_uris"])
+            elif addition and observation:
+                observation.budget_dropped = True
         return ws_text
 
     def _get_session_state(
@@ -3876,17 +3908,9 @@ class MemoryService:
             store = self._get_trace_event_store()
             if store is None or not store.dreaming_trace_is_visible(trace_uri, ctx):
                 return None
-            events, cursor = [], 0
-            while True:
-                page = store.read_skill_trace_event_page(
-                    account_id=ctx.account_id, evidence_uri=trace_uri, after_ordinal=cursor, limit=128,
-                )
+            events = []
+            for page in iter_skill_trace_pages(store, account_id=ctx.account_id, evidence_uri=trace_uri):
                 events.extend(page["events"])
-                if page["done"]:
-                    break
-                if page["next_ordinal"] <= cursor:
-                    raise ValueError("trace paging did not advance")
-                cursor = page["next_ordinal"]
             if not ordinal:
                 return events
             from extraction.agent_memory import agent_source_body, project_trace
@@ -3987,6 +4011,7 @@ class MemoryService:
                 self._evaluate_billing_quota if getattr(self._cfg, "billing_enabled", False) else None
             ),
             agent_memory_handler=self._process_agent_memory,
+            feedback_handler=(self._process_feedback if self.supports_feedback_observation() else None),
             edge_projection_components=self._graph_projection_components(),
             memory_projection_handler=self._scene_projection_changed
                 if self._cfg.scene_enabled and self._cfg.scene_generation_enabled else None,
@@ -4708,19 +4733,28 @@ class MemoryService:
             "outbox_event_id": outbox_event_id,
         }
 
-    def _retrieve_message_evidence(self, query, ctx, *, top_k=15):
+    def _retrieve_message_evidence(self, query, ctx, *, top_k=15, diagnostics=None):
         if getattr(self._cfg, "evidence_enabled", False) is not True:
+            if diagnostics is not None:
+                diagnostics["retrieval"] = "disabled"
             return None
         from service.evidence_service import EvidenceService
 
         query = sanitize_query(query)
         if not query:
+            if diagnostics is not None:
+                diagnostics["retrieval"] = "empty_query"
             return None
         try:
             return EvidenceService(self._get_context_fs()).search(
                 query[:4000], ctx, top_k=min(50, top_k), use_memories=True, use_events=True, use_time=True,
             )
+        except (AccessDeniedError, PermissionError):
+            raise
         except Exception as exc:
+            if diagnostics is not None:
+                diagnostics["retrieval"] = "failed"
+                diagnostics["error"] = exc
             logger.warning("Message evidence retrieval failed (%s)", type(exc).__name__)
             return None
 
@@ -4738,6 +4772,7 @@ class MemoryService:
                 max_top_k=self._cfg.retrieval_max_top_k,
                 default_top_k=self._cfg.retrieval_default_top_k,
                 lexical_top_k=self._cfg.retrieval_lexical_top_k,
+                feedback_observation_enabled=getattr(self._cfg, "feedback_observation_enabled", False) is True,
             )
             lexical_backfill = self._get_lexical_backfill()
             pipeline = AGFSRetrieval(
@@ -4786,6 +4821,7 @@ class MemoryService:
                 semantic_weight=getattr(self._cfg, "retrieval_semantic_weight", 1.0),
                 lexical_weight=getattr(self._cfg, "retrieval_lexical_weight", 1.0),
                 enable_graph_expansion=self._graph_enabled() and self._cfg.enable_graph_expansion,
+                feedback_observation_enabled=getattr(self._cfg, "feedback_observation_enabled", False) is True,
                 graph_expand_top_k=getattr(self._cfg,"graph_expand_top_k",5),
                 graph_expand_limit=getattr(self._cfg,"graph_expand_limit",3),
                 graph_min_weight=getattr(self._cfg,"graph_min_weight",0.0),
@@ -5153,10 +5189,7 @@ class MemoryService:
             if not callable(count_unfinished):
                 return False
             if _HAS_SQL and isinstance(outbox_store, SQLOutboxStore):
-                excluded = ["REBUILD_UTILITY"]
-                if not self._graph_enabled():
-                    excluded.append("PROJECT_GRAPH")
-                state = count_unfinished(ctx.account_id, exclude_event_types=excluded)
+                state = count_unfinished(ctx.account_id, exclude_event_types=self._index_exclusions())
             else:
                 state = count_unfinished(ctx.account_id)
             if not isinstance(state, Mapping):
@@ -5411,6 +5444,9 @@ class MemoryService:
         """Best-effort pre-compose retrieval staged into the session topic buffer."""
         if not getattr(self._cfg, "prefetch_enabled", False):
             return {"ok": True, "prefetched": 0, "reason": "disabled"}
+        observation = response = None
+        stages = {}
+        stage = "search"
         try:
             ctx = params.get("_ctx") or self.build_context(params)
             session_id = params.get("sessionId") or ctx.session_id
@@ -5421,6 +5457,9 @@ class MemoryService:
                 return {"ok": True, "prefetched": 0, "reason": "empty_query"}
             _service_billing_check_quota(self, ctx, MeterKey.OP_MEMORY_SEARCH)
 
+            # Keep any late search result on the original buffer if cleanup detaches it.
+            topic_buffer = self.get_session_manager().get_topic_buffer(session_id)
+            observation = RecallObservation.start(self, ctx, "prefetch", query, params)
             top_k = _positive_int(
                 params.get("prefetchTopK", getattr(self._cfg, "prefetch_top_k", 5)),
                 5,
@@ -5441,14 +5480,22 @@ class MemoryService:
                     _include_message_evidence=False,
                     hints={"include_all_memories": True},
                 )
+            if observation:
+                observation.search(result, "prefetch", top_k)
+            stages["search"] = "success"
+            stage = "staging"
             ordinary_hits = list(getattr(result, "hits", []) or [])
             hits = [
                 _retrieved_block_to_seed_hit(hit)
                 for hit in ordinary_hits[:top_k]
                 if getattr(hit, "uri", "")
             ]
-            topic_buffer = self.get_session_manager().get_topic_buffer(session_id)
-            topic_buffer.set_pending_injection(hits)
+            if observation:
+                topic_buffer.set_pending_injection(hits, staged=True)
+            else:
+                topic_buffer.set_pending_injection(hits)
+            stages["staging"] = "success"
+            stage = "billing"
             _service_billing_record(
                 self,
                 meter_key=MeterKey.OP_MEMORY_SEARCH,
@@ -5459,15 +5506,29 @@ class MemoryService:
                 sub_operation="prefetch",
                 metadata={"prefetched": len(hits)},
             )
+            stages["billing"] = "success"
             response = {"ok": True, "prefetched": len(hits)}
             if self._agfs_retrieval_enabled and result is not None:
                 response["retrieval"] = {"mode": "vector_free", "status": "partial" if result.partial else "complete"}
             return response
-        except QuotaExceededError:
-            raise
         except Exception as exc:
+            if observation:
+                stages[stage] = "failed"
+                observation.failure(exc, default=stage + "_failed" if stage != "search" else "retrieval_failed")
+            if isinstance(exc, QuotaExceededError):
+                raise
             logger.warning("prefetch failed: %s", exc, exc_info=True)
             return {"ok": False, "prefetched": 0, "error": str(exc)}
+        finally:
+            if observation:
+                observation.replay["prefetch"] = stages
+                retrieval_id = observation.save(response)
+                if stages.get("staging") == "success":
+                    if retrieval_id:
+                        reference = (observation.prefetch_scope, retrieval_id)
+                        for hit in hits:
+                            hit.metadata["_prefetch_reference"] = reference
+                    topic_buffer.publish_injection(hits)
 
     def session_working_set(self, params: dict | None = None) -> dict:
         params = params or {}
@@ -5524,6 +5585,7 @@ class MemoryService:
     def _format_code_memory_only_evidence(
         code_items: list[dict[str, Any]],
         budget: Mapping[str, int],
+        rendered_entries=None,
     ) -> str:
         """Render canonical code entries without the generic memory formatter."""
 
@@ -5547,6 +5609,7 @@ class MemoryService:
             format_code_evidence_entries(
                 code_items,
                 body_budget_chars=body_budget_chars,
+                rendered_entries=rendered_entries,
             )
         )
         return "\n".join(lines)
@@ -5558,6 +5621,7 @@ class MemoryService:
         query: str,
         ctx: RequestContext | None,
         budget: Mapping[str, int],
+        observation=None,
     ) -> dict:
         """Compose only canonical code evidence, never the generic memory path."""
 
@@ -5591,7 +5655,9 @@ class MemoryService:
                     if isinstance(item, Mapping) and item.get("category") == "code"
                 ]
                 code_stats = dict(raw_stats)
-            except Exception:
+            except Exception as exc:
+                if observation:
+                    observation.failure(exc)
                 logger.warning("code-only compose retrieval unavailable")
                 code_stats = self._code_memory_only_fallback_stats(
                     status="error",
@@ -5600,10 +5666,14 @@ class MemoryService:
 
         try:
             retrieved_evidence = self._format_code_memory_only_evidence(
-                code_items,
-                budget,
+                code_items, budget, **({"rendered_entries": observation.code_entries} if observation else {})
             )
-        except Exception:
+            if observation:
+                observation.working_text = retrieved_evidence
+                observation.budget = max(0, budget.get("working_set", 0) * 4)
+        except Exception as exc:
+            if observation:
+                observation.failure(exc)
             logger.warning("code-only compose evidence formatting unavailable")
             retrieved_evidence = ""
             code_stats = self._code_memory_only_fallback_stats(
@@ -5813,6 +5883,11 @@ class MemoryService:
                 return {"ok": False, "cleaned": False, "status": 503, "retryable": True,
                         "session_id": session_id, "steps": {"evidence": {"ok": False, "error": str(exc)}}}
             try:
+                if self._use_sql:
+                    from fs.sql_adapter.feedback_store import SQLFeedbackStore
+
+                    # Erasure still applies after observation has been switched off.
+                    SQLFeedbackStore(self._get_shared_sql_pool(), ensure=False, cfg=self._cfg).delete_session(ctx, session_id)
                 deleted = mgr.delete_session_archives(session_id, ctx)
                 steps["archives"] = {"ok": True, "deleted": deleted}
             except Exception as exc:
@@ -5867,18 +5942,25 @@ class MemoryService:
 
     @_attribute_request_usage
     def compose(self, params: dict | None) -> dict:
-        """Guard compose-only Artifact writes against concurrent session cleanup."""
+        """Keep optional feedback I/O outside the connection owning the session checkpoint."""
         params = params or {}
         if _code_memory_only_requested(params):
             return self._compose_impl(params)
-        return _run_session_mutation_guard(self, self._compose_guarded_body, params)
-
-    def _compose_guarded_body(self, params: dict) -> dict:
         ctx = params.get("_ctx") or self.build_context(params)
+        observation = RecallObservation.start(self, ctx, "compose", "", params)
+        result = _run_session_mutation_guard(
+            self, partial(self._compose_guarded_body, observation=observation), {**params, "_ctx": ctx},
+        )
+        if observation and result.get("ok") is not False:
+            observation.save(result)
+        return result
+
+    def _compose_guarded_body(self, params: dict, *, observation=None) -> dict:
+        ctx = params["_ctx"]
         quota = _service_billing_check_quota(self, ctx, MeterKey.OP_MEMORY_SEARCH)
         compose_impl = self._compose_impl if quota is None else partial(self._compose_impl, quota=quota)
-        if params.get("_ctx") is None:
-            params = {**params, "_ctx": ctx}
+        if observation:
+            compose_impl = partial(compose_impl, observation=observation)
         with ExitStack() as stack:
             if self._tool_result_externalizer is not None:
                 session_id = params.get("sessionId") or ctx.session_id
@@ -5889,7 +5971,7 @@ class MemoryService:
             _service_billing_record(self, meter_key=MeterKey.OP_MEMORY_SEARCH, stage="compose", ctx=ctx, input_units=1)
         return result
 
-    def _compose_impl(self, params: dict, *, quota: QuotaDecision | None = None) -> dict:
+    def _compose_impl(self, params: dict, *, quota: QuotaDecision | None = None, observation=None) -> dict:
         """Assemble memory context for the current turn.
 
         Pipeline with 3-layer architecture:
@@ -5967,9 +6049,14 @@ class MemoryService:
             if ctx is None:
                 return compose_code()
             _service_billing_check_quota(self, ctx, MeterKey.OP_MEMORY_SEARCH)
+            observation = RecallObservation.start(self, ctx, "compose", query, params)
+            if observation:
+                compose_code = partial(compose_code, observation=observation)
             result = _run_with_usage_scope(ctx, compose_code, stage="compose")
             if result.get("ok") is not False:
                 _service_billing_record(self, meter_key=MeterKey.OP_MEMORY_SEARCH, stage="compose", ctx=ctx, input_units=1)
+                if observation:
+                    observation.save(result)
             return result
 
         messages = (
@@ -5995,6 +6082,9 @@ class MemoryService:
         )
         raw = prompt.strip() if prompt else extract_query(messages)
         query = sanitize_query(raw)
+
+        if observation:
+            observation.query = query
 
         # Step 1: Budget
         token_budget_value = params.get("tokenBudget", 128_000)
@@ -6112,12 +6202,14 @@ class MemoryService:
         fatal_errors = self._fatal_read_errors()
         try:
             working_set, summary_items, search_stats = self._search_working_set(
-                query, ctx, fatal_errors=fatal_errors
+                query, ctx, fatal_errors=fatal_errors, **({"observation": observation} if observation else {}),
             )
             working_set.extend(summary_items)
         except fatal_errors:
             raise
         except Exception as exc:
+            if observation:
+                observation.failure(exc)
             logger.warning("assemble working set search failed: %s", exc)
 
         injection_ticket = None
@@ -6133,6 +6225,8 @@ class MemoryService:
                     for hit in pending_hits:
                         uri = canonical_uri(hit.uri)
                         identity = memory_identity(uri, hit.metadata)
+                        if observation:
+                            observation.link_prefetch(hit, identity)
                         if not uri or identity in existing_memories or injection_ticket.was_injected(uri, hit.metadata):
                             continue
                         working_set.append(_seed_hit_to_working_set_item(hit))
@@ -6154,18 +6248,29 @@ class MemoryService:
                     return self.get_read_api().read_memories(requests, read_ctx)
             working_set, delivery_stats = hydrate_evidence(
                 ordinary_items, lambda uri, read_ctx, **kwargs: self.get_read_api().read_memory(uri, read_ctx, **kwargs),
-                ctx, read_many=read_many,
+                ctx, read_many=read_many, observe=bool(observation),
             )
+            if observation:
+                observation.hydrated("ordinary", ordinary_items, working_set.copy(), delivery_stats)
             if graph_items:
-                graph_items, _ = hydrate_evidence(
-                    graph_items, lambda uri, read_ctx, **kwargs: self.get_read_api().read_memory(uri, read_ctx, **kwargs), ctx)
+                graph_input = graph_items
+                graph_items, graph_delivery = hydrate_evidence(
+                    graph_items, lambda uri, read_ctx, **kwargs: self.get_read_api().read_memory(uri, read_ctx, **kwargs),
+                    ctx, observe=bool(observation))
+                if observation:
+                    observation.hydrated("graph_neighbors", graph_input, graph_items, graph_delivery)
                 working_set.extend(graph_items)
             search_stats["evidence_delivery"] = delivery_stats
+            if observation:
+                observation.decision_input = working_set.copy()
             working_set, decision_stats = self._rerank_decision_evidence(
                 query,
                 working_set,
                 query_vector_available=query_vector_available,
             )
+            if observation:
+                observation.decision_output = working_set.copy()
+                observation.replay["decision"] = decision_stats or {"skipped": True}
             if decision_stats is not None:
                 search_stats["decision_rerank"] = decision_stats
 
@@ -6224,40 +6329,79 @@ class MemoryService:
 
         # Step 5c: Build dynamic working set → user message (preserves KV cache)
         if self._graph_enabled():
+            def _format_graph_probe(items, allocation):
+                copies, probe_ranges = [], ({} if allowed_ranges is not None else None)
+                for item in items:
+                    copy = {k: v for k, v in item.items() if k != "_evidence_diagnostic"}
+                    copies.append(copy)
+                    if probe_ranges is not None and id(item) in allowed_ranges:
+                        probe_ranges[id(copy)] = allowed_ranges[id(item)]
+                return self._format_working_set(copies, allocation, query=query, allowed_ranges=probe_ranges)
+
             working_set = self.get_read_api().append_graph_supplement(
-                working_set,query,search_stats,ctx,budget_allocation,
-                lambda items, allocation: self._format_working_set(
-                    items, allocation, query=query, allowed_ranges=allowed_ranges))
+                working_set, query, search_stats, ctx, budget_allocation, _format_graph_probe,
+                **({"observe": True} if observation else {}))
+        if observation:
+            observation.record_graph_supplement(search_stats)
+            observation.start_message(budget_allocation.get("working_set"), bool(working_set))
         working_set_msg = ""
         working_budget, message_context = budget_allocation, ""
         available_tokens = budget_allocation.get("working_set", 0)
         if available_tokens > 0:
             try:
-                message_evidence = self._retrieve_message_evidence(query, ctx)
+                retrieval_diag = {} if observation else None
+                message_evidence = self._retrieve_message_evidence(
+                    query, ctx, **({"diagnostics": retrieval_diag} if observation else {}))
+                if observation:
+                    observation.record_message_retrieval(
+                        message_evidence, status=retrieval_diag.get("retrieval"), error=retrieval_diag.get("error"),
+                    )
                 if message_evidence is not None and message_evidence.evidence:
                     from retrieval.evidence.context import render_evidence_context
 
                     heading = "## Message Evidence\n"
                     tokens = max(1, available_tokens // 4) if working_set else available_tokens
                     max_chars = min(30000, tokens * 4) - len(heading) - 2
+                    if observation:
+                        observation.record_message_budget(max_chars, heading)
                     if max_chars > 0:
                         context = render_evidence_context(message_evidence, max_chars=max_chars)
+                        used_tokens = 0
                         if context.text:
                             message_context = heading + context.text
                             used_tokens = (len(message_context) + 5) // 4
                             working_budget = {**budget_allocation, "working_set": available_tokens - used_tokens}
+                        if observation:
+                            observation.record_message_render(context, used_tokens=used_tokens)
+            except (AccessDeniedError, PermissionError) as exc:
+                if observation:
+                    observation.failure(exc)
             except Exception as exc:
+                if observation:
+                    observation.record_message_render_failed(exc)
                 logger.warning("assemble message evidence formatting failed (%s)", type(exc).__name__)
         try:
             working_set_msg = self._format_working_set(
                 working_set, working_budget, query=query, delivery_stats=delivery_stats, allowed_ranges=allowed_ranges,
+                **({"observation": observation} if observation else {}),
             )
+            if observation:
+                observation.record_working_set(working_set_msg, delivery_stats)
         except (OperationDeadlineExceededError, UsagePersistenceError):
             raise
         except Exception as exc:
+            if observation:
+                observation.record_working_set_failed(exc)
             logger.warning("assemble working_set_msg build failed: %s", exc)
         if message_context and len(working_set_msg) + len(message_context) + 2 <= available_tokens * 4:
             working_set_msg = "\n\n".join(filter(None, (working_set_msg, message_context)))
+            if observation:
+                observation.record_message_join(joined=True)
+        elif message_context and observation:
+            observation.record_message_join(joined=False)
+
+        if observation:
+            observation.finish_compose(working_set_msg)
 
         # Step 4b: Get/compress session state → Layer 2 (updates every N turns)
         session_state_suffix = ""
@@ -6521,6 +6665,8 @@ class MemoryService:
                     whole_counts.subtract(unit["uri"] for unit in consumed_units)
                     consumed_uris = [uri for uri, count in whole_counts.items() if count > 0]
                 mgr.confirm_topic_injection(injection_ticket, consumed_uris, consumed_units)
+            if observation:
+                observation.replay["assembly"] = "success"
             return response
         except Exception as exc:
             logger.warning("assemble final result construction failed: %s", exc, exc_info=True)
@@ -6535,6 +6681,8 @@ class MemoryService:
                 archive_count=0,
                 archive_included=False,
             )
+            if observation:
+                observation.failure(exc)
             return self._to_response(result)
 
     def _to_response(
@@ -6591,6 +6739,41 @@ class MemoryService:
             "uncertainties": result.uncertainties,
             "budgetUsedBySlot": result.budget_used_by_slot,
         }
+
+    def supports_feedback_observation(self) -> bool:
+        """Return whether this service can serve SQL-backed feedback without I/O."""
+        if getattr(self._cfg, "feedback_observation_enabled", False) is not True:
+            return False
+        try:
+            return self._checked_storage_backend() == "sql"
+        except (_StorageUnavailable, ValueError):
+            return False
+
+    @_serialize_lazy_initialization("_feedback_store")
+    def _get_feedback_store(self):
+        if not self.supports_feedback_observation():
+            return None
+        from fs.sql_adapter.feedback_store import SQLFeedbackStore
+
+        if self._feedback_store is None:
+            self._feedback_store = SQLFeedbackStore(self._get_shared_sql_pool(), cfg=self._cfg)
+        return self._feedback_store
+
+    def feedback_run(self, ctx, registration, next_sequence, *, snapshot=None):
+        """Bind an authenticated host for this request outside the public transport payload."""
+        from server.feedback import controlled_run
+
+        return controlled_run(self._get_feedback_store(), ctx, registration, next_sequence, snapshot)
+
+    def submit_feedback(self, params: dict) -> dict:
+        from server.feedback import submit
+
+        return submit(self, params.get("_ctx"), params.get("assessment"), params.get("receipt"), params.get("body"))
+
+    def _process_feedback(self, event):
+        from server.feedback import process
+
+        process(self, event)
 
     def add_session_trace(self, params: dict) -> dict:
         """Persist one bounded agent event directly to SQL."""
@@ -6662,17 +6845,42 @@ class MemoryService:
             }
 
         try:
-            _service_billing_check_quota(self, ctx, MeterKey.OP_TRACE_INGEST)
-            res = store.insert(
-                event_id=event_id,
-                account_id=ctx.account_id,
-                owner_space=ctx.user_space_name(),
-                agent_id=ctx.agent_id,
-                session_id=session_id,
-                hook_type=hook_type,
-                content=event,
-                event_time=event_time,
+            lookup = getattr(store, "find_event", None)
+            event_identity = dict(
+                event_id=event_id, account_id=ctx.account_id, owner_space=ctx.user_space_name(),
+                agent_id=ctx.agent_id, session_id=session_id, hook_type=hook_type,
             )
+            is_turn_end = hook_type in ("turn_end", "Stop")
+
+            def _find_existing():
+                if callable(lookup):
+                    hit = lookup(**event_identity)
+                    if isinstance(hit, dict) and hit.get("ok") is True and "event_index" in hit:
+                        return hit
+                return None
+
+            if is_turn_end and (existing := _find_existing()) is not None:
+                return existing
+            try:
+                _service_billing_check_quota(self, ctx, MeterKey.OP_TRACE_INGEST)
+            except QuotaExceededError:
+                if not is_turn_end and (existing := _find_existing()) is not None:
+                    return existing
+                raise
+            if is_turn_end:
+                if (feedback_store := MemoryService._feedback_store_if_enabled(self, ctx)) is not None:
+                    bound_gen = (
+                        str(params.get("feedbackSessionGeneration") or "").strip()
+                        if "feedbackSessionGeneration" in params
+                        else feedback_store.begin_observation(replace(ctx, session_id=session_id), nowait=False)
+                    )
+                    if bound_gen:
+                        event = {**event, "feedback_session_generation": bound_gen}
+                    elif "feedback_session_generation" in event:
+                        event = {k: v for k, v in event.items() if k != "feedback_session_generation"}
+                elif "feedback_session_generation" in event:
+                    event = {k: v for k, v in event.items() if k != "feedback_session_generation"}
+            res = store.insert(**event_identity, content=event, event_time=event_time)
             if isinstance(res, dict) and res.get("ok") and res.get("inserted", True):
                 _service_billing_record(
                     self,
@@ -6704,14 +6912,29 @@ class MemoryService:
 
         fs = self._get_context_fs()
         with request_usage_scope(RequestContext(**event.payload["context"])):
+            feedback = (self._get_feedback_store if self.supports_feedback_observation() else None)
             process_trace_memory(
-                event, trace_store=self._get_trace_event_store(),
+                event, get_feedback_store=feedback, trace_store=self._get_trace_event_store(),
                 outbox=self._get_outbox_store(fs), fs=fs, llm=self.get_llm(),
                 require_model_quota=require_model_quota,
                 directory_summary_enabled=self._cfg.directory_summary_enabled,
                 vector_index=None if self._agfs_retrieval_enabled else self._get_shared_vector_index(),
                 embedder=None if self._agfs_retrieval_enabled else self._get_shared_embedder(),
             )
+
+    @staticmethod
+    def _feedback_store_if_enabled(service, ctx: RequestContext):
+        supports = getattr(service, "supports_feedback_observation", None)
+        if callable(supports) and supports() and ctx.agent_id:
+            return service._get_feedback_store()
+        return None
+
+    def begin_trace_feedback_generation(self, ctx: RequestContext, session_id: str) -> str | None:
+        """Capture or create the session generation bound to a trace batch on initial capture."""
+        feedback_store = MemoryService._feedback_store_if_enabled(self, ctx)
+        if feedback_store is None or not session_id or session_id == "unknown":
+            return None
+        return feedback_store.begin_observation(replace(ctx, session_id=session_id), nowait=False)
 
     def finalize_session_trace(self, params: dict) -> dict:
         """Finalize the turn-end-bounded turn containing ``stopEventIndex``."""
@@ -6746,13 +6969,30 @@ class MemoryService:
                 "retryable": True,
             }
         try:
-            finalized = store.finalize_session(
-                account_id=ctx.account_id,
-                owner_space=ctx.user_space_name(),
-                agent_id=ctx.agent_id,
-                session_id=session_id,
-                stop_event_index=stop_event_index,
+            finalize_kwargs: dict[str, Any] = dict(
+                account_id=ctx.account_id, owner_space=ctx.user_space_name(),
+                agent_id=ctx.agent_id, session_id=session_id, stop_event_index=stop_event_index,
             )
+            if write_batch_id := str(params.get("writeBatchId") or "").strip():
+                finalize_kwargs["expected_batch_id"] = write_batch_id
+            bound = replace(ctx, session_id=session_id)
+            feedback_store = MemoryService._feedback_store_if_enabled(self, ctx)
+            finalized = store.finalize_session(**finalize_kwargs)
+            generation = (
+                str(finalized.pop("feedback_session_generation", "") or "").strip()
+                or str(params.get("feedbackSessionGeneration") or "").strip()
+                or None
+            )
+            if feedback_store is not None and finalized.get("uri") and generation is not None:
+                try:
+                    outbox = self._get_outbox_store(self._get_context_fs())
+                    if outbox is None:
+                        raise RuntimeError("feedback outbox unavailable")
+                    if feedback_store.enqueue_trace_assessment(bound, finalized["uri"], generation=generation, outbox=outbox):
+                        self._start_outbox_worker()
+                except Exception as exc:
+                    # The sealed turn and ASSESS_TRACE key are stable across finalization retries.
+                    raise RuntimeError("trace feedback enqueue failed") from exc
             if self._cfg.agent_memory_enabled and ctx.agent_id and finalized.get("uri"):
                 from server.agent_memory import trace_memory_event
 
@@ -7276,8 +7516,8 @@ class MemoryService:
         from session.session_state import state_owner_spaces
 
         session_id = str(params.get("sessionId") or params.get("session_id") or "").strip()
-        request_id = str(params.get("clientRequestId") or params.get("client_request_id") or "").strip()
-        if not session_id or not request_id or len(request_id) > 128:
+        request_id = extract_client_request_id(params)
+        if not session_id or not request_id or len(request_id) > CLIENT_REQUEST_ID_MAX_LENGTH:
             raise ValueError("session_id and client_request_id are required")
         ctx = params.get("_ctx") or self.build_context(params)
         if ctx.session_id != session_id:
@@ -7357,13 +7597,9 @@ class MemoryService:
             return {"ok": False, "status": "needs_confirmation", "retryable": False,
                     "error": "durable extraction state unavailable: " + str(exc)}
 
-        client_request_id = str(
-            params.get("clientRequestId") or params.get("client_request_id") or ""
-        ).strip()
+        client_request_id = extract_client_request_id(params, max_length=CLIENT_REQUEST_ID_MAX_LENGTH)
         if not client_request_id:
             return self._after_turn(params)
-        if len(client_request_id) > 128:
-            raise ValueError("client_request_id must be at most 128 characters")
 
         buf = self.get_session_manager().get_or_create(
             params.get("sessionId", "unknown"),
@@ -7429,7 +7665,7 @@ class MemoryService:
                 return {"ok": False, "status": "processing", "retryable": True,
                         "reason": "lifecycle_preparing",
                         **error_fields(SessionOperationInProgress(conflict_type="lifecycle_preparing", retryable=True),
-                                       str(params.get("clientRequestId") or params.get("client_request_id") or ""))}
+                                       safe_client_request_id(params))}
             if lifecycle_kind(buf) is not None:
                 return {"ok": False, "status": "needs_confirmation", "retryable": False,
                         "error": "resume the pending lifecycle batch before after_turn"}
@@ -7453,16 +7689,12 @@ class MemoryService:
             return {"ok": True}
 
         ctx = params.get("_ctx") or self.build_context(params)
-        client_request_id = str(
-            params.get("clientRequestId") or params.get("client_request_id") or ""
-        ).strip()
+        client_request_id = extract_client_request_id(params, max_length=CLIENT_REQUEST_ID_MAX_LENGTH)
         async_capture = params.get("wait") is False and bool(client_request_id)
         automatic_card_identity = (self._cfg.card_format_enabled or self._cfg.node_processing_enabled) and not client_request_id
         if automatic_card_identity:
             client_request_id = "card-" + uuid4().hex
             params = {**params, "clientRequestId": client_request_id}
-        if len(client_request_id) > 128:
-            raise ValueError("client_request_id must be at most 128 characters")
         pre_prompt_count = _bounded_message_count(
             params.get("prePromptMessageCount", 0),
             len(messages),
@@ -8319,9 +8551,7 @@ class MemoryService:
                 session_id=session_id,
             )
         if self._tool_result_externalizer is None:
-            client_request_id = str(params.get("clientRequestId") or params.get("client_request_id") or "").strip()
-            if len(client_request_id) > 128:
-                raise ValueError("client_request_id must be at most 128 characters")
+            client_request_id = extract_client_request_id(params, max_length=CLIENT_REQUEST_ID_MAX_LENGTH)
             buf = mgr.get_or_create(session_id, ctx=ctx)
             pending = buf.runtime_extensions.get("memory_extraction_recovery", {}).get("batch", {})
             if client_request_id and pending.get("client_request_id") == client_request_id:
@@ -8396,7 +8626,7 @@ class MemoryService:
             buf.end_operation()
 
     def _lifecycle_usage_failure(self, exc, params, buf, ctx):
-        request_id = str(params.get("clientRequestId") or params.get("client_request_id") or "")
+        request_id = safe_client_request_id(params)
         batch = buf.runtime_extensions.get(EXTENSION_KEY, {}).get("batch", {})
         checkpointed = isinstance(batch, dict) and batch.get("owner") == recovery_owner(ctx)
         lifecycle = batch.get("lifecycle", {}) if checkpointed else {}
@@ -9625,12 +9855,19 @@ class MemoryService:
             timeout_seconds = 30.0
         return max(0.0, timeout_seconds)
 
+    def _index_exclusions(self):
+        # Feedback tasks never produce index entries, even when workers are enabled.
+        excluded = list(NON_INDEX_FEEDBACK_EVENTS)
+        if not self._graph_enabled():
+            excluded.append("PROJECT_GRAPH")
+        return excluded
+
     def _wait_for_outbox_idle(self, ctx: RequestContext, timeout_seconds: float) -> dict:
         """Wait for active indexing work; paused graph jobs remain in task/status APIs."""
         import time as _time
 
         deadline = _time.monotonic() + timeout_seconds
-        last_counts = self._count_outbox_unfinished(ctx, exclude_paused_graph=True)
+        last_counts = self._count_outbox_unfinished(ctx, index_only=True)
         while True:
             # Idle does not mean successfully indexed. In particular, dead-lettered
             # events and an unavailable status store must never certify completion.
@@ -9643,17 +9880,16 @@ class MemoryService:
             if _time.monotonic() >= deadline:
                 return {"idle": False, "outbox": last_counts}
             _time.sleep(min(1.0, max(0.0, deadline - _time.monotonic())))
-            last_counts = self._count_outbox_unfinished(ctx, exclude_paused_graph=True)
+            last_counts = self._count_outbox_unfinished(ctx, index_only=True)
 
-    def _count_outbox_unfinished(self, ctx: RequestContext, *, exclude_paused_graph: bool = False) -> dict:
+    def _count_outbox_unfinished(self, ctx: RequestContext, *, index_only: bool = False) -> dict:
         try:
             fs = self._get_context_fs()
             outbox_store = self._get_outbox_store(fs) if fs is not None else None
             if outbox_store is not None and hasattr(outbox_store, "count_unfinished"):
-                if (exclude_paused_graph and _HAS_SQL and isinstance(outbox_store, SQLOutboxStore)
-                        and not self._graph_enabled()):
+                if index_only and _HAS_SQL and isinstance(outbox_store, SQLOutboxStore):
                     return outbox_store.count_unfinished(
-                        account_id=ctx.account_id, exclude_event_types=["PROJECT_GRAPH"])
+                        account_id=ctx.account_id, exclude_event_types=self._index_exclusions())
                 return outbox_store.count_unfinished(account_id=ctx.account_id)
             return {"pending": 0, "processing": 0, "total": 0, "supported": False}
         except Exception as exc:

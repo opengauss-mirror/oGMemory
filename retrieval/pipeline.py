@@ -164,7 +164,8 @@ class RetrievalPipeline:
             raise ValueError("use_scene must be boolean")
         scene_enabled = self._scene_enabled if use_scene is None else use_scene
         t0 = time.monotonic()
-        trace = RetrievalTrace()
+        observe = getattr(self.cfg, "feedback_observation_enabled", False) is True
+        trace = RetrievalTrace(feedback={} if observe else None)
 
         # Stage 1
         check_deadline()
@@ -251,6 +252,7 @@ class RetrievalPipeline:
                         with search_phase("graph_supplement"):
                             trace.graph_expansion["two_hop_supplement"] = self._graph_supplement.select(
                                 query, memory_hits, expanded_memory, ctx, query_vector=vector, context_type="MEMORY",
+                                **({"observe": True} if observe else {}),
                                 **({"categories": graph_categories} if graph_categories is not None else {}),
                                 **({"memory_directories": memory_directories} if memory_directories is not None else {}),
                             )
@@ -290,7 +292,7 @@ class RetrievalPipeline:
                     if key in {"retrieval_origin", "scene_expanded"} or key.startswith("graph_")
                 }
                 if not graph_snapshot_matches(
-                    current, retrieval_metadata, ctx, self._context_reader.read_authorized
+                    current, retrieval_metadata, ctx, self._context_reader.read_authorized, diagnostics=trace.feedback
                 ):
                     continue
                 block.abstract, block.overview = current.abstract, current.overview
@@ -305,7 +307,7 @@ class RetrievalPipeline:
             hit_uris = [b.uri for b in blocks if hasattr(b, 'uri')]
             self._access_tracker.record_hits(hit_uris, ctx)
 
-        return SearchMemoryResult(
+        result = SearchMemoryResult(
             request_id=trace.request_id,
             query=query,
             typed_queries=typed_queries,
@@ -313,6 +315,10 @@ class RetrievalPipeline:
             trace=trace,
             partial=any(seed.lexical_warming for seed in all_seed_results),
         )
+        # Debug traces may be dropped before the caller records delivery.
+        if trace.feedback:
+            result._feedback_denied = trace.feedback.get("access_denied", 0)
+        return result
 
     def _graph_blocks(self, uris, ctx):
         reader = self._context_reader
@@ -436,6 +442,7 @@ class RetrievalPipeline:
             # Normalise URIs before dedup: vector hits carry /content.md,
             # graph neighbour URIs do not — without stripping, a node that
             # is both a seed and a neighbour would appear twice.
+            read_stats = trace.feedback
             candidate_uris = {strip_l2_suffix(c.uri) for c in candidates}
             expanded_hits: list[LeafHit] = []
             pending = []
@@ -473,13 +480,16 @@ class RetrievalPipeline:
                 try:
                     hydrated = read_endpoint(norm if receipt else hit.uri, ctx)
                 except Exception as exc:
+                    if read_stats is not None and isinstance(exc, (AccessDeniedError, PermissionError)):
+                        read_stats["access_denied"] = read_stats.get("access_denied", 0) + 1
                     logger.debug("[graph_expansion] hydration rejected %s: %s", hit.uri, exc)
                     report.hydration_rejection_count += 1
                     continue
                 if not matches_context_type(hydrated, context_type):
                     report.hydration_rejection_count += 1
                     continue
-                if receipt and not graph_snapshot_matches(hydrated, receipt, ctx, read_endpoint):
+                if receipt and not graph_snapshot_matches(hydrated, receipt, ctx, read_endpoint,
+                                                          diagnostics=read_stats):
                     report.hydration_rejection_count += 1
                     continue
                 if categories is not None and hydrated.category not in categories:
@@ -915,7 +925,8 @@ class RetrievalPipeline:
                 if receipt is not None:
                     check_deadline()
                     reader = getattr(self._context_reader, "read_authorized", None)
-                    if not graph_snapshot_matches(block, receipt, ctx, reader, recheck_target=True):
+                    if not graph_snapshot_matches(block, receipt, ctx, reader, recheck_target=True,
+                                                  diagnostics=trace.feedback):
                         trace.graph_expansion["final_snapshot_rejections"] = (
                             trace.graph_expansion.get("final_snapshot_rejections", 0) + 1)
                         continue

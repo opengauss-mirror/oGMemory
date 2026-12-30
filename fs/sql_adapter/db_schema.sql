@@ -1289,13 +1289,32 @@ CREATE POLICY tenant_isolation ON feedback_clock
     USING (account_id = current_setting('app.account_id', true))
     WITH CHECK (account_id = current_setting('app.account_id', true));
 
+-- Removing the active generation invalidates in-flight observations, including on session ID reuse.
+CREATE TABLE IF NOT EXISTS feedback_sessions (
+    account_id VARCHAR(128) NOT NULL,
+    owner_space VARCHAR(191) NOT NULL,
+    session_id VARCHAR(128) NOT NULL,
+    generation VARCHAR(32) NOT NULL,
+    PRIMARY KEY (account_id, owner_space, session_id)
+);
+ALTER TABLE feedback_sessions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE feedback_sessions FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON feedback_sessions;
+CREATE POLICY tenant_isolation ON feedback_sessions
+    USING (account_id = current_setting('app.account_id', true) AND (
+        current_setting('app.scope_mode', true) IN ('tenant_admin', 'system_worker')
+        OR owner_space = 'user:' || current_setting('app.user_id', true)))
+    WITH CHECK (account_id = current_setting('app.account_id', true) AND (
+        current_setting('app.scope_mode', true) IN ('tenant_admin', 'system_worker')
+        OR owner_space = 'user:' || current_setting('app.user_id', true)));
+
 CREATE TABLE IF NOT EXISTS feedback_log (
     account_id VARCHAR(128) NOT NULL,
     owner_space VARCHAR(191) NOT NULL,
     agent_id VARCHAR(128) NOT NULL,
     scope_id VARCHAR(64) NOT NULL,
-    session_id VARCHAR(128) NOT NULL,
-    run_id VARCHAR(191) NOT NULL,
+    session_id VARCHAR(128),
+    run_id VARCHAR(191),
     kind VARCHAR(16) NOT NULL,
     entry_key VARCHAR(64) NOT NULL,
     event_key VARCHAR(64) NOT NULL,
@@ -1306,6 +1325,40 @@ CREATE TABLE IF NOT EXISTS feedback_log (
     PRIMARY KEY (account_id, seq)
 );
 CREATE INDEX IF NOT EXISTS idx_feedback_log ON feedback_log (account_id, scope_id, run_id, seq);
+CREATE INDEX IF NOT EXISTS idx_feedback_session ON feedback_log (account_id, owner_space, session_id, scope_id);
+DO $feedback_upgrade$
+DECLARE
+    col RECORD;
+BEGIN
+    FOR col IN
+        SELECT c.relname, a.attname
+          FROM pg_catalog.pg_attribute a
+          JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+          JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+         WHERE n.nspname = current_schema() AND c.relkind = 'r'
+           AND a.attnotnull AND NOT a.attisdropped
+           AND (c.relname, a.attname) IN (
+               ('feedback_log', 'run_id'),
+               ('feedback_log', 'session_id'),
+               ('feedback_revocations', 'session_id')
+           )
+    LOOP
+        EXECUTE 'ALTER TABLE ' || quote_ident(current_schema()) || '.' || quote_ident(col.relname)
+             || ' ALTER COLUMN ' || quote_ident(col.attname) || ' DROP NOT NULL';
+    END LOOP;
+    IF EXISTS (
+        SELECT 1 FROM pg_catalog.pg_index i
+          JOIN pg_catalog.pg_class idx ON idx.oid = i.indexrelid
+          JOIN pg_catalog.pg_namespace n ON n.oid = idx.relnamespace
+         WHERE n.nspname = current_schema() AND idx.relname = 'idx_feedback_retrieval'
+           AND i.indpred IS NOT NULL
+           AND pg_catalog.pg_get_expr(i.indpred, i.indrelid) LIKE '%run_id%'
+    ) THEN
+        EXECUTE 'DROP INDEX ' || quote_ident(current_schema()) || '.idx_feedback_retrieval';
+    END IF;
+END $feedback_upgrade$;
+CREATE INDEX IF NOT EXISTS idx_feedback_retrieval ON feedback_log (account_id, scope_id, (payload->>'retrieval_id'))
+    WHERE kind='assessment';
 ALTER TABLE feedback_log ENABLE ROW LEVEL SECURITY;
 ALTER TABLE feedback_log FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS tenant_isolation ON feedback_log;
@@ -1361,10 +1414,12 @@ CREATE TABLE IF NOT EXISTS feedback_revocations (
     owner_space VARCHAR(191) NOT NULL,
     agent_id VARCHAR(128) NOT NULL,
     scope_id VARCHAR(64) NOT NULL,
-    session_id VARCHAR(128) NOT NULL,
+    session_id VARCHAR(128),
     source_hash VARCHAR(64) NOT NULL,
     PRIMARY KEY (account_id, scope_id, source_hash)
 );
+CREATE INDEX IF NOT EXISTS idx_feedback_revocations_owner
+    ON feedback_revocations (account_id, owner_space, agent_id, source_hash);
 ALTER TABLE feedback_revocations ENABLE ROW LEVEL SECURITY;
 ALTER TABLE feedback_revocations FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS tenant_isolation ON feedback_revocations;

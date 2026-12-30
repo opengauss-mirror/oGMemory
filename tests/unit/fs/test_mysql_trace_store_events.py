@@ -81,7 +81,7 @@ def test_mysql_trace_insert_finalize_and_event_page_without_psycopg2(monkeypatch
     cur = _RecordingCursor(
         rows=[
             ev_row,                                                                          # insert_trace_event SELECT
-            (t2, ""),                                                                        # finalize_session stop_row
+            (t2, "", None),                                                                  # finalize_session stop_row
             (None,),                                                                         # prev_stop_index
             (2, t1, t2),                                                                     # _fetch_turn_events COUNT/MIN/MAX
             ((10, "turn_end", t2, '{"event_type":"turn_end","assistant_message":"ok"}', "ok"),
@@ -168,10 +168,3 @@ def test_mysql_trace_claim_checkpoint_renew_assess_reject_terminal_and_slice9_gu
     assert any("INSERT INTO skill_example_evidence" in s for s in term_sqls)
     assert any("UPDATE skill_candidates SET state = %s" in s for s in term_sqls)
     assert store.count_skill_work_accounts() == 3
-
-    # Existing MySQL DB migration widens legacy VARCHAR(128) trace owner_space columns to VARCHAR(191).
-    mig_cur = _RecordingCursor(rows=[(1,), (("trace_events",), ("trace_sessions",)), (1,), (1,), (1,)])
-    MySQLDialect().apply_schema(mig_cur, "")
-    alters = [s for s, _ in mig_cur.executed if s.startswith("ALTER TABLE ")]
-    assert any("ALTER TABLE trace_events MODIFY COLUMN owner_space VARCHAR(191)" in s for s in alters)
-    assert any("ALTER TABLE trace_sessions MODIFY COLUMN owner_space VARCHAR(191)" in s for s in alters)

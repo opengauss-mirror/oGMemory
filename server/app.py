@@ -31,9 +31,13 @@ from billing.models import MeterKey, QuotaExceededError
 from core.errors import AccessDeniedError, NodeNotFoundError, ValidationError
 from core.logging_config import configure_third_party_loggers
 from core.write_contract import (
+    CLIENT_REQUEST_ID_MAX_LENGTH,
     error_fields,
+    extract_client_request_id,
     normalize_write_result,
     public_write_result,
+    safe_client_request_id,
+    select_client_request_id,
     write_http_status,
 )
 from features.tool_result_externalization.store_base import (
@@ -383,11 +387,29 @@ def _lifecycle_result_response(result: dict):
     return response, _lifecycle_result_status(result)
 
 
+def _extract_trace_retry_id(params: dict):
+    """Resolve traceRequestId / trace_request_id consistently across REST write entrypoints."""
+    primary, fallback = params.get("traceRequestId"), params.get("trace_request_id")
+    if primary is not None and fallback is not None and primary != fallback:
+        raise ValueError("Conflicting traceRequestId and trace_request_id")
+    return primary if primary is not None else fallback
+
+
+def _ensure_http_trace_retry_headroom(client_request_id: str | None) -> None:
+    """Reject initial HTTP writes that would leave no room to attach trace_request_id on retry."""
+    from server.mcp_trace import trace_retry_request_fits
+
+    max_http_bytes = int(app.config.get("MAX_CONTENT_LENGTH") or _MAX_HTTP_BODY_BYTES)
+    body_bytes = request.content_length if request.content_length is not None else len(request.get_data(cache=True))
+    if not trace_retry_request_fits(body_bytes, max_http_bytes, client_request_id):
+        raise RequestEntityTooLarge()
+
+
 def _lifecycle_error_response(exc: Exception, params: dict):
-    if isinstance(exc, QuotaExceededError):
+    if isinstance(exc, (QuotaExceededError, RequestEntityTooLarge)):
         return _error_response(exc)
     response, status = _error_response(exc)
-    fields = error_fields(exc, str(params.get("clientRequestId") or params.get("client_request_id") or ""))
+    fields = error_fields(exc, safe_client_request_id(params))
     if fields["error_detail"]["code"] != "WRITE_INTERNAL_ERROR":
         status = fields["http_status"]
     result = normalize_write_result({**response.get_json(), **fields, "ok": False,
@@ -614,6 +636,21 @@ def _emit_perf_stage(
 app.register_blueprint(create_shared_search_blueprint(_get_service, _error_response))
 
 
+@app.route("/api/v1/feedback", methods=["POST"])
+def handle_feedback():
+    try:
+        params = _json_object_body()
+        ctx = _build_authenticated_context(params)
+        result = _get_service().submit_feedback({**params, "_ctx": ctx})
+        return jsonify(result)
+    except Exception as exc:
+        response, status = _error_response(exc)
+        if status == 500:
+            logger.error("Feedback unavailable: %s", type(exc).__name__)
+            return jsonify({"error": "feedback_unavailable", "retryable": True}), 503
+        return response, status
+
+
 @app.route("/api/v1/compose", methods=["POST"])
 def handle_compose():
     """Search memory, return systemPromptAddition for the current turn."""
@@ -687,20 +724,42 @@ def handle_after_turn():
     try:
         ctx = _build_authenticated_context(params)
         params["_ctx"] = ctx
-        from server.mcp_trace import capture_write_trace, validate_trace_messages
+        from server.mcp_trace import (
+            capture_write_trace_result,
+            parse_trace_retry_request,
+            trace_capture_fields,
+            trace_retry_http_status,
+            trace_retry_outcome_fields,
+            validate_trace_messages,
+        )
         trace_messages = params.get("traceMessages")
         if trace_messages is not None:
             validate_trace_messages(trace_messages)
-        result = _get_service().after_turn(params)
-        if trace_messages and _lifecycle_result_ok(result):
-            captured = capture_write_trace(
-                _get_service(), ctx, trace_messages, session_id=ctx.session_id,
-                client_request_id=str(params.get("clientRequestId") or params.get("client_request_id") or "").strip(),
+        raw_trace_retry = _extract_trace_retry_id(params)
+        raw_client_id = extract_client_request_id(params, max_length=CLIENT_REQUEST_ID_MAX_LENGTH) or None
+        if raw_trace_retry is not None:
+            retry_target = parse_trace_retry_request(
+                raw_trace_retry, client_request_id=raw_client_id,
             )
-            result["trace_captured"] = captured
-            result["trace_status"] = "CAPTURED" if captured else "PENDING"
-            if not captured:
-                result["trace_error"] = {"code": "TRACE_CAPTURE_PENDING", "retry_action": "retry_trace"}
+            if not trace_messages:
+                raise ValueError("traceMessages is required for trace_request_id")
+            outcome = capture_write_trace_result(
+                _get_service(), ctx, trace_messages, session_id=ctx.session_id,
+                target=retry_target,
+            )
+            status_fields = trace_retry_outcome_fields(outcome)
+            result = {**status_fields, "http_status": trace_retry_http_status(outcome, status_fields)}
+        else:
+            if trace_messages:
+                _ensure_http_trace_retry_headroom(raw_client_id)
+            result = _get_service().after_turn(params)
+            if trace_messages and _lifecycle_result_ok(result):
+                write_request_id = raw_client_id or str(result.get("request_id") or "").strip() or None
+                outcome = capture_write_trace_result(
+                    _get_service(), ctx, trace_messages, session_id=ctx.session_id,
+                    client_request_id=write_request_id,
+                )
+                result.update(trace_capture_fields(outcome))
         if rec.enabled:
             after = rec.snapshot_tokens()
             tokens, cost, source = rec.finalize_tokens(after, before)
@@ -805,23 +864,30 @@ def handle_write_memory():
     """Submit user-provided text through the native extraction pipeline."""
 
     from server.mcp_resources import mcp_write_tools_enabled
-    from server.mcp_tools import write_memory
+    from server.mcp_tools import retry_write_memory_trace, write_memory
+    from server.mcp_trace import trace_retry_http_status
 
     try:
         params, ctx = _memory_tool_request()
         service = _get_service()
         if not mcp_write_tools_enabled(service._cfg):
             raise PermissionError("memory write tools are disabled")
-        result = write_memory(
-            service,
+        raw_trace_retry = _extract_trace_retry_id(params)
+        raw_client_id = extract_client_request_id(params, max_length=CLIENT_REQUEST_ID_MAX_LENGTH) or None
+        common = dict(
             text=params.get("text"),
             session_id=params.get("sessionId") or params.get("session_id"),
             agent_id=ctx.agent_id,
-            client_request_id=params.get("client_request_id"),
+            client_request_id=raw_client_id,
             force_extract=_parse_boolean(params.get("force_extract"), "force_extract"),
             wait=_parse_boolean(params.get("wait"), "wait"),
             request_context=ctx,
         )
+        if raw_trace_retry is not None:
+            result, outcome = retry_write_memory_trace(service, trace_request_id=raw_trace_retry, **common)
+            return _lifecycle_result_response({**result, "http_status": trace_retry_http_status(outcome, result)})
+        _ensure_http_trace_retry_headroom(raw_client_id)
+        result = write_memory(service, **common)
         if (result.get("error_detail") or {}).get("code") == "MIGRATION_MAINTENANCE":
             return _lifecycle_result_response(result)
         return jsonify(result)
@@ -848,7 +914,7 @@ def handle_delete_memory():
                 reason=params.get("reason"),
                 session_id=params.get("sessionId") or params.get("session_id"),
                 agent_id=ctx.agent_id,
-                client_request_id=params.get("client_request_id"),
+                client_request_id=select_client_request_id(params),
                 request_context=ctx,
             )
         )

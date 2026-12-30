@@ -40,10 +40,14 @@ def _json_value(value):
     return Json(value)
 
 
-def _trace_batch_expr(dialect: SQLDialect) -> str:
+def _trace_json_field_expr(dialect: SQLDialect, key: str) -> str:
     # A-mode JSON can yield a zero-length value even though the SQL literal '' is NULL.
-    value = dialect.json_extract_text("content", "write_batch_id")
+    value = dialect.json_extract_text("content", key)
     return f"CASE WHEN length({value}) > 0 THEN {value} END"
+
+
+def _trace_batch_expr(dialect: SQLDialect) -> str:
+    return _trace_json_field_expr(dialect, "write_batch_id")
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -287,6 +291,31 @@ class SQLTraceEventStore(PoolAdapterMixin):
             "inserted": inserted,
         }
 
+    def find_event(
+        self,
+        *,
+        event_id: str,
+        account_id: str,
+        owner_space: str,
+        agent_id: str,
+        session_id: str,
+        hook_type: str,
+    ) -> dict | None:
+        """Return an already-persisted authenticated trace event without consuming write quota."""
+        with self._connection_transaction(write=False) as conn:
+            self._bind_tenant(conn, account_id)
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT event_id, uri, event_index FROM trace_events "
+                    "WHERE account_id = %s AND owner_space = %s AND agent_id = %s "
+                    "AND session_id = %s AND event_id = %s AND hook_type = %s",
+                    (account_id, owner_space, agent_id, session_id, event_id, hook_type),
+                )
+                row = cur.fetchone()
+        if row is None:
+            return None
+        return {"ok": True, "event_id": row[0], "uri": row[1], "event_index": int(row[2]), "inserted": False}
+
     def finalize_session(
         self,
         *,
@@ -295,6 +324,7 @@ class SQLTraceEventStore(PoolAdapterMixin):
         agent_id: str,
         session_id: str,
         stop_event_index: int,
+        expected_batch_id: str | None = None,
     ) -> dict:
         """Aggregate exactly one turn-end-bounded turn into ``trace_sessions``."""
         if not session_id or session_id == "unknown":
@@ -304,12 +334,13 @@ class SQLTraceEventStore(PoolAdapterMixin):
 
         d = self.sql_dialect
         batch_expr = _trace_batch_expr(d)
+        gen_expr = _trace_json_field_expr(d, "feedback_session_generation")
         with self._connection_transaction() as conn:
             self._bind_tenant(conn, account_id)
             with conn.cursor() as cur:
                 cur.execute(
                     f"""
-                    SELECT event_time, {batch_expr}
+                    SELECT event_time, {batch_expr}, {gen_expr}
                     FROM trace_events
                     WHERE account_id = %s AND session_id = %s
                       AND owner_space = %s AND agent_id {d.null_safe_equal_operator} %s
@@ -328,7 +359,10 @@ class SQLTraceEventStore(PoolAdapterMixin):
                 if stop_row is None:
                     raise ValueError("turn-end event not found")
 
-                write_batch_id = stop_row[1]
+                _, write_batch_id, raw_generation = stop_row
+                feedback_generation = str(raw_generation or "")
+                if expected_batch_id and write_batch_id != expected_batch_id:
+                    raise ValueError("turn-end batch mismatch")
                 prev_stop_index = None
                 if not write_batch_id:
                     cur.execute(
@@ -413,6 +447,7 @@ class SQLTraceEventStore(PoolAdapterMixin):
             "stop_event_index": stop_event_index,
             "prev_stop_event_index": prev_stop_index,
             "status": "finalized",
+            "feedback_session_generation": feedback_generation,
         }
 
     def enqueue_skill_candidate_from_trace(
