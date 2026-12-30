@@ -602,7 +602,7 @@ def test_write_trace_persists_shared_pii_redaction_cases(case, wrapper):
 
 def test_trace_rule_bundles_match():
     root = Path(__file__).parents[3]
-    assert json.loads((root / "skills/trace_redaction_rules.json").read_text()) == json.loads(
+    assert json.loads((root / "core/trace_redaction_rules.json").read_text()) == json.loads(
         (root / "plugins/deepseek-harness/lib/trace_redaction_rules.json").read_text()
     )
 

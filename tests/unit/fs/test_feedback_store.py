@@ -138,6 +138,27 @@ def test_terminal_history_checks_legacy_receipts_and_conflicting_results():
     assert not task_evidence(final, run, binding, task_end=conflict)
 
 
+def test_terminal_dispatch_requires_distinct_events_and_consistent_bindings():
+    from core.feedback import outcome_proof, resolve_task_end
+
+    run = dict(RUN, deadline=LATER)
+    binding = dict(CHAIN, calls=[dict(CALL, tool_call_ids=["tool", "t2"])],
+                   terminal_ref="done", terminal_receipt_id="retry")
+    dispatch = dict(attempt_id=CALL["attempt_id"], model_call_id="call", submission_ref="request",
+                    submitted_seq=4, tool_call_id="t2", dispatch_id="d2", dispatch_seq=7,
+                    target_seq=9, target_receipt_id="retry", business_attempt=2)
+    end = dict(run_id=run["run_id"], client_id=run["client_id"], terminal_ref="done", ended_at=AT,
+               execution_complete=True, target_receipt_ids=["target", "retry"], last_result_ref="result")
+    final = dict(RESULT, phase="final", target_receipt_id="retry")
+    legacy = dict(end, terminal_ref="other")
+    for seq in (7, 5, 6):
+        record = dict(end, terminal_dispatch=dict(dispatch, dispatch_seq=seq))
+        resolved = resolve_task_end(run, binding, [record, legacy])
+        assert bool(outcome_proof(final, run, binding, resolved)) == (seq == 7)
+    other = dict(legacy, terminal_dispatch=dict(dispatch, submission_ref="other"))
+    assert resolve_task_end(run, binding, [dict(end, terminal_dispatch=dispatch), legacy, other]).conflict
+
+
 def test_same_tier_conflict_and_revision_use_original_reward_time():
     lower = dict(RESULT, assessment_id="u", verdict="failure", source_tier="user")
     other = dict(RESULT, assessment_id="a2", verdict="failure", observed_at=LATER)
@@ -341,13 +362,14 @@ def test_unverified_tool_failure_is_not_a_target_rejection():
 
 
 def test_opengauss_feedback_tables_keep_tenant_write_guards():
-    from fs.sql_adapter.opengauss_dialect import OpenGaussDialect
+    from fs.sql_adapter.opengauss_dialect import OpenGaussDialect, _default_a_schema
     from fs.sql_adapter.schema import _SCHEMA_SQL
     from service.migration.resources import SQL_BUSINESS_TABLES
 
-    ddl = OpenGaussDialect().prepare_schema(_SCHEMA_SQL)
+    ddl = OpenGaussDialect().prepare_schema(_default_a_schema(_SCHEMA_SQL))
     tables = {name for name in SQL_BUSINESS_TABLES if name.startswith("feedback_")}
     assert tables == {
+        "feedback_sessions",
         "feedback_clock",
         "feedback_log",
         "feedback_dependencies",
@@ -356,3 +378,69 @@ def test_opengauss_feedback_tables_keep_tenant_write_guards():
     }
     for name in tables:
         assert f"ADD CONSTRAINT {name}_tenant_write_guard" in ddl
+    assert "run_id NVARCHAR2(191)," in ddl and "run_id=''" not in ddl
+    assert "WHERE kind='assessment'" in ddl
+
+
+def test_outcomes_uses_feedback_dependencies_index():
+    from core.feedback import digest, feedback_scope
+    from retrieval.identity import canonical_uri
+    from tests.feedback_samples import fake_sql_feedback_store
+
+    trace_uri = f"ctx://{CTX.account_id}/traces/{CTX.session_id}/turns/t1"
+    store, cur = fake_sql_feedback_store(fetchall=[
+        (RUN["run_id"], "run", RUN),
+        (RUN["run_id"], "binding", CHAIN),
+        (RUN["run_id"], "assessment", dict(RESULT, source_ref=trace_uri)),
+    ])
+    assert store.outcomes(CTX, trace_uri) == {"first": "success"}
+    sql, args = cur.execute.call_args.args
+    scope_id = feedback_scope(CTX)
+    assert "FROM feedback_dependencies d JOIN feedback_log l" in sql
+    assert "l.run_id IS NOT NULL AND length(l.run_id)>0" in sql and "''" not in sql
+    assert args == (CTX.account_id, scope_id, CTX.account_id, digest(canonical_uri(trace_uri)), scope_id, scope_id, trace_uri)
+
+
+def test_taskless_feedback_writes_null_and_avoids_empty_string_sql_predicates():
+    from core.feedback import feedback_scope
+    from tests.feedback_samples import fake_sql_feedback_store
+
+    store, cur = fake_sql_feedback_store(fetchone=[None, (1,), None, None, (2,)])
+    store.save_manifest(CTX, dict(MANIFEST, run_id="", items=[]))
+    store.save_assessment(
+        replace(CTX, session_id=""),
+        dict(ASSESSMENT, event_id="tool-e", assessment_id="tool-a", run_id="", phase="",
+             subject_type="step", subject_id="step-1", retrieval_id="", item_id="",
+             source_tier="tool", verdict="failure", reason="timeout"),
+    )
+    inserts = [c.args[1] for c in cur.execute.call_args_list if "INSERT INTO feedback_log" in c.args[0]]
+    assert len(inserts) == 2 and inserts[0][5] is None and inserts[1][4] is None and inserts[1][5] is None
+
+    scope_id = feedback_scope(CTX)
+    cleanup_store, cleanup_cur = fake_sql_feedback_store(
+        fetchone=[("ok",), ("ok",), ("ok",), ("ok",), (2,)],
+    )
+    cleanup_cur.fetchall.side_effect = [[], [(scope_id, None, CTX.agent_id), (scope_id, "", CTX.agent_id)], []]
+    cleanup_store.delete_session(CTX, CTX.session_id)
+    unbound_sql = [c.args[0] for c in cleanup_cur.execute.call_args_list if "length(run_id)=0" in c.args[0]]
+    assert len(unbound_sql) == 1 and "run_id=''" not in unbound_sql[0]
+
+
+def test_enqueue_trace_assessment_and_user_erasure_guards():
+    from dataclasses import replace
+    from unittest.mock import MagicMock
+
+    from commit.sql_outbox_store import SQLOutboxStore
+    from core.errors import AccessDeniedError
+    from tests.feedback_samples import ASSESSMENT, fake_sql_feedback_store
+
+    trace_uri = f"ctx://{CTX.account_id}/traces/{CTX.session_id}/turns/t1"
+    store, _ = fake_sql_feedback_store(fetchone=[None, ("gen-new",), (1,), ("ok",), ("ok",), ("ok",), ("ok",)])
+    outbox = MagicMock(spec=SQLOutboxStore)
+    assert store.enqueue_trace_assessment(CTX, trace_uri, generation="gen-old", outbox=outbox) is False
+    assert store.enqueue_trace_assessment(CTX, trace_uri, generation="gen-new", outbox=outbox) is False
+    assert store.enqueue_trace_assessment(CTX, trace_uri, generation="", outbox=outbox) is False
+    no_agent_ctx = replace(CTX, agent_id="", role="ROOT")
+    store.delete_session(no_agent_ctx, "missing-sess")
+    with pytest.raises(AccessDeniedError):
+        store.save_assessment(no_agent_ctx, ASSESSMENT)

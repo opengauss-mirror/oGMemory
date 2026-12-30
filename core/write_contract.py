@@ -178,10 +178,48 @@ def write_http_status(result):
     return 400 if result.get("ok") is False else 200
 
 
+CLIENT_REQUEST_ID_MAX_LENGTH = 128
+
+
+def select_client_request_id(params):
+    """Select the effective raw clientRequestId / client_request_id alias without coercing or validating."""
+    primary = params.get("clientRequestId")
+    if primary is not None and (not isinstance(primary, str) or primary.strip()):
+        return primary
+    return params.get("client_request_id")
+
+
+def normalize_client_request_id(value, *, max_length: int | None = None) -> str:
+    """Validate and trim a client_request_id string without coercing non-string inputs."""
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError("client_request_id must be a string")
+    if "\x00" in value:
+        raise ValueError("client_request_id cannot contain NUL bytes")
+    normalized = value.strip()
+    if max_length is not None and len(normalized) > max_length:
+        raise ValueError(f"client_request_id must be at most {max_length} characters")
+    return normalized
+
+
+def extract_client_request_id(params, *, max_length: int | None = None) -> str:
+    """Resolve and strictly validate the selected clientRequestId / client_request_id alias."""
+    return normalize_client_request_id(select_client_request_id(params), max_length=max_length)
+
+
+def safe_client_request_id(params) -> str:
+    """Return the validated write-correlation ID for error receipts, or empty string if invalid."""
+    try:
+        return extract_client_request_id(params, max_length=CLIENT_REQUEST_ID_MAX_LENGTH)
+    except ValueError:
+        return ""
+
+
 def write_request_contract(function):
     @wraps(function)
     def wrapped(self, params):
-        request_id = str(params.get("clientRequestId") or params.get("client_request_id") or "").strip()
+        request_id = extract_client_request_id(params)
         result = function(self, params)
         if "outbox_tracking_complete" in result:
             result = self._resolve_write_outcome(result)

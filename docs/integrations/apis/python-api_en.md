@@ -131,6 +131,37 @@ memory.shutdown()
 
 `_ctx` is process-internal and never serialized over HTTP. `dispose()` is non-blocking; call `wait_until_idle()` followed by `shutdown()` before process exit so pending writes flush cleanly.
 
+### 3.3 Feedback Submission & Controlled Host Runs (`submit_feedback` / `feedback_run`)
+
+When `memory_evolution.feedback_observation_enabled: true` (`OGMEM_FEEDBACK_OBSERVATION_ENABLED=true`; see [Configuration Reference](../../OGMEMORY_ENV_en.md)) is enabled on a SQL backend, `MemoryService` exposes two feedback entrypoints:
+
+- `memory.submit_feedback({"_ctx": ctx, "assessment": ...})`: submits a user assessment (server enforces `source_tier="user"`) and returns `{"ok": True, "assessment_id": "..."}`.
+- `memory.feedback_run(ctx, registration, next_sequence, snapshot=None)` (wrapping `server.feedback.controlled_run`): trusted in-process host context manager that freezes the task run registration and binds the host scope. **Controlled-host restriction**: `receipt` payloads are accepted only inside an active `feedback_run` / `controlled_run` block; submitting `receipt` outside raises `AccessDeniedError`.
+- `retrieval_id` and `items[].item_id` returned by `compose(..., include_feedback_ids=True)` are optional (attached only when manifest persistence succeeds with evaluable items); skip submission cleanly when absent instead of treating it as an error.
+- Generate a unique `event_id` for each new assessment and reuse the same `event_id` + payload only when retrying that exact submission (reusing an `event_id` with different content raises `ValueError`).
+
+```python
+from uuid import uuid4
+
+composed = memory.compose({
+    **params, "_ctx": ctx, "prompt": "export report workflow",
+    "messages": [{"role": "user", "content": "export report workflow"}],
+    "include_feedback_ids": True,
+})
+retrieval_id = composed.get("retrieval_id")
+items = composed.get("items") or []
+item_id = items[0].get("item_id") if items else None
+if retrieval_id and item_id:
+    event_id = f"fb-{uuid4().hex}"  # reuse the same event_id + payload only when retrying
+    memory.submit_feedback({
+        "_ctx": ctx,
+        "assessment": {
+            "event_id": event_id, "subject_type": "item", "subject_id": item_id,
+            "retrieval_id": retrieval_id, "item_id": item_id, "verdict": "useful",
+        },
+    })
+```
+
 ---
 
 ## 4. `MemoryWriteAPI`

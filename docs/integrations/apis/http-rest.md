@@ -175,6 +175,7 @@ curl -fsS "$BASE/api/v1/admin/accounts/acct-1/roles" \
 | `prompt` / `query` | string | 二选一 | `""` | 当前用户问题（`query` 为 `prompt` 别名） |
 | `messages` | array | 二选一 | `[]` | 当前对话消息；未传 `prompt`/`query` 时自动提取查询 |
 | `tokenBudget` | integer | 否 | `128000` | 本轮上下文预算 |
+| `runId` / `attemptId` / `includeFeedbackIds` | string / boolean | 否 | 无 / `false` | 可选反馈观测参数（亦支持蛇形命名）；当 SQL 后端开启 `memory_evolution.feedback_observation_enabled: true`（等效环境变量 `OGMEM_FEEDBACK_OBSERVATION_ENABLED=true`，见[配置参考](../../OGMEMORY_ENV.md)）、`includeFeedbackIds: true` 且清单持久化成功时，响应才附加可选字段 `retrieval_id` 与 `items[].item_id`（无命中或落盘失败时回退为不含标识的基础响应） |
 
 请求示例：
 
@@ -202,12 +203,13 @@ curl -fsS "$BASE/api/v1/admin/accounts/acct-1/roles" \
 
 | 字段 | 类型 | 必填 | 默认值 | 说明 |
 | --- | --- | --- | --- | --- |
-| `messages` | array | 是 | `[]` | 本轮消息，每项含 `role`（`system`/`user`/`assistant`/`tool`）、`content`、可选 `created_at` 与 `id` |
-| `traceMessages` | array | 否 | 无 | 可选的结构化工具调用/执行轨迹消息（如 Deep Agents 中间件上报） |
+| `messages` | array | 普通写入：是；仅重试 Trace：否 | `[]` | 本轮消息，每项含 `role`（`system`/`user`/`assistant`/`tool`）、`content`、可选 `created_at` 与 `id`；仅重试 Trace 模式可省略 |
+| `traceMessages` | array | 普通写入：否；仅重试 Trace：是（非空） | 无 | 结构化工具调用/执行轨迹消息（如 Deep Agents 中间件上报）；仅重试 Trace 模式须原样重发原批次 |
 | `prePromptMessageCount` | integer | 否 | `0` | 跳过前置系统/记忆消息数量 |
 | `forceExtract` | boolean | 否 | `false` | 设为 `true` 仅跳过 `after_turn_threshold` 抽取阈值，不控制是否等待 |
 | `clientRequestId`（或 `client_request_id`） | string | 否 | 无 | 每个新请求提供唯一的非空 ID（最多 128 个字符），用于幂等重试和查询回执 |
 | `wait` | boolean | 否 | 未指定 | 触发抽取时是否等待结果，见下方写入方式 |
+| `trace_request_id` / `traceRequestId` | string | 否 | 无 | 启用仅重试 Trace 模式：传入 `trace_error.trace_request_id`，并原样重发四元组身份与 `traceMessages`，不重复执行记忆写回 |
 
 #### 选择同步或异步写入
 
@@ -264,6 +266,14 @@ GET /api/v1/sessions/demo-114/write-requests/demo-114-turn-1?agentId=agent-1
 - **受理情况不明时，先用原请求 ID 查询回执。** 客户端超时、没有可用响应或收到 `409 WRITE_REQUEST_IN_PROGRESS`、`504 WRITE_DEADLINE_EXCEEDED` 时均适用。即使 POST 返回 `accepted=false` 和 `retry_same_request`，原请求仍可能在处理。若回执为 `UNKNOWN`，在限定时间内复查，仍不明确则人工核对，期间不自动重投。
 - 对结构化错误（如 `409 SESSION_WRITE_BUSY`、`503 MIGRATION_MAINTENANCE`），检查 `error_detail.code`、`accepted` 和 `retry_action`。仅在确认原请求未受理且服务端指示 `retry_same_request` 时重试。遵守 `Retry-After`，按指数退避并限制重试次数，保持身份、会话、请求 ID、消息和操作参数不变。
 
+#### Trace 捕获与单独重试
+
+若附带 `traceMessages` 且写入已受理，响应保留原写入回执与 HTTP 状态并附加 `trace_captured`/`trace_status`：捕获成功为 `CAPTURED`；可重试失败为 `PENDING` 并附 `trace_error`（含 `retryable: true`、`retry_action: "retry_trace"`、`trace_batch_id`、`trace_request_id` 与可选 `stop_event_index`）；不可重试失败为 `FAILED`（`trace_error.retryable: false`）。
+
+仅重试 Trace 模式按错误类型返回两类响应：
+- 参数校验失败（无效 `trace_request_id`、与 `client_request_id` 不一致或缺少非空 `traceMessages`）：返回 `400` 通用写入错误回执（`ok: false`、`accepted: false`、`error_detail.code: "WRITE_INVALID_ARGUMENT"`，不含 `trace_error`）。
+- Trace 重试业务回执（返回 `ok`、`status`、`request_status`、`retryable`、`trace_captured`、`trace_status`，失败时附 `trace_error`）：重试成功返回 `200`（`status: "trace_captured"`、`request_status: "COMPLETED"`、`trace_status: "CAPTURED"`）；可重试失败返回 `status: "trace_pending"`、`request_status: "FAILED"`、`retryable: true`、`trace_status: "PENDING"`（瞬态故障返回 `503`，配额限流保留策略状态码 `429`）；不可重试失败返回 `status: "trace_failed"`、`request_status: "FAILED"`、`retryable: false`、`trace_status: "FAILED"`（批次不匹配 `trace_retry_batch_mismatch` 或无效边界 `invalid_trace_boundary` 返回 `400`，配额拒绝保留策略状态码如 `402`，其他永久失败返回 `500`）。
+
 ### 3.5 `POST /api/v1/ingest` 与 `/api/v1/ingest_batch`
 
 请求体包含四元组身份及 `messages`，返回 `{"ingested": true, "count": 2}`。之后仍需调用 `after_turn` 或 `compact` 完成抽取（`after_turn` 会对相同消息去重）。
@@ -282,16 +292,48 @@ GET /api/v1/sessions/demo-114/write-requests/demo-114-turn-1?agentId=agent-1
 
 ---
 
-## 4. 直接记忆 CRUD 与写入回执
+## 4. 直接记忆 CRUD、写入回执与反馈
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | `POST` | `/api/v1/memories/query` | 语义检索原生 `ogmemory://` 记忆（参数：`query`、`types`、`top_k`[默认 5]、`score_threshold`、`use_scene`/`useScene`、`sessionId`/`session_id`） |
 | `POST` | `/api/v1/memories/read` | 读取单条或集合 `ogmemory://` URI（参数：`uri`、`level`[`all`/`abstract`/`overview`/`content`]、`max_chars`[默认 12000]、`unit_key`、`owner_scope`、`owner_agent_id`） |
-| `POST` | `/api/v1/memories/write` | 提交原始 `text` 进入原生抽取流水线（须服务端开启 `mcp_write_tools_enabled`；支持 `client_request_id`、`force_extract`、`wait`） |
-| `POST` | `/api/v1/memories/delete` | 软归档单条 `ogmemory://` 记忆 URI（须服务端开启 `mcp_delete_tools_enabled`；支持 `reason`、`client_request_id`） |
+| `POST` | `/api/v1/memories/write` | 提交原始 `text` 进入原生抽取流水线（须服务端开启 `mcp_write_tools_enabled`；支持 `client_request_id`/`clientRequestId`、`trace_request_id`/`traceRequestId`、`force_extract`、`wait`） |
+| `POST` | `/api/v1/memories/delete` | 软归档单条 `ogmemory://` 记忆 URI（须服务端开启 `mcp_delete_tools_enabled`；支持 `reason`、`client_request_id`/`clientRequestId`） |
+| `POST` | `/api/v1/feedback` | 提交用户反馈评估（`assessment`）或受控宿主注入回执（`receipt`）；需 SQL 存储且开启 `memory_evolution.feedback_observation_enabled: true`（`OGMEM_FEEDBACK_OBSERVATION_ENABLED=true`） |
 | `GET` | `/api/v1/sessions/<session_id>/write-requests` | 查询当前会话的写入回执列表 |
 | `GET` | `/api/v1/sessions/<session_id>/write-requests/<path:client_request_id>` | 查询指定 `client_request_id` 的源提交、语义抽取与投影落盘状态 |
+
+### 4.1 `POST /api/v1/feedback`
+
+与生命周期接口共用同一鉴权规则（开启角色控制时通过 `X-API-Key` / `Authorization: Bearer`、`X-Account-ID`、`X-User-ID`、`X-Agent-ID` 绑定身份）。请求体传入身份字段与 `assessment`（或 `receipt` + 可选 `body`）：
+
+- **用户评估（`assessment`）**：支持 `subject_type`（`task`/`step`/`item`）、`event_id`、`subject_id`、`verdict`（`item`：`useful`/`irrelevant`/`incorrect`/`missing`/`retracted`；`task`/`step`：`success`/`failure`/`unknown`/`retracted`），以及 `run_id`、`phase`（`task` 必填 `first`/`final`）、`retrieval_id`、`item_id`、`reason`、`source_ref`、`observed_at`、`supersedes_id`。服务端强制标注 `source_tier="user"`，成功返回 `200 {"ok": true, "assessment_id": "..."}`。
+- **受控宿主限制**：`receipt` 仅接受同一进程内经 `MemoryService.feedback_run(...)` / `server.feedback.controlled_run(...)` 绑定的受控宿主调用；外部 HTTP 客户端提交 `receipt` 统一返回 `403`。其他错误语义：`400` 参数不合法或未启用 SQL 反馈、`403` 越权或引用未返回命中项、`503 {"error": "feedback_unavailable", "retryable": true}` 后端暂不可用。
+- **可选标识处理**：`POST /api/v1/compose` 中的 `retrieval_id` 与 `items[].item_id` 均为可选返回字段（仅在开启观测、清单落盘成功且存在可评价条目时出现）；缺失标识或 `items` 为空属于正常的 fail-open 回退，客户端跳过反馈提交即可。
+- **幂等键约束**：每条新评价须生成独立的 `event_id`；仅重试同一笔提交时保留原 `event_id` 与载荷，使用同一 `event_id` 提交不同载荷会返回 `400` 冲突错误。
+
+```python
+from uuid import uuid4
+
+# 复用第 10 节的 post() 辅助函数（自动携带鉴权头与 sessionId）
+composed = post("/api/v1/compose", {
+    "prompt": "导出报表步骤",
+    "messages": [{"role": "user", "content": "导出报表步骤"}],
+    "includeFeedbackIds": True,
+})
+retrieval_id = composed.get("retrieval_id")
+items = composed.get("items") or []
+item_id = items[0].get("item_id") if items else None
+if retrieval_id and item_id:
+    event_id = f"fb-{uuid4().hex}"  # 仅在重试同一笔提交时复用原 event_id 与载荷
+    post("/api/v1/feedback", {
+        "assessment": {
+            "event_id": event_id, "subject_type": "item", "subject_id": item_id,
+            "retrieval_id": retrieval_id, "item_id": item_id, "verdict": "useful",
+        }
+    })
+```
 
 > **关键契约说明**：
 > - **`deterministic` 抽取引擎的 `message_evidence`**：当服务端配置 `memory.extraction.engine: deterministic` 时，未指定 `types` 的 `POST /api/v1/memories/query` 响应可在 `message_evidence` 中返回命中原文、已核验事实及消息分组，常规记忆仍从 `hits` 返回（与 MCP `ogm_query_memory` 保持同一契约）。

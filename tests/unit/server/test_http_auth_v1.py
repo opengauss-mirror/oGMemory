@@ -11,15 +11,11 @@ from core.errors import NodeNotFoundError
 from core.models import ContextNode, RetrievedBlock, SearchMemoryResult
 from fs.sql_adapter.sql_context_fs import SQLContextFS
 from providers.unified_config import OgMemConfig
-from server.api_keys import APIKeyManager
-from server.audit import AuditService
-from server.auth import AuthService
-from server.control_plane_store import ControlPlaneStore
 from server.mcp_resources import render_collection_resource, render_item_resource
 from server.mcp_tools import list_memories
 from server.mcp_security import UNTRUSTED_DATA_NOTICE  # noqa: E402
 from server.memory_service import MemoryService
-from server.tenant_admin import TenantAdminService
+from tests.auth_scenario import authenticated_service
 
 _HAS_FLASK = importlib.util.find_spec("flask") is not None
 pytestmark = pytest.mark.skipif(not _HAS_FLASK, reason="flask is not installed")
@@ -31,21 +27,7 @@ else:
 
 
 def _make_service(tmp_path):
-    cfg = OgMemConfig(
-        role_control_enabled=True,
-        root_api_key="root-key",
-        account_id="acct-default",
-        user_id="user-default",
-        agent_id="agent-default",
-    )
-    service = MemoryService(config=cfg)
-    service._control_store = ControlPlaneStore(mount_prefix="", local_root=str(tmp_path))
-    service._key_manager = APIKeyManager(service._control_store)
-    service._audit = AuditService(service._control_store)
-    service._tenant_admin = TenantAdminService(service._key_manager, service._control_store, service._audit)
-    service._auth = AuthService(cfg, service._key_manager)
-    service.get_key_manager().create_account("acct-1", "alice")
-    member_key = service.get_key_manager().register_user("acct-1", "bob", "user")
+    service, member_key = authenticated_service(tmp_path, "acct-1")
     service.compose = lambda params: {
         "ok": True,
         "account": params["_ctx"].account_id,

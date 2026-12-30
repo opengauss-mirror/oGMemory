@@ -377,6 +377,8 @@ def _is_repeatable_mysql_ddl_error(stmt: str, exc: BaseException) -> bool:
     args = getattr(exc, "args", ())
     if not args or type(args[0]) is not int:
         return False
+    if args[0] == 1061:  # Duplicate key name on repeated schema initialization.
+        return _mysql_create_object_kind(_tokenize_mysql_ddl(stmt)) in {"INDEX", "UNIQUE"}
     if args[0] == _MYSQL_TRIGGER_ALREADY_EXISTS_ERRNO:
         return _mysql_create_object_kind(_tokenize_mysql_ddl(stmt)) == "TRIGGER"
     if args[0] != _MYSQL_COLUMN_ALREADY_EXISTS_ERRNO:
@@ -404,7 +406,7 @@ def _is_repeatable_mysql_ddl_error(stmt: str, exc: BaseException) -> bool:
 def apply_mysql_schema(cur, sql: str | None = None) -> int:
     """Execute MySQL schema DDL statement-by-statement.
 
-    Reapplying a trigger or a single-column addition tolerates the respective
+    Reapplying a feedback index, trigger or single-column addition tolerates the
     already-exists error so initialization can resume after interrupted DDL.
     """
     stmts = split_mysql_schema_statements(sql)

@@ -8,7 +8,7 @@ import logging
 import re
 import threading
 from collections import OrderedDict
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any, Protocol
 from urllib.parse import quote, unquote
 
@@ -17,6 +17,7 @@ from billing.models import MeterKey, QuotaExceededError
 from core.errors import NodeNotFoundError
 from core.resource_identity import ResourceIdentityError, normalize_posix_relative_path
 from core.validation import validate_identity_segment
+from core.write_contract import CLIENT_REQUEST_ID_MAX_LENGTH, normalize_client_request_id
 from server.mcp_resources import (
     MEMORY_TYPES,
     case_owner_fields,
@@ -40,9 +41,25 @@ from server.mcp_security import (
     raise_not_found_or_not_visible,
     with_untrusted_data_notice,
 )
-from server.mcp_trace import capture_write_trace
+from server.mcp_trace import (
+    TraceCaptureResult,
+    TraceRetryTarget,
+    capture_write_trace_result,
+    max_trace_retry_id,
+    parse_trace_retry_request,
+    trace_capture_fields,
+    trace_retry_outcome_fields,
+)
 from server.memory_search_gateway import query_memory as query_memory
-from server.payload_limits import bounded_grounding, configured_max_response_chars, validate_request_size
+from server.payload_limits import (
+    READ_TEXT_FIELDS,
+    apply_feedback_id_budget,
+    bounded_grounding,
+    configured_max_response_chars,
+    payload_text_chars,
+    validate_request_size,
+)
+from server.recall_observation import RecallObservation
 from service.evidence_lifecycle import ensure_sources_active
 from skills.artifact import canonical_skill_uri
 
@@ -122,7 +139,7 @@ _FORBIDDEN_WRITE_FIELDS = {
     "node_reconciliation_role",
 }
 _WRITE_ARGUMENT_FIELDS = {
-    "session_id", "text", "messages", "agent_id", "client_request_id", "force_extract", "wait",
+    "session_id", "text", "messages", "agent_id", "client_request_id", "trace_request_id", "force_extract", "wait",
 }
 _REVIEWED_SKILL_NOTICE = (
     "This is a published Agent Skill from the oGMemory skill catalog. "
@@ -1291,6 +1308,11 @@ def read_memory(
     transport_headers: dict[str, Any] | None = None,
     allow_stdio_env_auth: bool = True,
     resolved_identity: Any | None = None,
+    run_id: str | None = None,
+    attempt_id: str | None = None,
+    include_feedback_ids: bool = False,
+    source_retrieval_id: str | None = None,
+    source_item_id: str | None = None,
     request_context: Any | None = None,
 ) -> dict[str, Any]:
     if level not in {"abstract", "overview", "content", "all"}:
@@ -1359,9 +1381,13 @@ def read_memory(
             raise_not_found_or_not_visible(exc)
             raise
 
+    feedback_params = dict(run_id=run_id, attempt_id=attempt_id,
+                           include_feedback_ids=include_feedback_ids,
+                           source_retrieval_id=source_retrieval_id, source_item_id=source_item_id)
     validate_request_size(
         service,
         {
+            **{k: v for k, v in feedback_params.items() if v},
             "uri": uri,
             "level": level,
             "unit_key": unit_key,
@@ -1372,7 +1398,8 @@ def read_memory(
             "agent_id": agent_id,
         },
     )
-    max_chars = min(max_chars, configured_max_response_chars(service))
+    response_limit = configured_max_response_chars(service)
+    text_budget = min(max_chars, response_limit)
 
     arguments = {"session_id": session_id, "agent_id": agent_id}
     ctx = request_context or build_mcp_context(
@@ -1390,13 +1417,15 @@ def read_memory(
         raise ValueError("unit_key requires a memory item URI")
 
     if parsed.kind in {"status", "types"}:
-        return _truncate_payload(render_resource(service, uri, ctx), max_chars)
+        return _truncate_payload(render_resource(service, uri, ctx), text_budget)
     check_retrieval_quota(service, ctx)
 
     if parsed.kind != "item":
         payload = render_resource(service, uri, ctx)
-        return record_retrieval_usage(service, ctx, _truncate_payload(payload, max_chars))
+        return record_retrieval_usage(service, ctx, _truncate_payload(payload, text_budget))
 
+    observation = (RecallObservation.start(service, ctx, "mcp_read", uri, feedback_params)
+                   if unit_key is not None else None)
     try:
         if parsed.memory_type == "skill" and parsed.memory_id:
             source = parsed.skill_source or "generated"
@@ -1414,7 +1443,7 @@ def read_memory(
                 payload["overview"] = node.overview
             if level in {"content", "all"}:
                 payload["content"] = node.content
-            return record_retrieval_usage(service, ctx, _truncate_payload(payload, max_chars), type="skill")
+            return record_retrieval_usage(service, ctx, _truncate_payload(payload, text_budget), type="skill")
 
         context_fs = service._get_context_fs()
         last_exc: Exception | None = None
@@ -1455,8 +1484,25 @@ def read_memory(
             payload["content"] = node.content
         if unit_key is not None or node.metadata.get("grounding"):
             payload["grounding"] = node.metadata["grounding"]
-        return record_retrieval_usage(service, ctx, _truncate_payload(payload, max_chars), type=canonical_parsed.memory_type, level=level)
+        base_payload = _truncate_payload(payload, text_budget)
+        candidate_payload, emit_feedback_ids, _, _ = apply_feedback_id_budget(
+            payload, base_payload, response_limit,
+            with_placeholder_ids=(
+                observation.with_placeholder_feedback_ids
+                if observation and observation.include_feedback_ids()
+                else None
+            ),
+            shrink=_shrink_read_for_feedback_ids,
+        )
+        record_retrieval_usage(service, ctx, base_payload,
+                               type=canonical_parsed.memory_type, level=level)
+        if observation and observation.save(candidate_payload, node=node, budget=text_budget, emit_ids=emit_feedback_ids) is not None:
+            return candidate_payload
+        return base_payload
     except Exception as exc:
+        if observation:
+            observation.failure(exc)
+            observation.save(None)
         raise_not_found_or_not_visible(exc)
         raise
 
@@ -1479,6 +1525,7 @@ def delete_memory(
         raise ValueError("delete_memory requires a single ogmemory://memories/{type}/{id} URI")
     if parsed.memory_type == "skill":
         raise ValueError("generated skills cannot be deleted through ogm_delete_memory")
+    client_request_id = normalize_client_request_id(client_request_id, max_length=CLIENT_REQUEST_ID_MAX_LENGTH) or None
     validate_request_size(
         service,
         {
@@ -1571,12 +1618,23 @@ def _read_memory_node(uri, ctx, context_fs, memory_type, level, unit_key):
     return None, last_exc
 
 
+def _shrink_read_for_feedback_ids(
+    payload: dict[str, Any],
+    response: dict[str, Any],
+    response_limit: int,
+    total_chars_for: Callable[[Mapping[str, Any]], int],
+) -> tuple[dict[str, Any] | None, set[int] | None]:
+    used = payload_text_chars(response, READ_TEXT_FIELDS)
+    overflow = total_chars_for(response) - response_limit
+    return (_truncate_payload(payload, used - overflow), None) if used > overflow else (None, None)
+
+
 def _truncate_payload(payload: dict[str, Any], max_chars: int) -> dict[str, Any]:
     remaining = max_chars
     truncated = bool(payload.get("truncated", False))
     result: dict[str, Any] = {}
     for key, value in payload.items():
-        if isinstance(value, str) and key in {"abstract", "overview", "content"}:
+        if isinstance(value, str) and key in READ_TEXT_FIELDS:
             if len(value) > remaining:
                 result[key] = value[: max(0, remaining)]
                 truncated = True
@@ -2076,6 +2134,69 @@ def _code_search_budget_for_response(
     return effective
 
 
+def _prepare_write_memory(
+    service: Any, *, text: str | None = None, messages: list[dict[str, Any]] | None = None,
+    session_id: str | None = None, agent_id: str | None = None, client_request_id: str | None = None,
+    trace_request_id: Any = None, force_extract: bool = False, wait: bool = False,
+    transport_headers: dict[str, Any] | None = None, allow_stdio_env_auth: bool = True,
+    resolved_identity: Any | None = None, request_context: Any | None = None,
+):
+    if session_id is None or not session_id.strip():
+        raise ValueError("session_id is required for write_memory")
+    client_request_id = normalize_client_request_id(client_request_id, max_length=CLIENT_REQUEST_ID_MAX_LENGTH) or None
+    retry_target = (
+        parse_trace_retry_request(trace_request_id, client_request_id=client_request_id)
+        if trace_request_id is not None else None
+    )
+    normalized_messages = _normalize_write_messages(text=text, messages=messages)
+    reserved_trace_id = retry_target.token if retry_target is not None else max_trace_retry_id(client_request_id)
+    for candidate_messages in (messages or normalized_messages, normalized_messages):
+        validate_request_size(service, {
+            "messages": candidate_messages, "session_id": session_id, "agent_id": agent_id,
+            "client_request_id": client_request_id, "trace_request_id": reserved_trace_id,
+            "force_extract": force_extract, "wait": wait,
+        })
+    ctx = request_context or build_mcp_context(
+        service, {"session_id": session_id, "agent_id": agent_id},
+        transport_headers=transport_headers, allow_stdio_env_auth=allow_stdio_env_auth,
+        resolved_identity=resolved_identity,
+    )
+    base_response = {
+        "session_id": session_id, "agent_id": agent_id or ctx.agent_id,
+        "client_request_id": client_request_id, "submitted_messages": len(normalized_messages),
+    }
+    return ctx, client_request_id, retry_target, normalized_messages, base_response
+
+
+def _run_write_trace_retry(
+    service: Any, ctx: Any, trace_messages: list[dict[str, Any]], *,
+    session_id: str, agent_id: str | None, retry_target: TraceRetryTarget, base_response: dict[str, Any],
+) -> tuple[dict[str, Any], TraceCaptureResult]:
+    outcome = capture_write_trace_result(service, ctx, trace_messages, session_id=session_id, target=retry_target)
+    _record_mcp_write_audit(
+        service, ctx, session_id=session_id, agent_id=agent_id, client_request_id=retry_target.request_id,
+        result="success" if outcome.captured else "failed",
+        details={"status": "trace_retry", "trace_captured": outcome.captured, "error_code": outcome.error_code},
+    )
+    return {**trace_retry_outcome_fields(outcome), **base_response, "accepted_messages": 0, "stats": {}}, outcome
+
+
+def retry_write_memory_trace(service: Any, *, trace_request_id: Any, **kwargs: Any) -> tuple[dict[str, Any], TraceCaptureResult]:
+    """Validate and execute a trace-only retry for write_memory, returning payload and raw TraceCaptureResult."""
+    if trace_request_id is None:
+        raise ValueError("Invalid trace_request_id")
+    ctx, _, retry_target, normalized_messages, base_response = _prepare_write_memory(
+        service, trace_request_id=trace_request_id, **kwargs,
+    )
+    if retry_target is None:
+        raise ValueError("Invalid trace_request_id")
+    return _run_write_trace_retry(
+        service, ctx, kwargs.get("messages") or normalized_messages,
+        session_id=kwargs["session_id"], agent_id=kwargs.get("agent_id"),
+        retry_target=retry_target, base_response=base_response,
+    )
+
+
 def write_memory(
     service: Any,
     *,
@@ -2084,6 +2205,7 @@ def write_memory(
     session_id: str | None = None,
     agent_id: str | None = None,
     client_request_id: str | None = None,
+    trace_request_id: str | None = None,
     force_extract: bool = False,
     wait: bool = False,
     transport_headers: dict[str, Any] | None = None,
@@ -2091,30 +2213,15 @@ def write_memory(
     resolved_identity: Any | None = None,
     request_context: Any | None = None,
 ) -> dict[str, Any]:
-    if session_id is None or not session_id.strip():
-        raise ValueError("session_id is required for write_memory")
-    normalized_messages = _normalize_write_messages(text=text, messages=messages)
-    validate_request_size(service, {"messages": messages or normalized_messages})
-    validate_request_size(
-        service,
-        {
-            "messages": normalized_messages,
-            "session_id": session_id,
-            "agent_id": agent_id,
-            "client_request_id": client_request_id,
-            "force_extract": force_extract,
-            "wait": wait,
-        },
+    write_kwargs: dict[str, Any] = dict(
+        text=text, messages=messages, session_id=session_id, agent_id=agent_id,
+        client_request_id=client_request_id, force_extract=force_extract, wait=wait,
+        transport_headers=transport_headers, allow_stdio_env_auth=allow_stdio_env_auth,
+        resolved_identity=resolved_identity, request_context=request_context,
     )
-
-    arguments = {"session_id": session_id, "agent_id": agent_id}
-    ctx = request_context or build_mcp_context(
-        service,
-        arguments,
-        transport_headers=transport_headers,
-        allow_stdio_env_auth=allow_stdio_env_auth,
-        resolved_identity=resolved_identity,
-    )
+    if trace_request_id is not None:
+        return retry_write_memory_trace(service, trace_request_id=trace_request_id, **write_kwargs)[0]
+    ctx, client_request_id, _, normalized_messages, base_response = _prepare_write_memory(service, **write_kwargs)
     params: dict[str, Any] = {
         "sessionId": session_id,
         "messages": normalized_messages,
@@ -2177,23 +2284,24 @@ def write_memory(
     )
 
     accepted_messages = len(normalized_messages) if accepted else 0
+    trace_fields: dict[str, Any] = {}
     if accepted:
-        capture_write_trace(
+        trace_id = client_request_id or str(result.get("request_id") or "").strip() or None
+        outcome = capture_write_trace_result(
             service, ctx, messages or normalized_messages,
-            session_id=session_id, client_request_id=client_request_id,
+            session_id=session_id, client_request_id=trace_id,
         )
+        trace_fields = trace_capture_fields(outcome)
     result = public_write_result(result)
     return {
         "ok": result.get("ok", accepted),
         "status": result.get("status", "accepted"),
         "retryable": bool(result.get("retryable", False)),
-        "session_id": session_id,
-        "agent_id": agent_id or ctx.agent_id,
-        "client_request_id": client_request_id,
-        "submitted_messages": len(normalized_messages),
+        **base_response,
         "accepted_messages": accepted_messages,
         "stats": _public_write_stats(result),
         **{key: result[key] for key in PUBLIC_FIELDS if key in result},
+        **trace_fields,
     }
 
 

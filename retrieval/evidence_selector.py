@@ -9,6 +9,7 @@ from enum import Enum
 from functools import partial
 from typing import Any
 
+from core.models import RetrievedBlock
 from retrieval.error_policy import FATAL_READ_ERRORS, FATAL_RETRIEVAL_ERRORS
 from retrieval.identity import canonical_uri, memory_identity, memory_unit_key
 
@@ -16,6 +17,18 @@ from retrieval.identity import canonical_uri, memory_identity, memory_unit_key
 def has_evidence_field_value(block) -> bool:
     """Return True when any evidence field is present, intentionally treating '' as provided."""
     return any(getattr(block, field, None) is not None for field in ("abstract", "overview", "content_excerpt"))
+
+
+@dataclass(frozen=True, kw_only=True)
+class RenderedFragment:
+    source: RetrievedBlock
+    body: str
+    rendered: str
+    ranges: list[list[int]]
+    budget_chars: int
+    overview: bool
+    byte_truncated: bool = False
+    output_truncated: bool = False
 
 
 @dataclass(frozen=True)
@@ -41,7 +54,7 @@ def _clip(text: str, limit: int) -> str:
     return text.encode("utf-8")[:max(0, limit)].decode("utf-8", errors="ignore")
 
 
-def hydrate_evidence(items, read_memory, ctx, limits=LIMITS, *, read_many=None):
+def hydrate_evidence(items, read_memory, ctx, limits=LIMITS, *, read_many=None, observe=False):
     """Read canonical candidates with caller ACL before selecting passages."""
     hydrated, diagnostics, seen = [], [], set()
     total_bytes = 0
@@ -104,7 +117,10 @@ def hydrate_evidence(items, read_memory, ctx, limits=LIMITS, *, read_many=None):
         # compose performs another canonical read after search. A graph score
         # must never be attached to new content or a changed source/path here.
         from retrieval.edge_retrieval_contract import graph_snapshot_matches
-        if not graph_snapshot_matches(block, item.get("metadata") or {}, ctx, read_memory):
+        if not graph_snapshot_matches(block, item.get("metadata") or {}, ctx, read_memory,
+                                      diagnostics=entry if observe else None):
+            if entry.pop("access_denied", 0):
+                entry["error_kind"] = "AccessDeniedError"
             entry["reason"] = "graph_snapshot_changed"
             continue
         hydrated_item = {**item, "uri": uri}
@@ -131,13 +147,15 @@ def hydrate_evidence(items, read_memory, ctx, limits=LIMITS, *, read_many=None):
         entry.update(content_chars=len(content), content_bytes=length)
         if length > limits.max_node_bytes:
             hydrated_item["content"] = ""
-            entry["reason"] = "node_byte_limit"
+            entry["reason"] = entry["byte_limit_reason"] = "node_byte_limit"
         elif total_bytes + length > limits.max_total_bytes:
             hydrated_item["content"] = ""
-            entry["reason"] = "total_byte_limit"
+            entry["reason"] = entry["byte_limit_reason"] = "total_byte_limit"
         else:
             total_bytes += length
             entry["reason"] = "ready" if content else "summary_only"
+        if observe:
+            hydrated_item["_feedback_source"] = block
         hydrated_item["_evidence_diagnostic"] = entry
         hydrated.append(hydrated_item)
     return hydrated, {
@@ -272,6 +290,11 @@ class EvidenceEntry:
     text: str | None = None
 
 
+_TRUNCATED_DELIVERY_STATUSES = frozenset({
+    DeliveryStatus.SELECTED_PASSAGES, DeliveryStatus.HEADING_ONLY_BUDGET, DeliveryStatus.OUTPUT_BUDGET,
+})
+
+
 @dataclass(frozen=True)
 class _DeliveryDiagnostic:
     native_ranking: str | None = None
@@ -281,16 +304,19 @@ class _DeliveryDiagnostic:
     delivery_reason: str | None = None
     source_field: str | None = None
     reason: str | None = None
+    output_truncated: bool | None = None
 
     @classmethod
     def for_delivery(cls, delivery_status: DeliveryStatus, *, native_ranking: str = "unscored",
                      selected_ranges: list[list[int]] | None = None, delivered_bytes: int = 0,
-                     reason: str | None = None) -> _DeliveryDiagnostic:
+                     reason: str | None = None, output_truncated: bool | None = None) -> _DeliveryDiagnostic:
         if reason is None and delivery_status is DeliveryStatus.OUTPUT_BUDGET:
             reason = delivery_status.reason
+        if output_truncated is None and delivery_status is not DeliveryStatus.CANDIDATE_LIMIT:
+            output_truncated = delivery_status in _TRUNCATED_DELIVERY_STATUSES
         ranges = [] if selected_ranges is None else selected_ranges
         return cls(native_ranking, ranges, sum(end - start for start, end in ranges),
-                   delivered_bytes, delivery_status.reason, reason=reason)
+                   delivered_bytes, delivery_status.reason, reason=reason, output_truncated=output_truncated)
 
 
 def _reset_delivery_diagnostic(item, index: int) -> None:
@@ -320,11 +346,12 @@ def record_delivery(item, index, status, text=None, *, preserve_read_reason=True
     return EvidenceEntry(index, status, text)
 
 
-def select_evidence(items, query, max_chars, *, embedder_factory=None, limits=LIMITS, allowed_ranges=None):
+def select_evidence(items, query, max_chars, *, embedder_factory=None, limits=LIMITS,
+                    allowed_ranges=None, fragments=None, replay=None):
     """Select complete source spans within Compose's character budget."""
     entries, stats = select_evidence_entries(
-        enumerate(items), query, max_chars, embedder_factory=embedder_factory, limits=limits, preserve_read_reason=False,
-        allowed_ranges=allowed_ranges,
+        enumerate(items), query, max_chars, embedder_factory=embedder_factory, limits=limits,
+        preserve_read_reason=False, allowed_ranges=allowed_ranges, fragments=fragments, replay=replay,
     )
     return assemble_evidence(items, entries, max_chars, stats)
 
@@ -347,7 +374,7 @@ def assemble_evidence(items, entries, max_chars, stats):
 
 
 def select_evidence_entries(indexed_items, query, max_chars, *, embedder_factory, limits,
-                             preserve_read_reason: bool = True, allowed_ranges=None):
+                             preserve_read_reason: bool = True, allowed_ranges=None, fragments=None, replay=None):
     indexed_items = list(indexed_items)
     record = partial(record_delivery, preserve_read_reason=preserve_read_reason, reset=False)
     entries, stats = [], {"embedding_text_count": 0, "embedding_input_bytes": 0}
@@ -448,13 +475,14 @@ def select_evidence_entries(indexed_items, query, max_chars, *, embedder_factory
         return candidates, rankings, {(c.input_index, c.passage.start): c.lexical_overlap for c in candidates}
 
     candidates, rankings, scores = ([], {}, {}) if all_fit else sample_lexical(plans)
+    semantic_candidates: list[_ScoredPassage] = []
     if candidates and query and embedder_factory:
         ranked = sorted(candidates, key=lambda candidate: -candidate.lexical_overlap)
         focused = ranked[:limits.max_embedding_blocks // 2]
         rest = [candidate for candidate in candidates if candidate not in focused]
         count = min(len(rest), limits.max_embedding_blocks - len(focused))
         ranked = focused + [rest[index * len(rest) // count] for index in range(count)]
-        semantic_candidates, used_bytes = [], _size(query)
+        used_bytes = _size(query)
         for candidate in ranked:
             text = _clip(candidate.text, limits.max_block_bytes)
             if len(semantic_candidates) >= limits.max_embedding_blocks:
@@ -488,6 +516,17 @@ def select_evidence_entries(indexed_items, query, max_chars, *, embedder_factory
             rankings[candidate.input_index] = path
     else:
         stats["ranking"] = "lexical" if candidates else "full_content"
+    if replay is not None:
+        from core.evidence import digest
+
+        replay["semantic_enabled"] = embedder_factory is not None
+        replay["semantic_inputs"] = [
+            [c.input_index, c.passage.start, c.passage.end, digest(c.text)] for c in semantic_candidates
+        ]
+        replay["passages"] = [
+            [c.input_index, c.passage.start, c.passage.end, c.lexical_overlap, scores[c.input_index, c.passage.start]]
+            for c in candidates
+        ]
     stats["passage_count"] = len(candidates)
     for index, plan in enumerate(plans):
         item, header, content = plan.item, plan.header, plan.content
@@ -498,6 +537,7 @@ def select_evidence_entries(indexed_items, query, max_chars, *, embedder_factory
             entries.append(record(item, plan.input_index, DeliveryStatus.OUTPUT_BUDGET))
             continue
         ranges = []
+        overview_truncated = False
         chosen = restricted.get(id(item))
         if chosen and len(chosen[0]) <= body_budget:
             body, ranges = chosen[0], [list(pair) for pair in chosen[1]]
@@ -527,7 +567,9 @@ def select_evidence_entries(indexed_items, query, max_chars, *, embedder_factory
             body = EVIDENCE_BREAK.join(text for _, _, text in accepted)
             ranges = [[start, end] for start, end, _ in accepted]
         else:
-            body = (item.get("overview") or "")[:body_budget]
+            overview = item.get("overview") or ""
+            body = overview[:body_budget]
+            overview_truncated = len(body) < len(overview)
         rendered = header + (HEADER_BREAK + body if body else "")
         remaining -= len(rendered) + separator_chars
         content_status = None
@@ -547,5 +589,15 @@ def select_evidence_entries(indexed_items, query, max_chars, *, embedder_factory
         entries.append(record(
             item, plan.input_index, delivery_status, rendered, native_ranking=rankings.get(plan.input_index, "unscored"),
             selected_ranges=ranges, delivered_bytes=_size(body), reason=content_status.reason if content_status else None,
+            output_truncated=True if overview_truncated else None,
         ))
+        if fragments is not None and "_feedback_source" in item:
+            entry = item.get("_evidence_diagnostic", {})
+            fragments.append(RenderedFragment(
+                source=item["_feedback_source"], body=body, rendered=rendered,
+                ranges=list(ranges), budget_chars=allowance,
+                overview=entry.get("source_field") == "overview",
+                byte_truncated=bool(entry.get("byte_limit_reason")),
+                output_truncated=overview_truncated or delivery_status in _TRUNCATED_DELIVERY_STATUSES,
+            ))
     return entries, stats

@@ -9,8 +9,7 @@ from core.models import OutboxEvent, RelationNeighbor, SeedHit
 from index.outbox_worker import OutboxWorker
 from retrieval.graph_retriever import OneHopRetriever
 from service.graph_service import GraphService
-from tests.unit.retrieval.test_graph_supplement import CTX, PROFILE, ROOT
-from tests.unit.retrieval.test_graph_third_review import projection
+from tests.unit.retrieval.graph_scenario import CTX, PROFILE, ROOT, projection
 
 
 class Relations:
