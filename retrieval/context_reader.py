@@ -13,10 +13,10 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime
 from functools import partial
-from typing import Callable
 
 from core.dreaming_access import ACCESS_KEY
 from core.errors import AccessDeniedError, NodeBrokenError, NodeNotFoundError, ValidationError
@@ -369,42 +369,20 @@ class ContextReader:
         if uri.startswith(f"{prefix}resources/"):
             return
 
-        # Owner space isolation: strategy depends on storage backend.
-        #
-        # AGFS mode: strict check — only allow access to the caller's own
-        #   user/agent space via ctx.user_id / ctx.agent_id.
-        #
-        # SQL mode: relaxed check — visible_owner_spaces includes shared
-        #   agents resolved by TenantAdminService, so users can read
-        #   memories belonging to agents they have been granted access to.
-        if self._storage_backend == "sql":
-            vos = ctx.visible_owner_spaces
-            if vos is not None and len(vos) > 0:
-                _owner_match = False
-                for space in vos:
-                    kind, _, oid = space.partition(":")
-                    space_prefix = f"ctx://{ctx.account_id}/{kind}s/{oid}/"
-                    if uri.startswith(space_prefix):
-                        _owner_match = True
-                        break
-                if not _owner_match:
-                    raise AccessDeniedError(uri, ctx.account_id, "owner_space mismatch")
-            else:
-                # Fallback: strict owner_id check consistent with sql_context_fs
-                if uri.startswith(f"ctx://{ctx.account_id}/users/"):
-                    user_prefix = f"ctx://{ctx.account_id}/users/{ctx.user_id}/"
-                    if not uri.startswith(user_prefix):
-                        raise AccessDeniedError(uri, ctx.account_id, "owner_space mismatch")
-                if ctx.agent_id and uri.startswith(f"ctx://{ctx.account_id}/agents/"):
-                    agent_prefix = f"ctx://{ctx.account_id}/agents/{ctx.agent_id}/"
-                    if not uri.startswith(agent_prefix):
-                        raise AccessDeniedError(uri, ctx.account_id, "owner_space mismatch")
-        else:
-            if uri.startswith(f"ctx://{ctx.account_id}/users/"):
-                user_prefix = f"ctx://{ctx.account_id}/users/{ctx.user_id}/"
-                if not uri.startswith(user_prefix):
-                    raise AccessDeniedError(uri, ctx.account_id, "owner_space mismatch")
-            if ctx.agent_id and uri.startswith(f"ctx://{ctx.account_id}/agents/"):
-                agent_prefix = f"ctx://{ctx.account_id}/agents/{ctx.agent_id}/"
-                if not uri.startswith(agent_prefix):
-                    raise AccessDeniedError(uri, ctx.account_id, "owner_space mismatch")
+        # An explicit SQL scope includes authorized shared Agents even when
+        # the request did not select an Agent. It also limits selected Agents.
+        if self._storage_backend == "sql" and ctx.visible_owner_spaces:
+            for space in ctx.visible_owner_spaces:
+                kind, _, owner_id = space.partition(":")
+                if uri.startswith(f"{prefix}{kind}s/{owner_id}/"):
+                    return
+            raise AccessDeniedError(uri, ctx.account_id, "owner_space mismatch")
+
+        # AGFS and unscoped SQL use the current owner. No selected Agent
+        # means only the personal scope is available for ordinary memories.
+        if uri.startswith(f"{prefix}users/"):
+            if not uri.startswith(f"{prefix}users/{ctx.user_id}/"):
+                raise AccessDeniedError(uri, ctx.account_id, "owner_space mismatch")
+        elif uri.startswith(f"{prefix}agents/"):
+            if not ctx.agent_id or not uri.startswith(f"{prefix}agents/{ctx.agent_id}/"):
+                raise AccessDeniedError(uri, ctx.account_id, "owner_space mismatch")
