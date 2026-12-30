@@ -1063,12 +1063,13 @@ class OutboxWorker:
             # Schedule for retry
             backoff = self.calculate_backoff(event.retry_count)
             next_retry_at = datetime.now(UTC) + backoff
+            retry_number = event.retry_count + 1
             outbox_store.increment_retry(event, node_uri, next_retry_at)
             outbox_store.release(event, node_uri)
             stats["failed"] += 1
             logger.info(
                 "Event %s scheduled for retry #%d in %s",
-                event.event_id, event.retry_count + 1, backoff
+                event.event_id, retry_number, backoff
             )
 
     def _build_request_context(self, event: OutboxEvent) -> RequestContext | None:
