@@ -18,7 +18,8 @@ from pyagfs.exceptions import AGFSClientError
 from requests.exceptions import ReadTimeout
 
 from commit.outbox_scope import capture_outbox_events, current_outbox_events
-from commit.outbox_store import OutboxStore
+from commit.outbox_store import OutboxPublishOutcomeUnknownError, OutboxStore
+from core.errors import OperationDeadlineExceededError
 from core.operation_deadline import operation_deadline_at
 from fs.agfs_adapter.client import AGFSUnclassifiedError
 from index.outbox_worker import OutboxWorker
@@ -30,7 +31,7 @@ from tests.unit.commit.test_request_outbox_events import make_runtime, memory_no
 from tests.unit.server.test_extraction_batch_recovery import NoModel
 
 
-def transport_error(status):
+def transport_error(status, message="registration unavailable"):
     """Mirror the SDK wrapping a requests exception in its implicit context."""
     from requests import Response
     from requests.exceptions import RequestException
@@ -42,7 +43,7 @@ def transport_error(status):
         response.status_code = status
         response.raise_for_status()
     except RequestException:
-        raise AGFSClientError("registration unavailable")
+        raise AGFSClientError(message)
 
 
 @pytest.mark.parametrize("fault", ["timeout", 502, 503, 504])
@@ -174,3 +175,72 @@ def test_create_retries_as_one_atomic_publication_after_lexical_failure(fault):
     assert worker.run_once(store, [ctx.account_id])["succeeded"] == 1
     assert worker.run_once(store, [ctx.account_id])["processed"] == 0
     assert store.get_event_status(uri, event_id) == "DONE"
+
+
+@pytest.mark.parametrize("status", [403, 500])
+@pytest.mark.parametrize("probe", [False, True], ids=["publish-readback", "retry-status"])
+@capture_outbox_events
+def test_unconfirmed_event_absence_prevents_merge_retry(status, probe):
+    client, fs, store = make_runtime()
+    ctx = request_context()
+    node = memory_node(ctx)
+    fs.write_node(node, ctx)
+    event = store.build_write_event(node)
+    target = fs._uri_to_agfs_path(node.uri) + ".outbox/" + event.event_id + ".json"
+    reads = []
+
+    def timeout(source, destination):
+        if destination == target:
+            transport_error("timeout")
+
+    def unavailable(path):
+        if path == target:
+            reads.append(path)
+            if len(reads) == (2 if probe else 1):
+                transport_error(status, "resource not found")
+
+    client.before_mv = timeout
+    client.before_read = unavailable
+    store.persist_event = Mock(wraps=store.persist_event)
+    with pytest.raises(AGFSClientError if probe else OutboxPublishOutcomeUnknownError):
+        store.register_memory_merge(event, ctx)
+    store.persist_event.assert_called_once_with(event)
+    assert current_outbox_events() == []
+
+
+@pytest.mark.parametrize("published", [False, True])
+@capture_outbox_events
+def test_merge_retry_respects_remaining_lease_budget_and_status_read_deadline(monkeypatch, published):
+    _, fs, store = make_runtime()
+    ctx = request_context()
+    node = memory_node(ctx)
+    fs.write_node(node, ctx)
+    event = store.build_write_event(node)
+    clock = Mock(return_value=100.0)
+    monkeypatch.setattr("core.operation_deadline.monotonic", clock)
+    store.processing_lock = Mock(wraps=store.processing_lock)
+    persist = store.persist_event
+    status = store.get_event_status
+
+    def interrupted(event):
+        if published:
+            Context().run(persist, event)
+        transport_error("timeout")
+
+    def delayed_status(uri, event_id):
+        result = status(uri, event_id)
+        clock.return_value = 102.0
+        return result
+
+    store.get_event_status = delayed_status
+    store.persist_event = Mock(side_effect=interrupted)
+    with operation_deadline_at(101.0):
+        if published:
+            store.register_memory_merge(event, ctx)
+            assert current_outbox_events() == [(node.uri, event.event_id)]
+        else:
+            with pytest.raises(OperationDeadlineExceededError):
+                store.register_memory_merge(event, ctx)
+            assert current_outbox_events() == []
+    store.processing_lock.assert_called_once_with(node.uri, timeout_seconds=1.0)
+    store.persist_event.assert_called_once_with(event)

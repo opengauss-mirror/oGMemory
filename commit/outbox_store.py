@@ -36,7 +36,8 @@ from core.interfaces import ContextFS
 from core.lexical import lexical_scopes_from_index_records, normalize_creation_time
 from core.logging_config import get_logger
 from core.models import ContextNode, IndexRecord, OutboxEvent, RequestContext
-from core.operation_deadline import operation_deadline_expired
+from core.operation_deadline import check_deadline, operation_deadline_expired, remaining_seconds
+from fs.agfs_adapter.client import is_agfs_path_missing, is_transient_agfs_error
 
 logger = get_logger(__name__)
 _AGENT_PROCESSING_LEASE = ContextVar("agent_processing_lease", default=None)
@@ -381,8 +382,6 @@ class OutboxStore:
 
     def register_memory_merge(self, event: OutboxEvent, ctx: RequestContext) -> None:
         """After an ordinary memory merge, retry only the same event, at most once."""
-        from fs.agfs_adapter.client import is_transient_agfs_error
-
         self._check_agent_lease()
         try:
             self.persist_event(event)
@@ -390,8 +389,8 @@ class OutboxStore:
             if operation_deadline_expired() or not is_transient_agfs_error(exc):
                 raise
             self._check_agent_lease()
-            self.register_once(event, ctx)
-            # register_once may have found an existing event without writing it.
+            self._register_node_event_once(event, retry_budget=remaining_seconds())
+            # A previous attempt may already have published the event.
             record_persisted_event(event.uri, event.event_id)
 
     def build_write_event(self, node: ContextNode) -> OutboxEvent:
@@ -431,11 +430,19 @@ class OutboxStore:
         self._write_event(event, node_uri or event.uri)
         return event
 
+    def _register_node_event_once(self, event: OutboxEvent, *, retry_budget: float | None = None) -> None:
+        timeout = 5 if retry_budget is None else min(5, retry_budget)
+        with self.processing_lock(event.uri, timeout_seconds=timeout):
+            if self.get_event_status(event.uri, event.event_id) is not None:
+                return
+            # Confirming a completed write may outlive the request. Starting a retry may not.
+            if retry_budget is not None:
+                check_deadline()
+            self.persist_event(event)
+
     def register_once(self, event: OutboxEvent, ctx: RequestContext) -> None:
         if event.event_type != EventType.EXTRACT_AGENT_MEMORY.value:
-            with self.processing_lock(event.uri, timeout_seconds=5):
-                if self.get_event_status(event.uri, event.event_id) is None:
-                    self.persist_event(event)
+            self._register_node_event_once(event)
             return
         with self._agent_event_lock(event):
             node_path = self._uri_to_agfs_path(event.uri)
@@ -797,7 +804,7 @@ class OutboxStore:
             try:
                 final_raw = self._client.read(event_path)
             except Exception as inspect_exc:
-                if not self._is_not_found_error(inspect_exc):
+                if not is_agfs_path_missing(inspect_exc):
                     raise OutboxPublishOutcomeUnknownError(
                         "AGFS Outbox publish outcome cannot be proven"
                     ) from inspect_exc
@@ -984,7 +991,7 @@ class OutboxStore:
             try:
                 data = self._load_event_json(self._client.read(path))
             except Exception as exc:
-                if self._is_not_found_error(exc):
+                if is_agfs_path_missing(exc):
                     continue
                 raise
             if data.get("event_id") != event_id or data.get("uri") != node_uri:
