@@ -205,10 +205,64 @@ curl -fsS "$BASE/api/v1/admin/accounts/acct-1/roles" \
 | `messages` | array | 是 | `[]` | 本轮消息，每项含 `role`（`system`/`user`/`assistant`/`tool`）、`content`、可选 `created_at` 与 `id` |
 | `traceMessages` | array | 否 | 无 | 可选的结构化工具调用/执行轨迹消息（如 Deep Agents 中间件上报） |
 | `prePromptMessageCount` | integer | 否 | `0` | 跳过前置系统/记忆消息数量 |
-| `forceExtract` | boolean | 否 | `false` | 忽略 `after_turn_threshold` 阈值立即抽取 |
-| `client_request_id` | string | 否 | 自动生成 | 幂等与写入回执查询关联 ID |
+| `forceExtract` | boolean | 否 | `false` | 设为 `true` 仅跳过 `after_turn_threshold` 抽取阈值，不控制是否等待 |
+| `clientRequestId`（或 `client_request_id`） | string | 否 | 无 | 每个新请求提供唯一的非空 ID（最多 128 个字符），用于幂等重试和查询回执 |
+| `wait` | boolean | 否 | 未指定 | 触发抽取时是否等待结果，见下方写入方式 |
 
-常见返回状态：`accumulating`（已接收但未达阈值，不保证立即检索）、`processing`（后台抽取中，附 `extraction_run_id`）、`completed`（附 `candidates_extracted`、`candidates_filtered`、`writes_completed`、`writes_skipped`、`writes_failed`）。
+#### 选择同步或异步写入
+
+每个新请求使用唯一的 `clientRequestId`，并显式设置 `wait`。
+
+| 写入方式 | 何时返回 | 并发限制 |
+| --- | --- | --- |
+| 同步（`wait=true`） | 本轮触发抽取时，等待抽取和提交完成后返回 | 请限制并发。不同会话共享写入槽位，等待超时可能返回 `409 SESSION_WRITE_BUSY` |
+| 异步队列（`clientRequestId` 去除首尾空白后非空，`wait` 为 JSON 布尔值 `false`） | 受理后返回，触发的抽取由后台队列处理 | 适合高并发提交。后台仍需排队，负载过高时仍可能返回 `409` |
+
+已提供请求 ID 时，省略 `wait` 会在触发抽取后同步等待。要改用队列，只需对新请求显式传 `wait=false`，保留原有抽取策略。
+
+未提供请求 ID 时，`wait=false` 或省略 `wait` 仍可能启动后台线程并返回 `processing`。这条路径不走上述队列，后台抽取和新请求会竞争共享写入槽位，高并发时仍可能返回 `409 SESSION_WRITE_BUSY`。
+
+#### 抽取阈值
+
+同步和异步都默认按 `after_turn_threshold` 判断是否触发抽取。未达阈值时，即使 `wait=true` 也可能只缓冲消息。这类请求若未提供请求 ID，可能没有可查询的追踪 ID。仅在需要本轮跳过阈值时设置 `forceExtract=true`。
+
+#### 异步请求与回执
+
+下例按默认阈值缓冲消息。若要用这一条短消息验证抽取完成，在首次 POST 前加入 `"forceExtract": true`。使用默认阈值时，等后续消息触发抽取后再查完成状态。单纯等待或查询回执不会触发抽取。
+
+```json
+{
+  "sessionId": "demo-114",
+  "agentId": "agent-1",
+  "clientRequestId": "demo-114-turn-1",
+  "messages": [{"role": "user", "content": "我偏好每批上传 100 条记录。"}],
+  "wait": false
+}
+```
+
+`status=accumulating` 表示消息已缓冲，即使已触发后台抽取也可能返回该状态。`processing` 表示处理中，`completed` 可附带 `candidates_extracted`、`candidates_filtered`、`writes_completed`、`writes_skipped` 和 `writes_failed` 等统计。
+
+**确认完成。** HTTP `202` 且 `accepted=true` 只表示已受理。即使看到 `status=duplicate` 或 `retry_action=none`，也不能据此认定抽取完成或换 ID 重投。使用写入时的租户、用户和 Agent 身份查询回执，例如沿用相同的认证和租户、用户请求头，并在查询参数中指定 Agent。
+
+```http
+GET /api/v1/sessions/demo-114/write-requests/demo-114-turn-1?agentId=agent-1
+```
+
+#### 如何判断完成
+
+回执 GET 正常返回 HTTP `200`，请检查响应体中的 `request_status`。
+
+| 回执或操作提示 | 客户端操作 |
+| --- | --- |
+| 已触发抽取，回执仍为 `ACCEPTED`，或 `retry_action=poll` | 在客户端设定的期限内，用原 ID 定期查询。刚入队时可能显示 `source_status=BUFFERED` 和 `retry_action=none`，无需等到出现 `poll` 才开始查询 |
+| `SUCCEEDED` | 请求已成功完成。需要确认可检索时，再单独验证检索结果 |
+| `UNKNOWN` | 即使 `accepted=false` 也无法确认原请求未受理，原请求可能尚未落盘。限时复查，仍不明确则人工核对，不自动重投 |
+| `NEEDS_CONFIRMATION`、`DEGRADED` 或其他状态下的 `retry_action=manual_review` | 停止自动重试，人工核查 |
+
+#### 何时重试写入
+
+- **受理情况不明时，先用原请求 ID 查询回执。** 客户端超时、没有可用响应或收到 `409 WRITE_REQUEST_IN_PROGRESS`、`504 WRITE_DEADLINE_EXCEEDED` 时均适用。即使 POST 返回 `accepted=false` 和 `retry_same_request`，原请求仍可能在处理。若回执为 `UNKNOWN`，在限定时间内复查，仍不明确则人工核对，期间不自动重投。
+- 对结构化错误（如 `409 SESSION_WRITE_BUSY`、`503 MIGRATION_MAINTENANCE`），检查 `error_detail.code`、`accepted` 和 `retry_action`。仅在确认原请求未受理且服务端指示 `retry_same_request` 时重试。遵守 `Retry-After`，按指数退避并限制重试次数，保持身份、会话、请求 ID、消息和操作参数不变。
 
 ### 3.5 `POST /api/v1/ingest` 与 `/api/v1/ingest_batch`
 
@@ -440,8 +494,10 @@ def before_model(user_text: str, messages: list[dict]) -> list[dict]:
         "tokenBudget": 32000,
     })["messages"]
 
-def after_model(user_text: str, assistant_text: str) -> dict:
+def after_model(user_text: str, assistant_text: str, request_id: str) -> dict:
     return post("/api/v1/after_turn", {
+        "clientRequestId": request_id,
+        "wait": False,
         "messages": [
             {"role": "user", "content": user_text},
             {"role": "assistant", "content": assistant_text},
@@ -449,4 +505,6 @@ def after_model(user_text: str, assistant_text: str) -> dict:
     })
 ```
 
-生产客户端应对 `408`、`429`、`5xx` 使用有上限的指数退避；对 `400`、`401`、`403` 不自动重试；`compose`/写入失败时主对话应 fail-open。
+若 `after_model` 抛出 `requests.HTTPError`，可在 `except requests.HTTPError as exc` 中用 `exc.response.json()` 读取错误体。响应缺失或无法解析时，按受理状态未知处理。
+
+对 `after_turn` 按第 3.4 节判断是否重试。其他接口遇到 `408`、`429`、`5xx` 时使用有上限的指数退避。遇到 `400`、`401`、`403` 不自动重试。`compose`/写入失败时主对话应 fail-open。
