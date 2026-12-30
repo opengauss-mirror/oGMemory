@@ -1,5 +1,6 @@
 """The LoCoMo runner must not see gold, stale BM25 scoring state, or cross-batch runs."""
 
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -7,7 +8,9 @@ import pytest
 
 from benchmarks.swebench.prepare import save_json
 from benchmarks.trace_feedback import locomo
-from benchmarks.trace_feedback.records import checked
+from benchmarks.trace_feedback.records import checked, ref
+
+SPEC = locomo.ComparisonSpec(batch="batch", comparison="test", baseline_build="base", candidate_build="head")
 
 
 def _sample():
@@ -31,35 +34,37 @@ def test_scoring_excludes_unknown_evidence_and_keeps_all_queries(tmp_path, monke
     path = tmp_path / "sample.json"
     save_json(path, [_sample()])
     out = tmp_path / "vx"
-    builds = {"baseline": "base", "candidate": "head"}
-    args = (out, "batch", "test")
     current = Mock(return_value="head")
     monkeypatch.setattr(locomo, "build_hash", current)
     with pytest.raises(ValueError, match="build"):
-        locomo.register(path, *args, "baseline", builds)
+        locomo.register(path, out, SPEC, "baseline")
     with pytest.raises(ValueError, match="build"):
-        locomo.register(path, *args, "baseline", dict.fromkeys(builds, "head"))
-    for role in builds:
-        current.return_value = builds[role]
-        locomo.register(path, *args, role, builds)
+        replace(SPEC, baseline_build="head")
+    for role, build in SPEC.builds.items():
+        current.return_value = build
+        locomo.register(path, out, SPEC, role)
     with pytest.raises(ValueError, match="build"):
-        locomo.evaluate(path, *args, "baseline", builds)
-    for role in builds:
-        current.return_value = builds[role]
-        locomo.evaluate(path, *args, role, builds)
+        locomo.evaluate(path, out, SPEC, "baseline")
+    for role, build in SPEC.builds.items():
+        current.return_value = build
+        locomo.evaluate(path, out, SPEC, role)
     with pytest.raises(ValueError, match="build"):
-        locomo.report(*args, {**builds, "baseline": "other"})
+        locomo.report(out, replace(SPEC, baseline_build="other"))
     with pytest.raises(ValueError, match="wrong batch"):
-        locomo.report(out, "other", "test", builds)
+        locomo.report(out, replace(SPEC, batch="other"))
+    with monkeypatch.context() as mp:
+        mp.setattr(locomo, "protocol", lambda: ref("VX-2", "different"))
+        with pytest.raises(ValueError, match="protocol"):
+            locomo.report(out, SPEC)
     current.return_value = "other"
     with pytest.raises(ValueError, match="current build"):
-        locomo.report(*args, builds, verify_current_build=True)
+        locomo.report(out, SPEC, verify_current_build=True)
     current.return_value = "head"
-    summary = locomo.report(*args, builds, verify_current_build=True)["sides"]["baseline"]
+    summary = locomo.report(out, SPEC, verify_current_build=True)["sides"]["baseline"]
     rows = checked(out / "baseline/questions.json")["data"]["rows"]
     save_json(out / "candidate/run.json", checked(out / "baseline/run.json"))
     with pytest.raises(ValueError, match="unbound"):
-        locomo.report(*args, builds)
+        locomo.report(out, SPEC)
     assert len(rows) == 4
     assert [r["retrieved"] for r in rows] == [["D1:1"], ["D1:1"], ["D1:1"], []]
     assert summary["factual"]["scored"] == 2
@@ -69,10 +74,15 @@ def test_scoring_excludes_unknown_evidence_and_keeps_all_queries(tmp_path, monke
     assert summary["factual"]["unscored"] == 1
 
 
-@pytest.mark.parametrize("fault", ["idf", "skip", "error"])
+@pytest.mark.parametrize("fault", ["idf", "skip", "error", "empty"])
 def test_zero_hit_query_requires_successful_read(tmp_path, monkeypatch, fault):
     path = tmp_path / "sample.json"
-    save_json(path, [_sample()])
+    sample = _sample()
+    if fault == "empty":
+        sample["qa"][-1]["question"] = "X?"
+    save_json(path, [sample])
+    index = locomo.Bm25Index()
+    monkeypatch.setattr(locomo, "Bm25Index", lambda: index)
     query = locomo.mcp_tools.query_memory
 
     def tamper(service, **kwargs):
@@ -80,7 +90,6 @@ def test_zero_hit_query_requires_successful_read(tmp_path, monkeypatch, fault):
             return query(service, **kwargs)
         if fault == "skip":
             return {"hits": []}
-        index = service.get_read_api()._pipeline.seed_retriever.bm25_index
         with monkeypatch.context() as mp:
             if fault == "idf":
                 mp.setitem(index._bm25.idf, "holiday", 99.0)
@@ -89,9 +98,9 @@ def test_zero_hit_query_requires_successful_read(tmp_path, monkeypatch, fault):
             return query(service, **kwargs)
 
     monkeypatch.setattr(locomo.mcp_tools, "query_memory", tamper)
-    builds = {"baseline": "base", "candidate": locomo.build_hash()}
-    with pytest.raises(ValueError, match="read view changed"):
-        locomo.collect(path, "batch", "test", "candidate", builds, execute=True)
+    spec = replace(SPEC, candidate_build=locomo.build_hash())
+    with pytest.raises(ValueError, match="BM25 scoring incomplete: c1/3"):
+        locomo.collect(path, spec, "candidate", execute=True)
 
 
 def test_bm25_snapshot_compat_and_schema_isolation(monkeypatch):
@@ -121,17 +130,19 @@ def test_compare_rejects_different_questions_and_reports_swapped_ranks():
 
 def test_vx2_evidence_receipts_verify_frozen_batch():
     root = Path(locomo.__file__).parent / "vx2_evidence"
-    builds = {
-        "baseline": "4add0ac5e97af2ad5aab50e5cd0ccbda42de0f96dbb24e129fd4fb398b662b81",
-        "candidate": "042796a1e60262c23711afd1a5036fde5b6d6a2b63be5f9361cbc8cff714ade0",
-    }
-    plan, sides = locomo.registration(root, "p0-master-822", "master-vs-p0", builds)
+    spec = locomo.ComparisonSpec(
+        batch="p0-master-822-r3", comparison="master-vs-p0",
+        baseline_build="4add0ac5e97af2ad5aab50e5cd0ccbda42de0f96dbb24e129fd4fb398b662b81",
+        candidate_build="042796a1e60262c23711afd1a5036fde5b6d6a2b63be5f9361cbc8cff714ade0",
+    )
+    runner_hash = "8ade77a6f9315768323b17f0073a33f5584723aebadb77dc7db057537e991cb1"
+    plan, sides = locomo.registration(root, spec, expected_protocol=ref("VX-2", runner_hash))
     report = checked(root / "report.json")["data"]
     assert report["passed"] is True and report["plan"] == plan
     assert report["comparison"]["changed_rankings"] == 0 and report["comparison"]["changed_payloads"] == 0
     for role in locomo.ROLES:
         run = checked(root / role / "run.json")
         evidence = report["sides"][role]
-        assert run["ref"] == evidence["run"] and evidence["build"] == builds[role]
+        assert run["ref"] == evidence["run"] and evidence["build"] == spec.builds[role]
         assert run["data"]["plan"] == plan and run["data"]["actual"] == sides[role]["data"]
         assert evidence["snapshots"] == sides[role]["data"]["snapshots"]

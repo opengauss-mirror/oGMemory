@@ -9,8 +9,10 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from functools import lru_cache
 from importlib.metadata import version
+from math import isfinite
 from pathlib import Path
 from statistics import mean
+from threading import local
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -54,16 +56,74 @@ def _canonical_bm25_snapshot(raw):
     return state
 
 
+def _locked_bm25_view(index):
+    """Borrow the current fields only while the caller holds the index lock."""
+    return _canonical_bm25_snapshot(dict(
+        rebuild_count=index._rebuild_count, dirty=index._dirty, ids=index._ids,
+        metas=index._metas, texts=index._texts, fields=index._fields, tokenized=index._tokenized,
+        scoring=None if index._bm25 is None else vars(index._bm25),
+    ))
+
+
 def _bm25_snapshot(index):
     if callable(getattr(index, "snapshot", None)):
         return _canonical_bm25_snapshot(index.snapshot())
-    # Pre-snapshot baseline. Copy only the projected fields before releasing the lock.
     with index._lock:
         index._ensure_built()
-        raw = dict(rebuild_count=index._rebuild_count, dirty=index._dirty, ids=index._ids,
-                   metas=index._metas, texts=index._texts, fields=index._fields, tokenized=index._tokenized,
-                   scoring=None if index._bm25 is None else vars(index._bm25))
-        return copy.deepcopy(_canonical_bm25_snapshot(raw))
+        return copy.deepcopy(_locked_bm25_view(index))
+
+
+def _observe_searches(index):
+    expected = _bm25_snapshot(index)
+    if index._bm25 is None:
+        raise ValueError("empty LoCoMo scoring index")
+    score, search = index._bm25.get_scores, index.search
+    reads, current = [], local()
+
+    def checked_scores(tokens):
+        # search holds the non-reentrant index lock here, including on the legacy baseline.
+        if not tokens or _locked_bm25_view(index) != expected:
+            raise ValueError("LoCoMo read view changed")
+        scores = score(tokens)
+        current.scored = len(scores) == len(expected["ids"]) and all(map(isfinite, scores))
+        return scores
+
+    def checked_search(*args, **kwargs):
+        current.scored = False
+        success = False
+        try:
+            hits = search(*args, **kwargs)
+            success = current.scored
+            return hits
+        finally:
+            # The retriever can swallow search errors or return before scoring.
+            reads.append(success)
+
+    index._bm25.get_scores = checked_scores
+    index.search = checked_search
+    return reads
+
+
+@dataclass(frozen=True, kw_only=True)
+class ComparisonSpec:
+    batch: str
+    comparison: str
+    baseline_build: str
+    candidate_build: str
+
+    def __post_init__(self):
+        if not self.batch.strip() or not self.comparison.strip():
+            raise ValueError("batch and comparison are required")
+        if not all(self.builds.values()) or self.baseline_build == self.candidate_build:
+            raise ValueError("two distinct builds are required")
+
+    @property
+    def builds(self):
+        return {"baseline": self.baseline_build, "candidate": self.candidate_build}
+
+    def check_build(self, role, actual):
+        if role not in ROLES or actual != self.builds[role]:
+            raise ValueError(f"{role} build mismatch")
 
 
 @dataclass
@@ -93,29 +153,13 @@ def build(sample_id, conversation):
             docs.append(Bm25Document(key, text, {**meta, "account_id": ctx.account_id, "has_content": True}))
     index = Bm25Index()
     index.bulk_upsert(docs)
-    # Materialize the BM25 scoring state before registration and observe every search read.
+    reads = _observe_searches(index)
+
     def snapshot():
         state = _bm25_snapshot(index)
         return dict(memory=digest([ids, [asdict(node) for node in nodes.values()]]),
                     index=dict(generation=state["rebuild_count"], sha256=digest(state)))
 
-    initial_state = _bm25_snapshot(index)
-    reads = []
-    raw_search = index.search
-
-    def checked_search(*args, **kwargs):
-        # The retriever can swallow search errors. Record success only after return.
-        success = False
-        try:
-            if _bm25_snapshot(index) != initial_state:
-                raise ValueError("LoCoMo read view changed")
-            hits = raw_search(*args, **kwargs)
-            success = True
-            return hits
-        finally:
-            reads.append(success)
-
-    index.search = checked_search
     reader = ContextReader(SimpleNamespace(read_node=lambda uri, ctx: nodes[uri]))
     config = RetrievalConfig(hybrid_enabled=True, semantic_weight=0, expand_hierarchy=False,
                              hotness_alpha=0, lexical_top_k=50)
@@ -163,12 +207,10 @@ def compare(before, after):
 
 
 @patch("retrieval.bm25_index._tokenize", tokenize)
-def collect(path, batch, comparison, role, builds, *, execute):
+def collect(path, spec, role, *, execute):
     """Derive launch and read evidence independently in registration and execution."""
-    if not batch.strip() or not comparison.strip() or role not in ROLES:
-        raise ValueError("batch, comparison and role are required")
     actual_build = build_hash()
-    check_build(builds, role, actual_build)
+    spec.check_build(role, actual_build)
     raw = path.read_bytes()
     data = json.loads(raw)
     memory, indexes, rows = {}, {}, []
@@ -193,7 +235,7 @@ def collect(path, batch, comparison, role, builds, *, execute):
             payload = mcp_tools.query_memory(run.service, query=qa["question"], request_context=run.ctx,
                                              types=policy["types"], top_k=policy["top_k"])
             if not run.reads or not all(run.reads):
-                raise ValueError("LoCoMo read view changed")
+                raise ValueError(f"LoCoMo read view changed or BM25 scoring incomplete: {sid}/{i}")
             retrieved = [run.ids[h["id"]] for h in payload["hits"]]
             # Gold is first consulted after the public tool has returned. No answer is used.
             labels = set(re.findall(r"D\d+:\d+", " ".join(qa["evidence"])))
@@ -211,8 +253,8 @@ def collect(path, batch, comparison, role, builds, *, execute):
         raise ValueError("empty memory snapshot")
     switches = policy["switches"]
     record = dict(
-        batch=batch, comparison=comparison, role=role, group="A", build=actual_build,
-        expected_builds=builds,
+        batch=spec.batch, comparison=spec.comparison, role=role, group="A",
+        build=actual_build, expected_builds=spec.builds,
         coverage=dict(dataset=hashlib.sha256(raw).hexdigest(), conversations=len(data), turns=turns,
                       queries=sum(len(sample["qa"]) for sample in data)),
         policy=ref("event-lexical", policy), switches=switches, feedback=ref("disabled", switches),
@@ -228,37 +270,32 @@ def protocol():
     return ref("VX-2", source_hash(Path(__file__).parent, ("locomo.py", "records.py")))
 
 
-def check_build(builds, role, actual):
-    if not all(builds[r] for r in ROLES) or builds["baseline"] == builds["candidate"] or actual != builds[role]:
-        raise ValueError(f"{role} build mismatch or identical builds")
-
-
-def register(path, out, batch, comparison, role, builds):
-    plan, _ = collect(path, batch, comparison, role, builds, execute=False)
+def register(path, out, spec, role):
+    plan, _ = collect(path, spec, role, execute=False)
     return seal(out / role / "registration.json", plan)
 
 
-def registration(out, batch, comparison, builds):
+def registration(out, spec, *, expected_protocol):
     sides = {role: checked(out / role / "registration.json") for role in ROLES}
     for role, side in sides.items():
         row = side["data"]
-        check_build(builds, role, row["build"])
-        if row["expected_builds"] != builds:
+        spec.check_build(role, row["build"])
+        if row["expected_builds"] != spec.builds:
             raise ValueError("unexpected build pair")
-        if row["protocol"] != protocol():
+        if row["protocol"] != expected_protocol:
             raise ValueError("wrong runner protocol")
         if (row["batch"], row["comparison"], row["role"], row["criterion"]) != (
-                batch, comparison, role, CRITERION):
+                spec.batch, spec.comparison, role, CRITERION):
             raise ValueError("wrong batch, comparison, role or criterion")
     left, right = (side["data"] for side in sides.values())
     if left.keys() != right.keys() or any(left[k] != right[k] for k in left if k not in ("role", "build")):
         raise ValueError("incompatible comparison")
-    return ref(f"{batch}/{comparison}/plan", {k: v["ref"] for k, v in sides.items()}), sides
+    return ref(f"{spec.batch}/{spec.comparison}/plan", {k: v["ref"] for k, v in sides.items()}), sides
 
 
-def evaluate(path, out, batch, comparison, role, builds):
-    plan, sides = registration(out, batch, comparison, builds)
-    actual, rows = collect(path, batch, comparison, role, builds, execute=True)
+def evaluate(path, out, spec, role):
+    plan, sides = registration(out, spec, expected_protocol=protocol())
+    actual, rows = collect(path, spec, role, execute=True)
     if actual != sides[role]["data"] or not any(r["retrieved"] for r in rows):
         raise ValueError("execution differs from registration or empty workload")
     target = out / role
@@ -266,9 +303,9 @@ def evaluate(path, out, batch, comparison, role, builds):
     seal(target / "questions.json", dict(run=run, rows=rows))
 
 
-def report(out, batch, comparison, builds, *, verify_current_build=False):
-    plan, sides = registration(out, batch, comparison, builds)
-    if verify_current_build and builds["candidate"] != build_hash():
+def report(out, spec, *, verify_current_build=False):
+    plan, sides = registration(out, spec, expected_protocol=protocol())
+    if verify_current_build and spec.candidate_build != build_hash():
         raise ValueError("candidate registration does not match current build")
     evidence, paired = {}, []
     for role in ROLES:
@@ -287,7 +324,7 @@ def report(out, batch, comparison, builds, *, verify_current_build=False):
         paired.append(rows)
     diff = compare(*paired)
     passed = not diff["changed_rankings"] and not diff["changed_payloads"]
-    result = dict(id=f"{batch}/{comparison}/VX-2", version=1, plan=plan, sides=evidence,
+    result = dict(id=f"{spec.batch}/{spec.comparison}/VX-2", version=1, plan=plan, sides=evidence,
                   comparison=diff, criterion=CRITERION, passed=passed)
     seal(out / "report.json", result)
     return result
@@ -305,9 +342,10 @@ if __name__ == "__main__":
     parser.add_argument("--baseline-build", required=True)
     parser.add_argument("--candidate-build", required=True)
     args = parser.parse_args()
-    builds = {"baseline": args.baseline_build, "candidate": args.candidate_build}
+    spec = ComparisonSpec(batch=args.batch, comparison=args.comparison,
+                          baseline_build=args.baseline_build, candidate_build=args.candidate_build)
     if args.action == "report":
-        summary = report(args.out, args.batch, args.comparison, builds, verify_current_build=args.verify_current_build)
+        summary = report(args.out, spec, verify_current_build=args.verify_current_build)
         print(summary)
         if not summary["passed"]:
             raise SystemExit(1)
@@ -315,4 +353,4 @@ if __name__ == "__main__":
         if not args.role or not args.data:
             parser.error("--role and --data are required")
         action = register if args.action == "register" else evaluate
-        action(args.data, args.out, args.batch, args.comparison, args.role, builds)
+        action(args.data, args.out, spec, args.role)
