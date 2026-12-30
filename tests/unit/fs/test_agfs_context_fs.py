@@ -1449,6 +1449,7 @@ def test_normalized_short_name_is_visible_after_agfs_write(routing_key):
 
 def test_forget_encoded_agfs_memory_uses_stored_uri_for_archive_event():
     client = _AtomicMemoryAGFSClient()
+    client.api_base = "memory://forget-encoded"
     fs = AGFSContextFS(client, mount_prefix="/local")
     outbox = OutboxStore(client=client, fs=fs, mount_prefix="/local")
     ctx = RequestContext("acme", "alice", "bot", "session", "trace")

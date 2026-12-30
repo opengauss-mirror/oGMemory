@@ -23,6 +23,10 @@ class ContextEngineError(Exception):
     pass
 
 
+class OutboxPublishOutcomeUnknownError(RuntimeError):
+    """Raised when an atomic event publish cannot be classified safely."""
+
+
 class WriteCompletionUnconfirmedError(RuntimeError):
     """A storage request or its cleanup has no confirmed outcome."""
 

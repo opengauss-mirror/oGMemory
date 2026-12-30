@@ -164,8 +164,14 @@ def _receipt_candidates(fs, directory, operation_id, ctx):
         cursor = order_key(page[-1].uri)
 
 
+def projection_receipts(metadata):
+    """Return the persisted operation-to-projection bindings for a node."""
+    receipts = metadata.get(PROJECTION_RECEIPTS_KEY)
+    return receipts if isinstance(receipts, dict) else {}
+
+
 def receipt_projection(node, operation_id):
-    projection = node.metadata.get(PROJECTION_RECEIPTS_KEY, {}).get(operation_id)
+    projection = projection_receipts(node.metadata).get(operation_id)
     return projection if isinstance(projection, dict) else {}
 
 
