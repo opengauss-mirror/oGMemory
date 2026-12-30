@@ -1,10 +1,13 @@
 """The LoCoMo runner must not see gold, stale BM25 scoring state, or cross-batch runs."""
 
-from types import SimpleNamespace
+from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
-from benchmarks.swebench.prepare import read_json, save_json
+from benchmarks.swebench.prepare import save_json
+from benchmarks.trace_feedback import locomo
+from benchmarks.trace_feedback.records import checked
 
 
 def _sample():
@@ -25,31 +28,38 @@ def _sample():
 
 
 def test_scoring_excludes_unknown_evidence_and_keeps_all_queries(tmp_path, monkeypatch):
-    from benchmarks.trace_feedback.locomo import ROLES, evaluate, register, report
-
     path = tmp_path / "sample.json"
     save_json(path, [_sample()])
     out = tmp_path / "vx"
-    for role in ROLES:
-        register(path, out, "batch", "test", role)
-    evaluate(path, out, "batch", "test", "baseline")
-    with monkeypatch.context() as patch:
-        patch.setattr("benchmarks.trace_feedback.locomo.build_hash", lambda: "different-build")
-        with pytest.raises(ValueError, match="execution differs"):
-            evaluate(path, out, "batch", "test", "candidate")
-    evaluate(path, out, "batch", "test", "candidate")
-    summary = report(out, "batch", "test", verify_current_build=True)["sides"]["baseline"]
-    with monkeypatch.context() as patch:
-        patch.setattr("benchmarks.trace_feedback.locomo.build_hash", lambda: "other-build")
-        with pytest.raises(ValueError, match="current build"):
-            report(out, "batch", "test", verify_current_build=True)
-    rows = read_json(out / "baseline/questions.json")["data"]["rows"]
-    with pytest.raises(ValueError):
-        report(out, "other", "test")
-    run = out / "candidate/run.json"
-    save_json(run, read_json(out / "baseline/run.json"))
-    with pytest.raises(ValueError):
-        report(out, "batch", "test")
+    builds = {"baseline": "base", "candidate": "head"}
+    args = (out, "batch", "test")
+    current = Mock(return_value="head")
+    monkeypatch.setattr(locomo, "build_hash", current)
+    with pytest.raises(ValueError, match="build"):
+        locomo.register(path, *args, "baseline", builds)
+    with pytest.raises(ValueError, match="build"):
+        locomo.register(path, *args, "baseline", dict.fromkeys(builds, "head"))
+    for role in builds:
+        current.return_value = builds[role]
+        locomo.register(path, *args, role, builds)
+    with pytest.raises(ValueError, match="build"):
+        locomo.evaluate(path, *args, "baseline", builds)
+    for role in builds:
+        current.return_value = builds[role]
+        locomo.evaluate(path, *args, role, builds)
+    with pytest.raises(ValueError, match="build"):
+        locomo.report(*args, {**builds, "baseline": "other"})
+    with pytest.raises(ValueError, match="wrong batch"):
+        locomo.report(out, "other", "test", builds)
+    current.return_value = "other"
+    with pytest.raises(ValueError, match="current build"):
+        locomo.report(*args, builds, verify_current_build=True)
+    current.return_value = "head"
+    summary = locomo.report(*args, builds, verify_current_build=True)["sides"]["baseline"]
+    rows = checked(out / "baseline/questions.json")["data"]["rows"]
+    save_json(out / "candidate/run.json", checked(out / "baseline/run.json"))
+    with pytest.raises(ValueError, match="unbound"):
+        locomo.report(*args, builds)
     assert len(rows) == 4
     assert [r["retrieved"] for r in rows] == [["D1:1"], ["D1:1"], ["D1:1"], []]
     assert summary["factual"]["scored"] == 2
@@ -59,73 +69,45 @@ def test_scoring_excludes_unknown_evidence_and_keeps_all_queries(tmp_path, monke
     assert summary["factual"]["unscored"] == 1
 
 
-def test_bm25_scoring_mutation_rejected_even_on_single_zero_hit_query(tmp_path, monkeypatch):
-    from benchmarks.trace_feedback import locomo
-
+@pytest.mark.parametrize("fault", ["idf", "skip", "error"])
+def test_zero_hit_query_requires_successful_read(tmp_path, monkeypatch, fault):
     path = tmp_path / "sample.json"
     save_json(path, [_sample()])
-    out = tmp_path / "vx"
-    for role in locomo.ROLES:
-        locomo.register(path, out, "batch", "test", role)
-    locomo.evaluate(path, out, "batch", "test", "baseline")
+    query = locomo.mcp_tools.query_memory
 
-    orig_build = locomo.build
+    def tamper(service, **kwargs):
+        if kwargs["query"] != "unmatchedterm":
+            return query(service, **kwargs)
+        if fault == "skip":
+            return {"hits": []}
+        index = service.get_read_api()._pipeline.seed_retriever.bm25_index
+        with monkeypatch.context() as mp:
+            if fault == "idf":
+                mp.setitem(index._bm25.idf, "holiday", 99.0)
+            else:
+                mp.setattr(index._bm25, "get_scores", Mock(side_effect=RuntimeError("failed search")))
+            return query(service, **kwargs)
 
-    def mutated_idf_build(sid, conv):
-        ctx, service, ids, snapshot, read_state, switches, config = orig_build(sid, conv)
-        bm25 = service.get_read_api()._pipeline.seed_retriever.bm25_index
-        bm25._bm25.idf["holiday"] = 99.0
-        return ctx, service, ids, snapshot, read_state, switches, config
-
-    with monkeypatch.context() as patch:
-        patch.setattr(locomo, "build", mutated_idf_build)
-        with pytest.raises(ValueError, match="execution differs|read view changed"):
-            locomo.evaluate(path, out, "batch", "test", "candidate")
-
-    # Mutate IDF ONLY on the single zero-hit query and restore immediately after -> still rejected.
-    orig_query = locomo.mcp_tools.query_memory
-
-    def single_query_tamper(service, **kwargs):
-        if kwargs.get("query") != "unmatchedterm":
-            return orig_query(service, **kwargs)
-        bm25 = service.get_read_api()._pipeline.seed_retriever.bm25_index
-        saved = bm25._bm25.idf["holiday"]
-        bm25._bm25.idf["holiday"] = 99.0
-        try:
-            return orig_query(service, **kwargs)
-        finally:
-            bm25._bm25.idf["holiday"] = saved
-
-    with monkeypatch.context() as patch:
-        patch.setattr(locomo.mcp_tools, "query_memory", single_query_tamper)
-        with pytest.raises(ValueError, match="read view changed"):
-            locomo.evaluate(path, out, "batch", "test", "candidate")
+    monkeypatch.setattr(locomo.mcp_tools, "query_memory", tamper)
+    builds = {"baseline": "base", "candidate": locomo.build_hash()}
+    with pytest.raises(ValueError, match="read view changed"):
+        locomo.collect(path, "batch", "test", "candidate", builds, execute=True)
 
 
-def test_bm25_snapshot_compat_and_schema_isolation():
-    from benchmarks.trace_feedback.locomo import _bm25_snapshot, _canonical_bm25_snapshot, tokenize
+def test_bm25_snapshot_compat_and_schema_isolation(monkeypatch):
     from retrieval.bm25_index import Bm25Document, Bm25Index
 
     index = Bm25Index()
-    with pytest.MonkeyPatch.context() as mp:
-        mp.setattr("retrieval.bm25_index._tokenize", tokenize)
-        index.bulk_upsert([Bm25Document("t0", "Jasmine railway", {"uri": "ctx://a/t0", "tags": ["x"]})])
-        public = _bm25_snapshot(index)
-        legacy = SimpleNamespace(
-            _lock=index._lock, _ensure_built=index._ensure_built, _bm25=index._bm25,
-            _rebuild_count=index._rebuild_count, _dirty=index._dirty,
-            _ids=index._ids, _metas=index._metas, _texts=index._texts, _tokenized=index._tokenized,
-        )
-        assert _bm25_snapshot(legacy) == public
-        # Extra future diagnostic fields on public snapshot do not break dual-side comparison.
-        assert _canonical_bm25_snapshot({**index.snapshot(), "extra_diag": 42}) == public
-        public["metas"][0]["tags"].append("mutated")
-        assert index._metas[0]["tags"] == ["x"]
+    monkeypatch.setattr("retrieval.bm25_index._tokenize", locomo.tokenize)
+    index.bulk_upsert([Bm25Document("t0", "Jasmine railway", {"uri": "ctx://a/t0"})])
+    public = locomo._bm25_snapshot(index)
+    assert locomo._canonical_bm25_snapshot({**index.snapshot(), "extra_diag": 42}) == public
+    monkeypatch.setattr(index, "snapshot", None)
+    assert locomo._bm25_snapshot(index) == public
 
 
 def test_compare_rejects_different_questions_and_reports_swapped_ranks():
-    from benchmarks.trace_feedback.locomo import compare
-
+    compare = locomo.compare
     row = {"id": "c1/0", "retrieved": ["D1:1", "D1:2"], "payload_hash": "a",
            "evidence": ["D1:1"], "category": 1}
     assert compare([row], [row])["changed_rankings"] == 0
@@ -138,17 +120,18 @@ def test_compare_rejects_different_questions_and_reports_swapped_ranks():
 
 
 def test_vx2_evidence_receipts_verify_frozen_batch():
-    from pathlib import Path
-    from benchmarks.trace_feedback import locomo
-    from benchmarks.trace_feedback.records import checked
-
     root = Path(locomo.__file__).parent / "vx2_evidence"
-    plan, sides = locomo.registration(root, "p0-master-575", "master-vs-p0")
+    builds = {
+        "baseline": "4add0ac5e97af2ad5aab50e5cd0ccbda42de0f96dbb24e129fd4fb398b662b81",
+        "candidate": "042796a1e60262c23711afd1a5036fde5b6d6a2b63be5f9361cbc8cff714ade0",
+    }
+    plan, sides = locomo.registration(root, "p0-master-822", "master-vs-p0", builds)
     report = checked(root / "report.json")["data"]
     assert report["passed"] is True and report["plan"] == plan
     assert report["comparison"]["changed_rankings"] == 0 and report["comparison"]["changed_payloads"] == 0
     for role in locomo.ROLES:
         run = checked(root / role / "run.json")
-        assert run["ref"] == report["sides"][role]["run"]
+        evidence = report["sides"][role]
+        assert run["ref"] == evidence["run"] and evidence["build"] == builds[role]
         assert run["data"]["plan"] == plan and run["data"]["actual"] == sides[role]["data"]
-        assert sides[role]["data"]["build"] and sides[role]["data"]["protocol"]["sha256"]
+        assert evidence["snapshots"] == sides[role]["data"]["snapshots"]

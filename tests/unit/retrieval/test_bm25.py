@@ -428,7 +428,8 @@ def test_snapshot_materializes_and_reflects_scoring_state():
     before = index.snapshot()
     assert before["rebuild_count"] == 1 and not before["dirty"]
     assert before["ids"] == ["d1", "d2"] and before["scoring"]["corpus_size"] == 2
-    # Nested metadata in snapshot is isolated from the live index in both directions.
+    before["scoring"]["doc_freqs"][0].clear()
+    assert index._bm25.doc_freqs[0]
     before["metas"][0]["nested"]["tags"].append("from-snapshot")
     assert index._metas[0]["nested"]["tags"] == ["a"]
     prior = index.snapshot()

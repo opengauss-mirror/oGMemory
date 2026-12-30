@@ -5,7 +5,8 @@ import copy
 import hashlib
 import json
 import re
-from dataclasses import asdict
+from collections.abc import Callable
+from dataclasses import asdict, dataclass
 from functools import lru_cache
 from importlib.metadata import version
 from pathlib import Path
@@ -45,56 +46,34 @@ def tokenize(text):
 
 
 def _canonical_bm25_snapshot(raw):
-    """Project BM25 state onto the versioned VX-2 comparison schema."""
-    scoring = raw.get("scoring")
-    if scoring is not None:
-        doc_freqs = [
-            sorted((str(term), int(count)) for term, count in (freq.items() if isinstance(freq, dict) else freq))
-            for freq in scoring["doc_freqs"]
-        ]
-        idf_items = scoring["idf"].items() if isinstance(scoring["idf"], dict) else scoring["idf"]
-        scoring = {
-            "corpus_size": int(scoring["corpus_size"]),
-            "avgdl": float(scoring["avgdl"]),
-            "doc_len": [int(n) for n in scoring["doc_len"]],
-            "doc_freqs": doc_freqs,
-            "idf": sorted((str(term), float(weight)) for term, weight in idf_items),
-            "k1": float(scoring["k1"]),
-            "b": float(scoring["b"]),
-            "epsilon": float(scoring["epsilon"]),
-        }
-    return {
-        "rebuild_count": int(raw["rebuild_count"]),
-        "dirty": bool(raw["dirty"]),
-        "ids": list(raw["ids"]),
-        "metas": copy.deepcopy(raw["metas"]),
-        "texts": list(raw["texts"]),
-        "tokenized": [list(tokens) for tokens in raw["tokenized"]],
-        "scoring": scoring,
-    }
+    """Select VX-2 fields. digest() sorts mapping keys when hashing the snapshot."""
+    state = {k: raw[k] for k in ("rebuild_count", "dirty", "ids", "metas", "texts", "fields", "tokenized")}
+    scoring = raw["scoring"]
+    keys = ("corpus_size", "avgdl", "doc_len", "doc_freqs", "idf", "k1", "b", "epsilon")
+    state["scoring"] = None if scoring is None else {k: scoring[k] for k in keys}
+    return state
 
 
 def _bm25_snapshot(index):
-    """Read a materialized BM25 snapshot, isolating legacy baseline private layout."""
     if callable(getattr(index, "snapshot", None)):
         return _canonical_bm25_snapshot(index.snapshot())
+    # Pre-snapshot baseline. Copy only the projected fields before releasing the lock.
     with index._lock:
         index._ensure_built()
-        bm25 = index._bm25
-        raw = {
-            "rebuild_count": index._rebuild_count,
-            "dirty": index._dirty,
-            "ids": list(index._ids),
-            "metas": index._metas,
-            "texts": list(index._texts),
-            "tokenized": index._tokenized,
-            "scoring": None if bm25 is None else {
-                "corpus_size": bm25.corpus_size, "avgdl": bm25.avgdl, "doc_len": bm25.doc_len,
-                "doc_freqs": bm25.doc_freqs, "idf": bm25.idf,
-                "k1": bm25.k1, "b": bm25.b, "epsilon": bm25.epsilon,
-            },
-        }
-        return _canonical_bm25_snapshot(raw)
+        raw = dict(rebuild_count=index._rebuild_count, dirty=index._dirty, ids=index._ids,
+                   metas=index._metas, texts=index._texts, fields=index._fields, tokenized=index._tokenized,
+                   scoring=None if index._bm25 is None else vars(index._bm25))
+        return copy.deepcopy(_canonical_bm25_snapshot(raw))
+
+
+@dataclass
+class ConversationRun:
+    ctx: RequestContext
+    service: SimpleNamespace
+    ids: dict[str, str]
+    snapshot: Callable[[], dict]
+    reads: list[bool]
+    policy: dict
 
 
 def build(sample_id, conversation):
@@ -121,16 +100,20 @@ def build(sample_id, conversation):
                     index=dict(generation=state["rebuild_count"], sha256=digest(state)))
 
     initial_state = _bm25_snapshot(index)
-    initial_index = dict(generation=initial_state["rebuild_count"], sha256=digest(initial_state))
-    read_state = {"observed": set(), "mismatches": 0}
+    reads = []
     raw_search = index.search
 
     def checked_search(*args, **kwargs):
-        if _bm25_snapshot(index) != initial_state:
-            read_state["mismatches"] += 1
-            raise ValueError("LoCoMo read view changed")
-        read_state["observed"].add((initial_index["generation"], initial_index["sha256"]))
-        return raw_search(*args, **kwargs)
+        # The retriever can swallow search errors. Record success only after return.
+        success = False
+        try:
+            if _bm25_snapshot(index) != initial_state:
+                raise ValueError("LoCoMo read view changed")
+            hits = raw_search(*args, **kwargs)
+            success = True
+            return hits
+        finally:
+            reads.append(success)
 
     index.search = checked_search
     reader = ContextReader(SimpleNamespace(read_node=lambda uri, ctx: nodes[uri]))
@@ -149,7 +132,9 @@ def build(sample_id, conversation):
     if any(switches.values()):
         raise ValueError("VX-2 requires all evolution features off")
 
-    return ctx, service, ids, snapshot, read_state, switches, asdict(config)
+    policy = dict(switches=switches, retrieval=asdict(config), top_k=10, types=["event"],
+                  response_chars=mcp_tools.configured_max_response_chars(service))
+    return ConversationRun(ctx=ctx, service=service, ids=ids, snapshot=snapshot, reads=reads, policy=policy)
 
 
 def metrics(rows):
@@ -178,38 +163,38 @@ def compare(before, after):
 
 
 @patch("retrieval.bm25_index._tokenize", tokenize)
-def collect(path, batch, comparison, role, *, execute):
+def collect(path, batch, comparison, role, builds, *, execute):
     """Derive launch and read evidence independently in registration and execution."""
     if not batch.strip() or not comparison.strip() or role not in ROLES:
         raise ValueError("batch, comparison and role are required")
+    actual_build = build_hash()
+    check_build(builds, role, actual_build)
     raw = path.read_bytes()
     data = json.loads(raw)
     memory, indexes, rows = {}, {}, []
     turns = 0
     policy = None
-    top_k = 10
     for sample in data:
         sid = sample["sample_id"]
         if sid in memory:
             raise ValueError("duplicate conversation")
-        ctx, service, ids, snapshot, read_state, switches, config = build(sid, sample["conversation"])
-        effective = dict(switches=switches, retrieval=config, top_k=top_k, types=["event"],
-                         response_chars=mcp_tools.configured_max_response_chars(service))
-        if policy is not None and policy != effective:
+        run = build(sid, sample["conversation"])
+        if policy is not None and policy != run.policy:
             raise ValueError("changing runtime policy")
-        policy = effective
-        loaded = snapshot()
+        policy = run.policy
+        loaded = run.snapshot()
         memory[sid], indexes[sid] = loaded["memory"], loaded["index"]
-        valid = set(ids.values())
-        turns += len(ids)
+        valid = set(run.ids.values())
+        turns += len(run.ids)
         if not execute:
             continue
         for i, qa in enumerate(sample["qa"]):
-            payload = mcp_tools.query_memory(service, query=qa["question"], request_context=ctx,
-                                             types=effective["types"], top_k=top_k)
-            if read_state["mismatches"]:
+            run.reads.clear()
+            payload = mcp_tools.query_memory(run.service, query=qa["question"], request_context=run.ctx,
+                                             types=policy["types"], top_k=policy["top_k"])
+            if not run.reads or not all(run.reads):
                 raise ValueError("LoCoMo read view changed")
-            retrieved = [ids[h["id"]] for h in payload["hits"]]
+            retrieved = [run.ids[h["id"]] for h in payload["hits"]]
             # Gold is first consulted after the public tool has returned. No answer is used.
             labels = set(re.findall(r"D\d+:\d+", " ".join(qa["evidence"])))
             gold = labels & valid
@@ -220,34 +205,48 @@ def collect(path, batch, comparison, role, *, execute):
                 "recall": len(set(retrieved) & gold) / len(gold) if gold else None,
                 "rr": (1 / matches[0] if matches else 0) if gold else None,
             })
-        expected_index = {(loaded["index"]["generation"], loaded["index"]["sha256"])}
-        if (snapshot() != loaded or read_state["mismatches"]
-                or (sample["qa"] and read_state["observed"] != expected_index)):
+        if run.snapshot() != loaded:
             raise ValueError("LoCoMo read view changed")
     if not policy or not turns:
         raise ValueError("empty memory snapshot")
+    switches = policy["switches"]
     record = dict(
-        batch=batch, comparison=comparison, role=role, group="A", build=build_hash(),
+        batch=batch, comparison=comparison, role=role, group="A", build=actual_build,
+        expected_builds=builds,
         coverage=dict(dataset=hashlib.sha256(raw).hexdigest(), conversations=len(data), turns=turns,
                       queries=sum(len(sample["qa"]) for sample in data)),
         policy=ref("event-lexical", policy), switches=switches, feedback=ref("disabled", switches),
         algorithm=dict(tokenizer="regex-porter-v1", nltk=version("nltk"), bm25=version("rank-bm25")),
-        protocol=ref("VX-2", source_hash(Path(__file__).parent, ("locomo.py", "records.py"))),
+        protocol=protocol(),
         snapshots=dict(memory=ref("locomo-events", memory), index=ref("locomo-bm25", indexes)),
         criterion=CRITERION,
     )
     return record, rows
 
 
-def register(path, out, batch, comparison, role):
-    plan, _ = collect(path, batch, comparison, role, execute=False)
+def protocol():
+    return ref("VX-2", source_hash(Path(__file__).parent, ("locomo.py", "records.py")))
+
+
+def check_build(builds, role, actual):
+    if not all(builds[r] for r in ROLES) or builds["baseline"] == builds["candidate"] or actual != builds[role]:
+        raise ValueError(f"{role} build mismatch or identical builds")
+
+
+def register(path, out, batch, comparison, role, builds):
+    plan, _ = collect(path, batch, comparison, role, builds, execute=False)
     return seal(out / role / "registration.json", plan)
 
 
-def registration(out, batch, comparison):
+def registration(out, batch, comparison, builds):
     sides = {role: checked(out / role / "registration.json") for role in ROLES}
     for role, side in sides.items():
         row = side["data"]
+        check_build(builds, role, row["build"])
+        if row["expected_builds"] != builds:
+            raise ValueError("unexpected build pair")
+        if row["protocol"] != protocol():
+            raise ValueError("wrong runner protocol")
         if (row["batch"], row["comparison"], row["role"], row["criterion"]) != (
                 batch, comparison, role, CRITERION):
             raise ValueError("wrong batch, comparison, role or criterion")
@@ -257,9 +256,9 @@ def registration(out, batch, comparison):
     return ref(f"{batch}/{comparison}/plan", {k: v["ref"] for k, v in sides.items()}), sides
 
 
-def evaluate(path, out, batch, comparison, role):
-    plan, sides = registration(out, batch, comparison)
-    actual, rows = collect(path, batch, comparison, role, execute=True)
+def evaluate(path, out, batch, comparison, role, builds):
+    plan, sides = registration(out, batch, comparison, builds)
+    actual, rows = collect(path, batch, comparison, role, builds, execute=True)
     if actual != sides[role]["data"] or not any(r["retrieved"] for r in rows):
         raise ValueError("execution differs from registration or empty workload")
     target = out / role
@@ -267,13 +266,10 @@ def evaluate(path, out, batch, comparison, role):
     seal(target / "questions.json", dict(run=run, rows=rows))
 
 
-def report(out, batch, comparison, *, verify_current_build=False):
-    plan, sides = registration(out, batch, comparison)
-    if verify_current_build:
-        cand = sides["candidate"]["data"]
-        expected_protocol = ref("VX-2", source_hash(Path(__file__).parent, ("locomo.py", "records.py")))
-        if cand["build"] != build_hash() or cand["protocol"] != expected_protocol:
-            raise ValueError("candidate registration does not match current build or protocol")
+def report(out, batch, comparison, builds, *, verify_current_build=False):
+    plan, sides = registration(out, batch, comparison, builds)
+    if verify_current_build and builds["candidate"] != build_hash():
+        raise ValueError("candidate registration does not match current build")
     evidence, paired = {}, []
     for role in ROLES:
         run = checked(out / role / "run.json")
@@ -306,9 +302,12 @@ if __name__ == "__main__":
     parser.add_argument("--comparison", required=True)
     parser.add_argument("--role", choices=ROLES)
     parser.add_argument("--verify-current-build", action="store_true")
+    parser.add_argument("--baseline-build", required=True)
+    parser.add_argument("--candidate-build", required=True)
     args = parser.parse_args()
+    builds = {"baseline": args.baseline_build, "candidate": args.candidate_build}
     if args.action == "report":
-        summary = report(args.out, args.batch, args.comparison, verify_current_build=args.verify_current_build)
+        summary = report(args.out, args.batch, args.comparison, builds, verify_current_build=args.verify_current_build)
         print(summary)
         if not summary["passed"]:
             raise SystemExit(1)
@@ -316,4 +315,4 @@ if __name__ == "__main__":
         if not args.role or not args.data:
             parser.error("--role and --data are required")
         action = register if args.action == "register" else evaluate
-        action(args.data, args.out, args.batch, args.comparison, args.role)
+        action(args.data, args.out, args.batch, args.comparison, args.role, builds)

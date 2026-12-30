@@ -577,29 +577,24 @@ class Bm25Index:
             return self._rebuild_count
 
     def snapshot(self) -> dict:
-        """Return a stable read-only snapshot of documents, tokens, and materialized BM25 scoring state."""
+        """Materialize and detach the state used by lexical search under the index lock."""
         with self._lock:
             self._ensure_built()
-            scoring = None
-            if self._bm25 is not None:
-                scoring = {
-                    "corpus_size": int(self._bm25.corpus_size),
-                    "avgdl": float(self._bm25.avgdl),
-                    "doc_len": [int(n) for n in self._bm25.doc_len],
-                    "doc_freqs": [sorted(freq.items()) for freq in self._bm25.doc_freqs],
-                    "idf": sorted((str(term), float(weight)) for term, weight in self._bm25.idf.items()),
-                    "k1": float(self._bm25.k1),
-                    "b": float(self._bm25.b),
-                    "epsilon": float(self._bm25.epsilon),
-                }
+            model = self._bm25
             return {
                 "rebuild_count": self._rebuild_count,
                 "dirty": self._dirty,
-                "ids": list(self._ids),
+                "ids": self._ids.copy(),
                 "metas": copy.deepcopy(self._metas),
-                "texts": list(self._texts),
-                "tokenized": [list(tokens) for tokens in self._tokenized],
-                "scoring": scoring,
+                "texts": self._texts.copy(),
+                "fields": [fields.copy() for fields in self._fields],
+                "tokenized": [tokens.copy() for tokens in self._tokenized],
+                "scoring": None if model is None else {
+                    "corpus_size": model.corpus_size, "avgdl": model.avgdl,
+                    "doc_len": model.doc_len.copy(), "idf": model.idf.copy(),
+                    "doc_freqs": [freq.copy() for freq in model.doc_freqs],
+                    "k1": model.k1, "b": model.b, "epsilon": model.epsilon,
+                },
             }
 
 
