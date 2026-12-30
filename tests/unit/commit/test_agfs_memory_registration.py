@@ -1,0 +1,139 @@
+# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+# oGMemory is licensed under Mulan PSL v2.
+# You can use this software according to the terms and conditions of the Mulan PSL v2.
+# You may obtain a copy of Mulan PSL v2 at:
+#          http://license.coscl.org.cn/MulanPSL2
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+# See the Mulan PSL v2 for more details.
+
+"""Bounded registration of ordinary AGFS memory events after a successful write."""
+
+from contextvars import Context
+from unittest.mock import Mock
+
+import pytest
+from pyagfs.exceptions import AGFSClientError
+from requests.exceptions import ReadTimeout
+
+from commit.outbox_scope import capture_outbox_events, current_outbox_events
+from commit.outbox_store import OutboxStore
+from core.operation_deadline import operation_deadline_at
+from fs.agfs_adapter.client import AGFSUnclassifiedError
+from index.outbox_worker import OutboxWorker
+from providers.embedder.mock_embedder import MockEmbedder
+from providers.vector_index.in_memory_index import InMemoryVectorIndex
+from service.api import MemoryWriteAPI
+from tests.unit.commit.test_memory_identity import memory
+from tests.unit.commit.test_request_outbox_events import make_runtime, memory_node, request_context
+from tests.unit.server.test_extraction_batch_recovery import NoModel
+
+
+def transport_error(status):
+    """Mirror the SDK wrapping a requests exception in its implicit context."""
+    from requests import Response
+    from requests.exceptions import RequestException
+
+    try:
+        if status == "timeout":
+            raise ReadTimeout()
+        response = Response()
+        response.status_code = status
+        response.raise_for_status()
+    except RequestException:
+        raise AGFSClientError("registration unavailable")
+
+
+@pytest.mark.parametrize("merge", [False, True])
+@pytest.mark.parametrize("fault", ["timeout", 502, 503, 504])
+@capture_outbox_events
+def test_transient_failure_reuses_original_event_without_rewriting_memory(merge, fault):
+    client, fs, _ = make_runtime()
+    store = OutboxStore(client, fs, invalidate_lexical_scopes=Mock())
+    ctx = request_context()
+    api = MemoryWriteAPI(fs, NoModel(), store, directory_summary_enabled=False)
+    if merge:
+        fs.write_node(memory_node(ctx, text="Delivered."), ctx)
+
+    events = []
+    build = store.build_write_event
+
+    def capture(node):
+        event = build(node)
+        events.append(event.event_id)
+        return event
+
+    moves = []
+
+    def fail_first_move(source, destination):
+        if "/.outbox/" in destination:
+            moves.append(destination)
+            if len(moves) == 1:
+                transport_error(fault)
+
+    store.build_write_event = capture
+    client.before_mv = fail_first_move
+    result = api.write_memory(memory("receiver", content="Repaired."), ctx)
+    uri = result["target_uri"]
+    assert result["action"] == ("merge" if merge else "create")
+    assert fs.read_node(uri, ctx).metadata["version"] == (2 if merge else 1)
+    (event_id,) = events
+    assert moves == [fs._uri_to_agfs_path(uri) + ".outbox/" + event_id + ".json"] * 2
+    assert current_outbox_events() == [(uri, event_id)]
+    assert store.get_event_status(uri, event_id) == "PENDING"
+    worker = OutboxWorker(InMemoryVectorIndex(16), MockEmbedder(16), fs=fs)
+    assert worker.run_once(store, [ctx.account_id])["succeeded"] == 1
+    assert worker.run_once(store, [ctx.account_id])["processed"] == 0
+    assert store.get_event_status(uri, event_id) == "DONE"
+
+
+@pytest.mark.parametrize("fault", [403, 404, 409, 429, 500, "unknown", "expired", "persistent", "strict"])
+@capture_outbox_events
+def test_failed_registration_does_not_report_a_durable_event(fault):
+    _, fs, store = make_runtime()
+    ctx = request_context()
+    api = MemoryWriteAPI(fs, NoModel(), store, directory_summary_enabled=False)
+    api._writer._require_index_event = fault == "strict"
+    attempts = []
+
+    def unavailable(event, *args):
+        attempts.append(event.event_id)
+        if fault == "unknown":
+            raise AGFSUnclassifiedError("timeout")
+        transport_error(fault if isinstance(fault, int) else 503)
+
+    store.persist_event = unavailable
+    if fault == "strict":
+        with pytest.raises(AGFSClientError):
+            api.write_memory(memory("receiver"), ctx)
+    elif fault == "expired":
+        event = store.build_write_event(memory_node(ctx))
+        with operation_deadline_at(0), pytest.raises(AGFSClientError):
+            store.register_memory_write(event, ctx)
+    else:
+        assert api.write_memory(memory("receiver"), ctx)["action"] == "create"
+    assert len(attempts) == (2 if fault == "persistent" else 1)
+    assert len(set(attempts)) == 1
+    assert current_outbox_events() == []
+
+
+@capture_outbox_events
+def test_retry_finds_existing_event_after_lost_acknowledgement():
+    _, fs, store = make_runtime()
+    ctx = request_context()
+    persist = store.persist_event
+
+    def lost(event, *args):
+        # Publish outside this request, so only confirmation can supply the reference.
+        Context().run(persist, event, *args)
+        assert current_outbox_events() == []
+        transport_error("timeout")
+
+    store.persist_event = Mock(side_effect=lost)
+    api = MemoryWriteAPI(fs, NoModel(), store, directory_summary_enabled=False)
+    uri = api.write_memory(memory("receiver"), ctx)["target_uri"]
+    store.persist_event.assert_called_once()
+    event = store.persist_event.call_args.args[0]
+    assert current_outbox_events() == [(uri, event.event_id)]
+    assert store.get_event_status(uri, event.event_id) == "PENDING"

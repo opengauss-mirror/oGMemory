@@ -81,6 +81,18 @@ def _agfs_http_response(exc):
     return error.response if isinstance(error, HTTPError) else None
 
 
+def is_transient_agfs_error(exc):
+    """Only retry transport failures identified by the HTTP SDK's original exception."""
+    from requests.exceptions import Timeout
+
+    if not isinstance(exc, AGFSClientError) or isinstance(exc, (AGFSHTTPError, AGFSUnclassifiedError)):
+        return False
+    response = _agfs_http_response(exc)
+    if response is not None:
+        return not response.history and response.status_code in {502, 503, 504}
+    return isinstance(exc.__cause__ or exc.__context__, Timeout)
+
+
 def is_agfs_path_missing(exc):
     """Give the transport's status precedence over legacy SDK error strings."""
 

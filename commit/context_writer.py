@@ -479,6 +479,7 @@ class ContextWriter:
                         or bool(supports_atomic_write(node))
                     )
                     register_once = self._get_real_method(self._outbox_store, "register_once")
+                    register_memory = self._get_real_method(self._outbox_store, "register_memory_write")
                     event = (build_write_event(node) if build_write_event is not None
                              and persist_action in ("create", "merge") else None)
                     if candidate.write_operation_id and event is not None and (atomic_write_allowed or register_once):
@@ -542,6 +543,9 @@ class ContextWriter:
                         try:
                             if candidate.write_operation_id and event is not None and register_once is not None:
                                 register_once(event, ctx)
+                            elif (not candidate.write_operation_id and not self._require_index_event
+                                  and node.context_type == "MEMORY" and event is not None and register_memory):
+                                register_memory(event, ctx)
                             else:
                                 self._outbox_store.register_write(node, ctx)
                         except Exception as e:

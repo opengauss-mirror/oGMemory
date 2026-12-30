@@ -36,6 +36,7 @@ from core.interfaces import ContextFS
 from core.lexical import lexical_scopes_from_index_records
 from core.logging_config import get_logger
 from core.models import ContextNode, IndexRecord, OutboxEvent, RequestContext
+from core.operation_deadline import operation_deadline_expired
 
 logger = get_logger(__name__)
 _AGENT_PROCESSING_LEASE = ContextVar("agent_processing_lease", default=None)
@@ -81,7 +82,7 @@ class OutboxStore:
         'mark_done', 'mark_processing', 'move_to_dlq', 'persist_event',
         'prepare_lexical_projection', 'processing_lock', 'projection_is_quiescent',
         'register_archive', 'register_delete', 'register_directory', 'register_once',
-        'register_relation', 'register_write', 'release', 'save_payload', 'try_acquire'
+        'register_memory_write', 'register_relation', 'register_write', 'release', 'save_payload', 'try_acquire'
     })
 
     migration_read_methods = frozenset({
@@ -342,6 +343,21 @@ class OutboxStore:
         event = self.build_write_event(node)
         self.persist_event(event, node.uri)
         return event
+
+    def register_memory_write(self, event: OutboxEvent, ctx: RequestContext) -> None:
+        """After an ordinary memory commit, retry only the same event, at most once."""
+        from fs.agfs_adapter.client import is_transient_agfs_error
+
+        self._check_agent_lease()
+        try:
+            self.persist_event(event)
+        except AGFSClientError as exc:
+            if operation_deadline_expired() or not is_transient_agfs_error(exc):
+                raise
+            self._check_agent_lease()
+            self.register_once(event, ctx)
+            # register_once may have found an existing event without writing it.
+            record_persisted_event(event.uri, event.event_id)
 
     def build_write_event(self, node: ContextNode) -> OutboxEvent:
         """Build a self-contained UPSERT event without persisting it."""
@@ -746,37 +762,25 @@ class OutboxStore:
             try:
                 final_raw = self._client.read(event_path)
             except Exception as inspect_exc:
-                if self._is_not_found_error(inspect_exc):
-                    try:
-                        self._client.rm(temp_path)
-                    except Exception:
-                        pass
-                    raise exc
-                try:
-                    self._client.rm(temp_path)
-                except Exception:
-                    pass
+                if not self._is_not_found_error(inspect_exc):
+                    raise OutboxPublishOutcomeUnknownError(
+                        "AGFS Outbox publish outcome cannot be proven"
+                    ) from inspect_exc
+            else:
+                if isinstance(final_raw, str):
+                    final_raw = final_raw.encode("utf-8")
+                if final_raw == event_bytes:
+                    return
                 raise OutboxPublishOutcomeUnknownError(
                     "AGFS Outbox publish outcome cannot be proven"
-                ) from inspect_exc
-
-            if isinstance(final_raw, bytearray):
-                final_raw = bytes(final_raw)
-            elif isinstance(final_raw, str):
-                final_raw = final_raw.encode("utf-8")
-            if final_raw == event_bytes:
+                ) from exc
+            finally:
                 try:
                     self._client.rm(temp_path)
                 except Exception:
                     pass
-                return
-            try:
-                self._client.rm(temp_path)
-            except Exception:
-                pass
-            raise OutboxPublishOutcomeUnknownError(
-                "AGFS Outbox publish outcome cannot be proven"
-            ) from exc
+            # Re-raise outside the readback handler to retain the move's transport cause.
+            raise
 
     @staticmethod
     def _is_not_found_error(exc: Exception) -> bool:
