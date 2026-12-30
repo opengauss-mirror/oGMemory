@@ -17,6 +17,20 @@
 | Build Context | **Must be the repository root** containing **both `agfs/` and `cache_runtime/`** (`agfs/go.mod` uses `replace ../cache_runtime` for the shared cache runtime) |
 | Databases | External or Compose-managed [openGauss](../OGMEMORY_ENV_en.md#opengauss-700-version-matrix--empty-db-acceptance), PostgreSQL 16 (with `pgvector`), or external Milvus 2.6 |
 
+### Docker quick start
+
+On an ARM64 Linux host with the `ogmem` CLI installed, run the command below from the repository root. It calls the [quickstart script](../../deploy/user-quickstart/deploy.sh) and requires Docker, Bash, `ss`, and standard GNU utilities. In an interactive terminal, follow the prompts to start the containers.
+
+Set the environment variables below with the API key, base URL, and model name for each service. Set `EMBEDDING_DIMENSION` to the embedding model’s actual output dimension. If host port `18090` is in use, change `--port`.
+
+```bash
+ogmem onboard --non-interactive --mode docker --provider openai --api-key "$LLM_API_KEY" \
+  --base-url "$LLM_BASE_URL" --model "$LLM_MODEL" \
+  --embedding-provider openai --embedding-api-key "$EMBEDDING_API_KEY" \
+  --embedding-base-url "$EMBEDDING_BASE_URL" \
+  --embedding-model "$EMBEDDING_MODEL" --embedding-dimension "$EMBEDDING_DIMENSION" --port 18090
+```
+
 ---
 
 ## 2. Dockerfile Matrix

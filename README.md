@@ -6,10 +6,9 @@ Throughout the agent loop, oGMemory manages what **enters** the context window, 
 User memory, agent memory, team memory, scene memory, and multimodal memory. Three levels of retrieval. One virtual filesystem.<br>
 Use fewer tokens, keep relevant information in context, and carry knowledge across sessions.
 
-English | [中文](README_zh.md)
+English · [中文](README_zh.md)
 
-Documentation: [docs/README.md](docs/README.md)<br>
-[Quick start](#quick-start) · Client integrations: [docs/integrations/README.md](docs/integrations/README.md)
+[Documentation](docs/README.md) · [Quick start](#quick-start) · [Client integrations](docs/integrations/README.md) · [Deployment](docs/deployment/deployment_operations_guide_en.md) · [Evaluation](#ogmemory-evaluation-results)
 
 </div>
 
@@ -314,11 +313,15 @@ For Mem0 edition differences, see [How it works](https://docs.mem0.ai/core-conce
 
 ## oGMemory evaluation results
 
-In the LoCoMo long-term memory benchmark on openEuler 24.03 LTS SP5, OpenClaw with oGMemory answered 143 more questions correctly than OpenClaw with its built-in MemoryCore. **Accuracy rose from 81.10% to 90.39%**, and token usage during question answering fell by 81.82%.
+On openEuler 24.03 LTS SP5, OpenClaw with oGMemory answered 143 more questions correctly across 1,540 LoCoMo long-term memory questions. **Accuracy rose from 81.10% to 90.39%**, and token usage during question answering fell by **81.82%**.
 
-Including cache reads, total token usage during question answering fell from 285,394,226 to 51,874,149. Average usage per question fell from 185,321 to 33,685 tokens.
+| Metric | OpenClaw + built-in MemoryCore | OpenClaw + oGMemory |
+| --- | ---: | ---: |
+| Correct answers | 1,249 | 1,392 |
+| Total tokens during question answering (including cache reads) | 285,394,226 | 51,874,149 |
+| Average tokens per question | 185,321 | 33,685 |
 
-The test used OpenClaw `2026.6.9` and oGMemory `64dd0bbe`. Both setups used the same dataset and models but differed in executors, prompt paths, memory access, and tool permissions. The results compare the two complete setups. Token counts cover question answering only and exclude history injection, memory-side model calls, grading, and embedding.
+The test used OpenClaw `2026.6.9`, oGMemory `64dd0bbe`, `deepseek-v4.1-flash-1214` as the language model, and `BGE-M3` for embeddings. Both setups used the same dataset and models but differed in executors, prompt paths, memory access, and tool permissions. The results compare the two complete setups. Token counts cover question answering only and exclude history injection, memory-side model calls, grading, and embedding.
 
 See section 4.3.1 and appendix 6.1 of the [oGMemory feature test report in openEuler QA PR !1611](https://gitcode.com/openeuler/QA/pull/1611).
 
@@ -326,106 +329,27 @@ See section 4.3.1 and appendix 6.1 of the [oGMemory feature test report in openE
 
 ## Quick start
 
-### Prerequisites
+Save Alice’s occupation in one session and recall it in another. You need Python 3.11+, a running openGauss database, and endpoints and credentials for a language model and an embedding model. See the [local setup guide](docs/QUICKSTART.md) for database setup and PostgreSQL options or the [Docker quick start](docs/deployment/docker_deployment_guide_en.md#docker-quick-start) for containers.
 
-- **Python 3.11+**
-- **Database** — The local wizard defaults to a running openGauss instance. You can also use PostgreSQL with [pgvector](https://github.com/pgvector/pgvector).
-- **Model services** — The vector search examples require LLM and embedding endpoints and credentials. Match the configured vector dimension to the embedding model's output.
-- **Docker** (optional for container deployments)
+### 1. Install and start the service
 
-### Installation
+Run these commands in Bash. In the wizard, keep openGauss for both storage and vector search, then enter your database connection and model settings. Match the vector dimension to the embedding model’s output. For a new empty database, accept schema initialization, then choose to start the service.
 
 ```bash
 git clone --branch master https://gitcode.com/opengauss/oGMemory.git && cd oGMemory
 python3 -m venv .venv && source .venv/bin/activate
 python -m pip install -e .
-```
-
-#### Option A: Local openGauss (default)
-
-```bash
 ogmem onboard --mode local
-# Run only if you skipped startup in the wizard
-ogmem start local -d
 ogmem status
 ```
 
-Start openGauss separately. The wizard checks database connectivity before saving the configuration. In local mode, startup checks the configured SQL database before launching ContextEngine. In SQL mode, starting and stopping the service leaves AGFS untouched.
+If you skipped startup, run `ogmem start local -d`. These commands assume the default port and a local setup with role controls disabled. If role controls are enabled, include authentication and identity headers on all requests as described in the [HTTP guide](docs/integrations/apis/http-rest_en.md).
 
-For a custom configuration, pass `-c /path/to/ogmem.yaml` to `ogmem start local`. The stop command uses the verified process record, so you can omit the configuration path.
-
-For local file storage with Chroma and AGFS, run `python -m pip install -e '.[chroma]'` and pass `--vector-db chroma --storage-backend agfs` to `ogmem onboard`. See [AGFS and CacheFS configuration](docs/OGMEMORY_ENV_en.md#agfs--cachefs-agfs).
-
-The default AGFS HTTP transport requires a local AGFS service (port `1833` by default) or the `agfs/build/agfs-server` executable. If AGFS is not running, install Go and Make and run `make -C agfs build` from the repository root. The CLI starts the server as needed.
-
-Docker mode runs `deploy/user-quickstart/deploy.sh` to check persistent directories and manage checks and startup for openGauss, oGMemory, MCP, and OpenClaw. The current quickstart image and host scripts require ARM64 Linux, Docker, Bash, `ss`, and standard GNU command-line tools.
-
-Set `EMBEDDING_DIMENSION` to the actual output dimension of the selected model. For example, run `export EMBEDDING_DIMENSION=1024` for a model that returns 1024 values per vector. The example uses host port `18090` to avoid a conflict with the local service on `8090`. If that port is in use, pass a free port to `--port`.
-
-```bash
-ogmem onboard --non-interactive --mode docker --provider openai --api-key "$LLM_API_KEY" \
-  --base-url "$LLM_BASE_URL" --model "$LLM_MODEL" \
-  --embedding-provider openai --embedding-api-key "$EMBEDDING_API_KEY" \
-  --embedding-base-url "$EMBEDDING_BASE_URL" \
-  --embedding-model "$EMBEDDING_MODEL" --embedding-dimension "$EMBEDDING_DIMENSION" --port 18090
-```
-
-This non-interactive command starts the containers after the preflight checks pass. To generate the configuration and start later, run `ogmem onboard --mode docker` and decline startup when prompted.
-
-Docker mode supports OpenAI, Volcengine, DashScope, and Zhipu. The OpenAI-compatible embedding adapter for DashScope and Zhipu preserves the supplied endpoint and key. The mock provider works only in local mode. Zhipu's default `embedding-3` configuration uses the model's native 2048 dimensions. The configured dimension must match the service's output. Changing the setting alone does not change the returned vectors.
-
-##### Non-interactive mode (CI and automation)
-
-```bash
-python -m pip install -e '.[chroma]'
-ogmem onboard --non-interactive --mode local \
-  --provider openai --api-key "$LLM_API_KEY" \
-  --base-url "$LLM_BASE_URL" --model "$LLM_MODEL" \
-  --embedding-provider openai --embedding-api-key "$EMBEDDING_API_KEY" \
-  --embedding-base-url "$EMBEDDING_BASE_URL" --embedding-model "$EMBEDDING_MODEL" \
-  --embedding-dimension "$EMBEDDING_DIMENSION" --vector-db chroma \
-  --storage-backend sql --sql-dialect opengauss \
-  --db-connection "$DB_CONNECTION"
-```
-
-#### Option B: PostgreSQL (direct SQL storage)
-
-**1. Install and configure PostgreSQL**
-
-```bash
-# Ubuntu / Debian: match the extension package to your PostgreSQL version
-sudo apt-get install postgresql-16 postgresql-16-pgvector
-sudo service postgresql start
-sudo -u postgres createdb ogmemory
-sudo -u postgres psql -d ogmemory -c "CREATE EXTENSION IF NOT EXISTS vector;"
-```
-
-On macOS, run `brew install postgresql@16 pgvector` and `brew services start postgresql@16`. Check that the extension matches your PostgreSQL version, then create the database and enable the extension as a local database administrator.
-
-**2. Configure the connection**
-
-Set `DB_CONNECTION` to a PostgreSQL connection string the application can use. The wizard uses `opengauss` for the pgvector-compatible vector backend. Choose `postgresql` as the primary storage dialect.
-
-```bash
-ogmem onboard --mode local --storage-backend sql --sql-dialect postgresql \
-  --vector-db opengauss --db-connection "$DB_CONNECTION" \
-  --vector-db-connection "$DB_CONNECTION"
-ogmem status
-```
-
-### Usage
-
-#### HTTP service (recommended)
-
-If the wizard did not start the service, run `ogmem start local -d` with your configuration. SQL mode checks database connectivity. Only the AGFS HTTP transport checks and starts AGFS as needed.
-
-The following example assumes a local development environment with role-based access control disabled. If you use Docker or enable role-based access control, follow the [HTTP integration guide](docs/integrations/apis/http-rest_en.md) to configure authentication. Use the same identity for writes, receipt lookups, and recall.
+### 2. Write a conversation and check the receipt
 
 ```bash
 curl -fsS http://localhost:8090/api/v1/health
-
-# Write a short conversation and trigger extraction
-curl -X POST http://localhost:8090/api/v1/after_turn \
+curl -fsS -X POST http://localhost:8090/api/v1/after_turn \
   -H "Content-Type: application/json" \
   -d '{
     "userId": "user-1", "sessionId": "session-1",
@@ -435,113 +359,42 @@ curl -X POST http://localhost:8090/api/v1/after_turn \
       {"role": "assistant", "content": "Hello, Alice!"}
     ]
   }'
-
 ```
 
-`accumulating` means messages are still buffered. Even if `wait: true` returns `completed`, indexing may still be in progress. Look up the receipt using the same identity, original session ID, and `clientRequestId`. For each new write, use a fresh request ID in both the payload and the lookup URL.
+Indexing may continue after the write returns `completed`. Check the receipt with the original session and request IDs. For each new write, change `clientRequestId` in both the payload and the receipt URL.
 
 ```bash
 curl -fsS "http://localhost:8090/api/v1/sessions/session-1/write-requests/alice-001?userId=user-1"
 ```
 
-If `projection_status` is `PENDING`, check the receipt again later. Once `request_status` is `SUCCEEDED`, `writes_completed` is greater than zero, and `projection_status` is `DONE`, search with the same identity and a new session ID.
+If `projection_status` is `PENDING`, check again shortly. Continue once `request_status` is `SUCCEEDED`, `writes_completed` is greater than zero, and `projection_status` is `DONE`.
+
+### 3. Recall the memory in a new session
+
+Keep the same `userId` and switch `sessionId` to `session-2`.
 
 ```bash
-curl -X POST http://localhost:8090/api/v1/compose \
+curl -fsS -X POST http://localhost:8090/api/v1/compose \
   -H "Content-Type: application/json" \
   -d '{"userId": "user-1", "sessionId": "session-2", "query": "What does Alice do for work?"}'
 ```
 
-Look for evidence in the returned `messages` that Alice works as a backend engineer. The profile can also supply this information, so use the receipt to verify indexing. Open `/memory-viewer/` to inspect memories and background tasks.
+Check the returned `messages` for evidence that Alice is a backend engineer. You can also inspect memories and background tasks in [Memory Viewer](http://localhost:8090/memory-viewer/).
 
-#### Docker
+---
 
-For a first deployment, run `cp .env.example .env` from the repository root. Skip the copy if `.env` already exists. Configure the root `.env` using the [Docker Compose guide (Chinese)](deploy/compose/README_zh.md), then start the service from the repository root.
+## Core features
 
-```bash
-bash deploy/compose/deploy.sh start
-```
+| Use case | How oGMemory helps |
+| --- | --- |
+| Cross-session memory | Extract facts and preferences from conversations, track writes, and recall relevant details in later sessions. |
+| Long conversations and tool calls | Retrieve summaries or full text and compress older turns. Supported hosts can store large tool results separately and fetch them on demand. |
+| Experience and skills | Learn tool usage and distill reusable skills from completed tasks. Enable each capability independently. |
+| Team collaboration | Manage members, shared sources, and permissions in team spaces. Requires a SQL metadata connection, role controls, and a privileged key. |
+| Graphs and multimodal memory | Organize memories by relationship and scene and process documents, images, audio, and video. Some vision operators use mock backends by default. |
+| Operations and migration | Inspect memories and tasks in Memory Viewer, migrate data using snapshots, and optionally track usage and manage quotas. |
 
-#### Python SDK
-
-This example uses `MemoryService`. For direct access to `MemoryWriteAPI` or `ReadAPI`, see the [Python API reference](docs/integrations/apis/python-api_en.md).
-
-```python
-from providers.unified_config import OgMemConfig
-from server.memory_service import MemoryService
-
-memory = MemoryService(config=OgMemConfig.load("config/ogmem.yaml"))
-try:
-    result = memory.after_turn({
-        "userId": "user-1",
-        "sessionId": "sdk-demo",
-        "messages": [
-            {"role": "user", "content": "My name is Alice. I am a backend engineer and live in London."},
-            {"role": "assistant", "content": "Hello, Alice!"},
-        ],
-        "forceExtract": True,
-        "wait": True,
-    })
-    print(result["status"])
-finally:
-    memory.shutdown()
-```
-
-#### HTTP API reference
-
-| Endpoint | Method | Description |
-| ---- | ---- | ---- |
-| `/api/v1/compose` | POST | Retrieve memories and return context for this turn |
-| `/api/v1/after_turn` | POST | Buffer new messages and extract and write memories when conditions are met |
-| `/api/v1/sessions/{id}/write-requests/{request_id}` | GET | Look up a write receipt by request ID |
-| `/api/v1/ingest` | POST | Ingest one message |
-| `/api/v1/ingest_batch` | POST | Ingest a batch of messages |
-| `/api/v1/prefetch` | POST | Cache candidates in `SessionTopicBuffer` before composition |
-| `/api/v1/prepare_compaction` | POST | Extract incremental changes before compaction and return a single-use `prepareToken` |
-| `/api/v1/compact` | POST | Commit and archive the session synchronously and return compacted context. Accepts `prepareToken` |
-| `/api/v1/bootstrap` | POST | Acknowledge session initialization. `compose` loads the profile |
-| `/api/v1/dispose` | POST | Process remaining messages and release resources as needed. Background extraction may finish later |
-| `/api/v1/sessions/{id}/messages` | POST | Add messages to the session buffer |
-| `/api/v1/sessions/{id}/commit` | POST | Commit the session |
-| `/api/v1/sessions/{id}` | GET | Get session state |
-| `/api/v1/sessions/{id}/context` | GET | Get assembled session context |
-| `/api/v1/session_working_set` | GET/POST | List active sessions by access time |
-| `/api/v1/evict_idle_sessions` | POST | Evict sessions idle for longer than `maxIdleSeconds` |
-| `/api/v1/health` | GET | Check service health |
-| `/api/v1/admin/*` | Various | Manage tenants |
-
-### Configuration
-
-These fallback values apply when the service has no setting for an option. The sample YAML, local wizard, and container templates may supply different values. Run `ogmem config show` to inspect your configuration. See the [full configuration reference](docs/OGMEMORY_ENV_en.md).
-
-| Variable | Default | Description |
-| ---- | ---- | ---- |
-| `OGMEM_API_KEY` | — | OpenAI-compatible LLM API key |
-| `OGMEM_BASE_URL` | — | Custom LLM API base URL |
-| `OGMEM_LLM_MODEL` | `gpt-4o-mini` | Model for extraction and classification |
-| `OGMEM_EMBEDDING_MODEL` | `text-embedding-ada-002` | Embedding model for vector indexing |
-| `OGMEM_EMBEDDING_API_KEY` | — | Separate embedding key. Defaults to `OGMEM_API_KEY` |
-| `VECTOR_DB_TYPE` | `chroma` | `memory` / `chroma` / `opengauss` / [milvus](docs/integrations/backends/milvus_en.md) |
-| `STORAGE_BACKEND` | `agfs` | `agfs` or `sql`. The local wizard defaults to SQL |
-| `SQL_DIALECT` | [Dialect selection](docs/OGMEMORY_ENV_en.md#sql-dialect-selection) | Use PG mode for new openGauss databases created manually. Existing A-mode databases remain supported |
-| `STORAGE_DB_CONNECTION_STRING` | — | SQL primary storage connection string. Also accepts the legacy name `SQL_CONNECTION_STRING` |
-| `OGMEM_HTTP_PORT` | `8090` | HTTP listening port |
-| `OGMEM_CONFIG` | Project `config/ogmem.yaml` or `/etc/ogmem/config.yaml` | Service configuration path |
-| `OGMEM_EXTRACTION_MODE` | Usually `fast` | Set `fast`, `eager`, or `lazy` explicitly or use [automatic selection](#memory-extraction-modes) |
-| `OGMEM_AFTER_TURN_THRESHOLD` | `400` | Pending token count that triggers automatic extraction in `after_turn` |
-| `OGMEM_ROLLING_COMPRESS_ENABLED` | `true` | Enable Layer 2 rolling session compression |
-| `OGMEM_ROLLING_COMPRESS_FALLBACK_ENABLED` | `false` | Fall back to rule-based compression when LLM compression is unavailable |
-| `OGMEM_COMPACT_PREPARE_TOKEN_TTL` | `300` | Lifetime of `prepareToken` in seconds |
-| `OGMEM_ARCHIVE_MAX_COUNT` | `10` | Target archive count after merging |
-| `OGMEM_ARCHIVE_MERGE_THRESHOLD` | `10` | Archive count that triggers a merge |
-| `OGMEM_PREFETCH_ENABLED` | `false` | Allow server-side prefetch. For OpenClaw, also enable `prefetchEnabled` or set `OGMEM_PREFETCH_ENABLED=true` in the plugin |
-| `OGMEM_PREFETCH_TOP_K` | `5` | Maximum number of candidates to prefetch |
-| `OGMEM_SESSION_STATE_BRIDGE_ENABLED` | `true` | Sync persisted `SessionState` to `SessionWindowState` |
-| `OGMEM_SESSION_STATE_SYNC_INTERVAL_TURNS` | `1` | Minimum number of turns between state synchronizations |
-
-### Repository layout
-
-[Source tree](docs/architecture/README.md#13-repository-layout-29-top-level-directories) · [Documentation](docs/README.md) · [Client integrations](docs/integrations/README.md)
+[Feature overview](docs/features_en.md) · [Feature guides](docs/guides/README.md)
 
 ---
 
@@ -555,53 +408,15 @@ Support for automatic recall, write-back, compaction, execution traces, and skil
 
 ---
 
-## Implementation status
+## Documentation
 
-### Benchmark results (LoCoMo10)
-
-**LoCoMo accuracy was 90.39% (1,392 correct answers out of 1,540 questions)** with `deepseek-v4.1-flash-1214` and `BGE-M3` embeddings. See [`tests/e2e/`](tests/e2e/) for the evaluation framework.
-
-### Implemented capabilities
-
-| Component | Capabilities |
-| ---- | ---- |
-| Core models and interfaces | Type definitions, URI parsing, caller identity, and authorization scope |
-| ContextFS | SQL or AGFS storage with backend-specific version checks and concurrency controls |
-| Extraction pipeline | Fast, Eager, Lazy, a separate deterministic engine, and a YAML-based SchemaRegistry |
-| Write path | Category-specific policies, durable receipts, retries, and recovery |
-| Hierarchical retrieval | QueryPlanner, hierarchical expansion or direct L2 search, optional hybrid search and decision models |
-| Asynchronous indexing | Outbox processing, index updates, and repair |
-| External adapters | LLMs, embeddings, independent decision models, and multiple index backends |
-| Service layer | MemoryWriteAPI, ReadAPI, and tenant isolation |
-| HTTP REST API | Flask, authentication, RBAC, and session management |
-| Sessions | SessionManager, SessionTopicBuffer, RollingCompressor, SessionCompressor, persistent SessionState, and ArchiveMerger |
-| Context compression | Two-phase compaction, `prepareToken` expiration, rolling compression, and background archiving after `after_turn` |
-| [Tool results](features/tool_result_externalization/README.md) | Store large results externally and fetch the original content on demand. Requires host support |
-| [Experience and skills](docs/features_en.md#skill-learning--reuse) | Enable tool learning and skill distillation independently for completed traces. Skill distillation on AGFS requires a single worker |
-| [Graphs and scenes](docs/features_en.md#memory-relationship-network) | SQL text relation graphs, heterogeneous memory graphs, scene aggregation and retrieval. Text relation graphs require SQL primary storage |
-| [Memory maintenance](docs/features_en.md#dreaming-background-consolidation) | Optional background consolidation with Dreaming |
-| [Team spaces](docs/features_en.md#memory-sharing--access-control) | Manage members, sources, and permissions. Requires a SQL metadata connection, role controls, and a privileged key |
-| [Code and knowledge bases](docs/features_en.md#code-understanding--editing) | Sync, search, and edit code in allowed directories. External document management requires RAGFlow, SQL, and role controls |
-| [Multimodal memory and M3](docs/features_en.md#multimodal-memory) | Document, image, audio, and video operators and video pipelines. Some vision operators default to mock backends |
-| [Workspaces](docs/features_en.md#interactive-workspaces-memory-viewer--memorybot) | Inspect memories and tasks in Memory Viewer. Optional memoryBot requires a SQL connection and AGFS file storage |
-| [Billing and quotas](docs/features_en.md#billing--quotas-memory-credits) | Optional Memory Credits ledger, usage tracking, and quotas |
-| [Migration](docs/deployment/memory-migration_en.md) | Snapshot export, preflight checks, import, and recovery. Online migration requires ROOT and imports require a maintenance window |
-| [Testing](docs/testing/README.md) | Contract, unit, integration, and end-to-end tests |
-
-### Documentation
-
-| Document | Description |
-| ---- | ---- |
-| [Documentation hub](docs/README.md) | Starting points by role |
-| [Feature guides](docs/guides/README.md) | Guides to the memory lifecycle, retrieval, skills, graphs, scenes, code, knowledge bases, multimodal memory, team spaces, and workspaces |
-| [Feature overview](docs/features_en.md) | Capabilities and configuration |
-| [Configuration reference](docs/OGMEMORY_ENV_en.md) | YAML settings and environment variables |
-| [Quick start](docs/QUICKSTART.md) | Local installation, startup, and cross-session verification |
-| [Client integration guide](docs/integrations/README.md) | REST, Python, MCP, and agent plugins |
-| [Deployment guide](docs/deployment/deployment_operations_guide_en.md) | Production deployment |
-| [OpenClaw with oGMemory Context Engine](docs/deployment/openclaw_context_engine_quickstart.md) | Single-host deployment and verification |
-| [OpenClaw dual integration (Chinese)](deploy/ogmem_opengauss_deploy.md) | Deploy the bundled Context Engine, configure MCP separately, and verify both integrations |
-| [Benchmarks](tests/e2e/) | LoCoMo evaluation framework |
+| Task | Resources |
+| --- | --- |
+| Install and configure | [Local setup](docs/QUICKSTART.md) · [Configuration](docs/OGMEMORY_ENV_en.md) · [Docker Compose (Chinese)](deploy/compose/README_zh.md) |
+| Connect an application | [Client integrations](docs/integrations/README.md) · [HTTP API](docs/integrations/apis/http-rest_en.md) · [Python SDK](docs/integrations/apis/python-api_en.md) |
+| Set up OpenClaw | [Single-host deployment](docs/deployment/openclaw_context_engine_quickstart.md) · [Context Engine and MCP (Chinese)](deploy/ogmem_opengauss_deploy.md) |
+| Deploy and migrate | [Deployment guide](docs/deployment/deployment_operations_guide_en.md) · [Memory migration](docs/deployment/memory-migration_en.md) |
+| Develop and evaluate | [Architecture](docs/architecture/README.md) · [Testing](docs/testing/README.md) · [LoCoMo framework](tests/e2e/) · [SWE-bench Lite guide and scripts (Chinese)](benchmarks/swebench/README.md) |
 
 ---
 
@@ -639,10 +454,7 @@ Support for automatic recall, write-back, compaction, execution traces, and skil
 - oGMemory supports SQL or AGFS for persistent memory and session data.
 - [AI Agent Memory Architectures](https://zylos.ai/research/2026-03-09-multi-agent-memory-architectures-shared-isolated-hierarchical) — Zylos Research, 2026
 
-## SWE-bench reference workflow
-
-See the [SWE-bench Lite guide and scripts (Chinese)](benchmarks/swebench/README.md) to compare the baseline with oGMemory using openGauss SQL storage. The guide covers single-task checks, batch runs, official scoring, and usage reporting.
-
 ## License
 
-The repository uses the [Mulan Permissive Software License, Version 2](LICENSE). The [Python package metadata](pyproject.toml) currently lists Apache-2.0. These declarations differ.
+- The main oGMemory project uses the [Mulan Permissive Software License, Version 2 (MulanPSL-2.0)](LICENSE).
+- The AGFS file storage component uses the [Apache License 2.0](agfs/README.md#license).

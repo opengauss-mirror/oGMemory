@@ -8,10 +8,9 @@
 三级分层检索。一个虚拟文件系统。<br>
 降低 Token 消耗。保持信号密度。跨越会话边界。
 
-[English](README.md) | 中文
+[English](README.md) · 中文
 
-文档总览：[docs/README_zh.md](docs/README_zh.md)<br>
-[快速开始](#快速开始) · 客户端接入：[docs/integrations/README_zh.md](docs/integrations/README_zh.md)
+[文档总览](docs/README_zh.md) · [快速开始](#快速开始) · [客户端接入](docs/integrations/README_zh.md) · [部署指南](docs/deployment/deployment_operations_guide.md) · [评测结果](#ogmemory-评测效果)
 
 </div>
 
@@ -319,11 +318,15 @@ Mem0 的版本差异见[工作原理](https://docs.mem0.ai/core-concepts/how-it-
 
 ## oGMemory 评测效果
 
-在 openEuler 24.03 LTS SP5 的 LoCoMo 长期记忆问答测试中，与使用原生 MemoryCore 的 OpenClaw 相比，接入 oGMemory 的方案多答对 143 题，**准确率从 81.10% 提高到 90.39%**，问答阶段 Token 用量减少 81.82%。
+在 openEuler 24.03 LTS SP5 上，OpenClaw 接入 oGMemory 后，在 1,540 道 LoCoMo 长期记忆问答题中多答对 143 道，**准确率从 81.10% 提高到 90.39%**，问答阶段 Token 用量减少 **81.82%**。
 
-问答阶段的 Token 总用量（含缓存读取）从 285,394,226 降至 51,874,149，每题平均消耗从 185,321 Token 降至 33,685 Token。
+| 指标 | OpenClaw + 原生 MemoryCore | OpenClaw + oGMemory |
+| --- | ---: | ---: |
+| 答对题数 | 1,249 | 1,392 |
+| 问答阶段 Token 总量（含缓存读取） | 285,394,226 | 51,874,149 |
+| 每题平均 Token 用量 | 185,321 | 33,685 |
 
-本次测试使用 OpenClaw `2026.6.9` 和 oGMemory `64dd0bbe`。两组使用相同的数据集和模型，但执行器、提示词路径、记忆访问方式和工具权限有所不同。结果反映两套方案在本次测试中的整体差异。Token 对比仅覆盖问答阶段，历史注入、记忆侧模型调用、判分和向量化用量均不计入统计。
+本次测试使用 OpenClaw `2026.6.9`、oGMemory `64dd0bbe`、语言模型 `deepseek-v4.1-flash-1214` 和嵌入模型 `BGE-M3`。两组使用相同的数据集和模型，但执行器、提示词路径、记忆访问方式和工具权限有所不同。结果反映两套方案在本次测试中的整体差异。Token 对比仅覆盖问答阶段，历史注入、记忆侧模型调用、判分和向量化用量均不计入统计。
 
 数据来源为 [openEuler QA PR !1611 的 oGMemory 特性测试报告](https://gitcode.com/openeuler/QA/pull/1611)，详见第 4.3.1 节和附录 6.1。
 
@@ -331,112 +334,27 @@ Mem0 的版本差异见[工作原理](https://docs.mem0.ai/core-concepts/how-it-
 
 ## 快速开始
 
-### 前置条件
+在本地写入 Alice 的职业信息，再用新会话验证能否召回。请准备 Python 3.11+、已启动且可连接的 openGauss 数据库，以及语言模型和嵌入模型的服务地址与密钥。建库步骤和 PostgreSQL 配置见[本地安装指南](docs/QUICKSTART_zh.md)，容器部署见 [Docker 快速启动](docs/deployment/docker_deployment_guide.md#docker-快速启动)。
 
-- **Python 3.11+**
-- **数据库**　本地向导默认使用已启动的 openGauss，也可使用启用了 [pgvector](https://github.com/pgvector/pgvector) 的 PostgreSQL。
-- **模型服务**　以下向量检索示例需要 LLM 与 Embedding 端点和凭据，向量维度应与模型输出匹配。
-- **Docker**（可选，用于容器化部署）
+### 1. 安装并启动服务
 
-### 安装
+在 Bash 中执行以下命令。向导中保留默认的 openGauss 存储和向量检索选项，填写数据库连接及模型信息。向量维度须与嵌入模型输出一致。首次使用空库时确认初始化表，然后选择启动服务。
 
 ```bash
 git clone --branch master https://gitcode.com/opengauss/oGMemory.git && cd oGMemory
 python3 -m venv .venv && source .venv/bin/activate
 python -m pip install -e .
-```
-
-#### 方式 A：本地 openGauss 模式（默认）
-
-```bash
 ogmem onboard --mode local
-# 仅在向导中跳过启动时执行
-ogmem start local -d
 ogmem status
 ```
 
-请先单独启动 openGauss。向导会在写入配置前检查能否连接数据库。local 模式启动时会先检查
-配置中的 SQL 数据库，再启动 ContextEngine。SQL 模式下启动和停止服务不会操作 AGFS。
-使用自定义配置时，为 `ogmem start local` 传入 `-c /path/to/ogmem.yaml`；停止命令
-会读取已验证的进程记录，无需再次传入配置路径。
+若跳过启动，请运行 `ogmem start local -d`。以下命令使用默认端口，适用于未启用角色控制的本地环境。启用角色控制后，请按 [HTTP 接入指南](docs/integrations/apis/http-rest.md) 为所有请求添加认证和身份信息。
 
-如需使用 Chroma/AGFS 本地文件模式，先运行 `python -m pip install -e '.[chroma]'` 安装 Chroma 依赖，再为 `ogmem onboard` 指定 `--vector-db chroma --storage-backend agfs`。详见 [AGFS 与 CacheFS 配置](docs/OGMEMORY_ENV.md#agfs-与-cachefs-配置agfs)。
-
-默认的 AGFS HTTP 模式需要本机已有 AGFS 服务（默认端口 `1833`），或可执行的 `agfs/build/agfs-server`。若未运行 AGFS，请先安装 Go 和 Make，在仓库根目录执行 `make -C agfs build`。CLI 会在启动时按需拉起服务。
-
-Docker 模式会直接复用仓库中的 `deploy/user-quickstart/deploy.sh`，
-包括 openGauss、oGMemory、MCP、持久化目录和 OpenClaw 的检查与启动流程。
-当前 quickstart 镜像和宿主机脚本要求 ARM64 Linux、Docker、Bash、`ss` 和常用 GNU 命令行工具。
-
-将 `EMBEDDING_DIMENSION` 设为所选模型实际输出的维度。例如，模型返回 1024 维向量时，执行 `export EMBEDDING_DIMENSION=1024`。示例使用宿主机端口 `18090`，避免与本地服务的 `8090` 冲突。若端口已占用，请将 `--port` 改为空闲端口。
-
-```bash
-ogmem onboard --non-interactive --mode docker --provider openai --api-key "$LLM_API_KEY" \
-  --base-url "$LLM_BASE_URL" --model "$LLM_MODEL" \
-  --embedding-provider openai --embedding-api-key "$EMBEDDING_API_KEY" \
-  --embedding-base-url "$EMBEDDING_BASE_URL" \
-  --embedding-model "$EMBEDDING_MODEL" --embedding-dimension "$EMBEDDING_DIMENSION" --port 18090
-```
-
-上面的非交互命令会在预检通过后启动容器。如需先生成配置、稍后启动，运行
-`ogmem onboard --mode docker`，并在提示是否启动时选择否。
-Docker 模式支持 OpenAI、Volcengine、DashScope 和智谱。DashScope/智谱 Embedding 使用
-OpenAI 兼容适配器，会保留填写的地址和密钥。Mock provider 仅支持 local 模式。
-智谱默认的 `embedding-3` 配置使用模型原生的 2048 维。配置中的维度必须与服务
-返回的向量维度一致。仅修改该数值不会改变模型服务实际输出的维度。
-
-##### 非交互模式（CI / 自动化）
-
-```bash
-python -m pip install -e '.[chroma]'
-ogmem onboard --non-interactive --mode local \
-  --provider openai --api-key "$LLM_API_KEY" \
-  --base-url "$LLM_BASE_URL" --model "$LLM_MODEL" \
-  --embedding-provider openai --embedding-api-key "$EMBEDDING_API_KEY" \
-  --embedding-base-url "$EMBEDDING_BASE_URL" --embedding-model "$EMBEDDING_MODEL" \
-  --embedding-dimension "$EMBEDDING_DIMENSION" --vector-db chroma \
-  --storage-backend sql --sql-dialect opengauss \
-  --db-connection "$DB_CONNECTION"
-```
-
-#### 方式 B：PostgreSQL 模式（直连 SQL 存储）
-
-**1. 安装并配置 PostgreSQL**
-
-```bash
-# Ubuntu / Debian，扩展包版本须匹配本机 PostgreSQL
-sudo apt-get install postgresql-16 postgresql-16-pgvector
-sudo service postgresql start
-sudo -u postgres createdb ogmemory
-sudo -u postgres psql -d ogmemory -c "CREATE EXTENSION IF NOT EXISTS vector;"
-```
-
-macOS 可运行 `brew install postgresql@16 pgvector` 和 `brew services start postgresql@16` 完成安装与启动，再以本机数据库管理员身份建库并启用扩展。请先确认扩展与已安装的数据库版本匹配。
-
-**2. 配置连接**
-
-将 `DB_CONNECTION` 设为应用可用的 PostgreSQL 连接串。向导用 `opengauss` 标识兼容 pgvector 的向量后端，主存储方言选 `postgresql`。
-
-```bash
-ogmem onboard --mode local --storage-backend sql --sql-dialect postgresql \
-  --vector-db opengauss --db-connection "$DB_CONNECTION" \
-  --vector-db-connection "$DB_CONNECTION"
-ogmem status
-```
-
-### 使用
-
-#### HTTP 服务（推荐）
-
-若向导未启动服务，请按配置执行 `ogmem start local -d`。SQL 模式会检查数据库连接，仅 AGFS 的 HTTP 传输模式会检查并按需启动 AGFS。
-
-以下示例适用于未启用角色控制的本地开发环境。使用 Docker 部署或启用角色控制时，请参阅 [HTTP 接入指南](docs/integrations/apis/http-rest.md) 配置认证信息，并确保写入、回执查询和召回使用相同的身份。
+### 2. 写入对话并检查回执
 
 ```bash
 curl -fsS http://localhost:8090/api/v1/health
-
-# 写入短对话并触发抽取
-curl -X POST http://localhost:8090/api/v1/after_turn \
+curl -fsS -X POST http://localhost:8090/api/v1/after_turn \
   -H "Content-Type: application/json" \
   -d '{
     "userId": "user-1", "sessionId": "session-1",
@@ -446,113 +364,42 @@ curl -X POST http://localhost:8090/api/v1/after_turn \
       {"role": "assistant", "content": "你好 Alice！"}
     ]
   }'
-
 ```
 
-`accumulating` 表示消息仍在缓冲区。即使 `wait: true` 返回 `completed`，索引也可能仍在更新。用相同身份、原会话 ID 和 `clientRequestId` 查询本次写入回执。每次新写入请更换请求 ID，并同步修改查询地址。
+即使写入返回 `completed`，索引也可能仍在更新。用原会话和请求 ID 查询回执。再次写入时请更换 `clientRequestId`，并同步修改查询地址。
 
 ```bash
 curl -fsS "http://localhost:8090/api/v1/sessions/session-1/write-requests/alice-001?userId=user-1"
 ```
 
-若 `projection_status` 为 `PENDING`，稍后重新查询回执。确认 `request_status` 为 `SUCCEEDED`、`writes_completed` 大于 0 且 `projection_status` 为 `DONE` 后，使用同一身份和新的会话 ID 搜索记忆。
+若 `projection_status` 为 `PENDING`，请稍后重复查询。确认 `request_status` 为 `SUCCEEDED`、`writes_completed` 大于 0 且 `projection_status` 为 `DONE` 后继续。
+
+### 3. 在新会话中召回记忆
+
+保持 `userId` 不变，将 `sessionId` 换为 `session-2`。
 
 ```bash
-curl -X POST http://localhost:8090/api/v1/compose \
+curl -fsS -X POST http://localhost:8090/api/v1/compose \
   -H "Content-Type: application/json" \
   -d '{"userId": "user-1", "sessionId": "session-2", "query": "Alice 是做什么工作的"}'
 ```
 
-在返回的 `messages` 中查找 Alice 从事后端开发的证据。这些信息也可能来自用户档案，索引状态以回执为准。可在服务的 `/memory-viewer/` 页面查看记忆与后台任务。
+检查返回的 `messages` 中是否提到 Alice 从事后端开发。也可以打开 [Memory Viewer](http://localhost:8090/memory-viewer/) 查看记忆和后台任务。
 
-#### Docker
+---
 
-首次部署时，在仓库根目录执行 `cp .env.example .env`。若已有 `.env`，请保留现有文件。按 [Docker Compose 部署指南](deploy/compose/README_zh.md) 填写根目录的 `.env`，然后在根目录启动服务。
+## 核心特性
 
-```bash
-bash deploy/compose/deploy.sh start
-```
+| 使用场景 | oGMemory 如何处理 |
+| --- | --- |
+| 跨会话记忆 | 从对话中提取偏好和事实，记录写入状态，在后续会话中按需召回。 |
+| 长对话与工具调用 | 分层检索摘要和原文，滚动压缩历史。宿主支持时可外置大型工具结果，按需取回。 |
+| 经验与技能 | 从已完成的任务中学习工具用法、提炼可复用技能。两项可分别启用。 |
+| 团队协作 | 按团队空间管理成员、共享来源和访问权限，需要 SQL 元数据连接、角色控制和特权密钥。 |
+| 图谱与多模态记忆 | 按关系和场景组织记忆，处理文档、图片、音频和视频。部分视觉算子默认使用模拟后端。 |
+| 运维与迁移 | 在 Memory Viewer 查看记忆与任务，通过快照迁移数据。可选配用量统计与配额管理。 |
 
-#### Python SDK
-
-以下示例使用 `MemoryService`。如需直接调用 `MemoryWriteAPI` 或 `ReadAPI`，请参阅 [Python API 完整参考](docs/integrations/apis/python-api.md)。
-
-```python
-from providers.unified_config import OgMemConfig
-from server.memory_service import MemoryService
-
-memory = MemoryService(config=OgMemConfig.load("config/ogmem.yaml"))
-try:
-    result = memory.after_turn({
-        "userId": "user-1",
-        "sessionId": "sdk-demo",
-        "messages": [
-            {"role": "user", "content": "我叫 Alice，是一名后端工程师，住在伦敦。"},
-            {"role": "assistant", "content": "你好 Alice！"},
-        ],
-        "forceExtract": True,
-        "wait": True,
-    })
-    print(result["status"])
-finally:
-    memory.shutdown()
-```
-
-#### HTTP API 参考
-
-| 端点 | 方法 | 说明 |
-| ---- | ---- | ---- |
-| `/api/v1/compose` | POST | 搜索记忆，返回当前轮次上下文 |
-| `/api/v1/after_turn` | POST | 缓冲新消息，满足条件时抽取并写入 |
-| `/api/v1/sessions/{id}/write-requests/{request_id}` | GET | 查询带请求 ID 的写入回执 |
-| `/api/v1/ingest` | POST | 单条消息写入 |
-| `/api/v1/ingest_batch` | POST | 批量消息写入 |
-| `/api/v1/prefetch` | POST | 在 compose 前预取候选记忆并暂存到 SessionTopicBuffer |
-| `/api/v1/prepare_compaction` | POST | 执行 compact 前增量抽取，返回一次性 `prepareToken` |
-| `/api/v1/compact` | POST | 同步提交/归档会话并返回压缩上下文；支持 `prepareToken` |
-| `/api/v1/bootstrap` | POST | 确认会话初始化请求，用户档案由 `compose` 加载 |
-| `/api/v1/dispose` | POST | 处理剩余消息并按需释放会话资源，后台抽取可能在接口返回后完成 |
-| `/api/v1/sessions/{id}/messages` | POST | 向会话缓冲区添加消息 |
-| `/api/v1/sessions/{id}/commit` | POST | 提交会话 |
-| `/api/v1/sessions/{id}` | GET | 获取会话状态 |
-| `/api/v1/sessions/{id}/context` | GET | 获取组装后的会话上下文 |
-| `/api/v1/session_working_set` | GET/POST | 查看按访问时间排序的活跃会话 |
-| `/api/v1/evict_idle_sessions` | POST | 按 `maxIdleSeconds` 淘汰空闲会话 |
-| `/api/v1/health` | GET | 健康检查 |
-| `/api/v1/admin/*` | 多种方法 | 租户管理 |
-
-### 配置
-
-下表列出服务缺少配置时的回退值。参考 YAML、本地向导和容器模板可能另有设置。用 `ogmem config show` 查看当前配置，完整参考见 [docs/OGMEMORY_ENV.md](docs/OGMEMORY_ENV.md)。
-
-| 变量 | 默认值 | 说明 |
-| ---- | ------ | ---- |
-| `OGMEM_API_KEY` | — | LLM API 密钥（OpenAI 兼容） |
-| `OGMEM_BASE_URL` | — | 自定义 LLM API 基础 URL |
-| `OGMEM_LLM_MODEL` | `gpt-4o-mini` | 抽取 + 分类使用的 LLM 模型 |
-| `OGMEM_EMBEDDING_MODEL` | `text-embedding-ada-002` | 向量索引使用的嵌入模型 |
-| `OGMEM_EMBEDDING_API_KEY` | — | 嵌入 API 独立密钥（缺省回退 `OGMEM_API_KEY`） |
-| `VECTOR_DB_TYPE` | `chroma` | `memory` / `chroma` / `opengauss` / [milvus](docs/integrations/backends/milvus.md) |
-| `STORAGE_BACKEND` | `agfs` | `agfs` 或 `sql`，本地向导默认选择 SQL |
-| `SQL_DIALECT` | [方言选择规则](docs/OGMEMORY_ENV.md#sql-方言选择) | 手动新建 openGauss 库推荐 PG 模式，已有 A 库可继续使用。 |
-| `STORAGE_DB_CONNECTION_STRING` | — | SQL 主存储连接串，兼容旧名 `SQL_CONNECTION_STRING` |
-| `OGMEM_HTTP_PORT` | `8090` | HTTP 服务监听端口 |
-| `OGMEM_CONFIG` | 项目 `config/ogmem.yaml` 或 `/etc/ogmem/config.yaml` | 服务配置路径 |
-| `OGMEM_EXTRACTION_MODE` | 通常为 `fast` | 可显式指定 `fast`、`eager`、`lazy`，自动选择条件见[记忆抽取模式](#记忆抽取模式) |
-| `OGMEM_AFTER_TURN_THRESHOLD` | `400` | 触发 after_turn 自动抽取的待处理 Token 阈值 |
-| `OGMEM_ROLLING_COMPRESS_ENABLED` | `true` | 启用 Layer 2 滚动会话压缩 |
-| `OGMEM_ROLLING_COMPRESS_FALLBACK_ENABLED` | `false` | LLM 压缩不可用时回退到基于规则的压缩 |
-| `OGMEM_COMPACT_PREPARE_TOKEN_TTL` | `300` | `prepareToken` 有效期，单位秒 |
-| `OGMEM_ARCHIVE_MAX_COUNT` | `10` | 归档合并后的目标数量 |
-| `OGMEM_ARCHIVE_MERGE_THRESHOLD` | `10` | 触发归档合并的数量阈值 |
-| `OGMEM_PREFETCH_ENABLED` | `false` | 允许服务端预取记忆。使用 OpenClaw 时，插件端也需开启 `prefetchEnabled` 或设置 `OGMEM_PREFETCH_ENABLED=true` |
-| `OGMEM_PREFETCH_TOP_K` | `5` | 预取候选数量上限 |
-| `OGMEM_SESSION_STATE_BRIDGE_ENABLED` | `true` | 将持久化 SessionState 同步到 SessionWindowState |
-| `OGMEM_SESSION_STATE_SYNC_INTERVAL_TURNS` | `1` | SessionState 桥接同步的最小轮次间隔 |
-
-### 仓库结构
-
-[源码目录](docs/architecture/repository-layout.md) · [文档总览](docs/README.md) · [客户端接入](docs/integrations/README_zh.md)
+[特性总览](docs/features.md) · [配置与使用指南](docs/guides/README_zh.md)
 
 ---
 
@@ -566,53 +413,15 @@ oGMemory 可通过原生插件接入 Agent 的执行流程，在回答前自动�
 
 ---
 
-## 实现状态
+## 文档
 
-### 基准测试结果（LoCoMo10）
-
-**LoCoMo 基准测试：1,540 道题准确率 90.39%（答对 1,392 道）**（LLM：`deepseek-v4.1-flash-1214`，Embedding 模型：`BGE-M3`）。评测框架见 [`tests/e2e/`](tests/e2e/)。
-
-### 已实现的能力
-
-| 组件 | 核心能力 |
-| ---- | -------- |
-| 核心模型与接口 | 类型定义、URI 解析、请求身份与授权范围 |
-| ContextFS | SQL 或 AGFS 主存储，按后端提供版本检查与并发控制 |
-| 抽取管线 | Fast、Eager、Lazy、独立的确定性抽取引擎与 YAML SchemaRegistry |
-| 写入链路 | 分类写入、持久化回执、重试与恢复 |
-| 分层检索 | QueryPlanner、分层展开或直接 L2 检索，可选混合检索与决策模型 |
-| 异步索引 | Outbox 事件处理、索引更新与修复 |
-| 外部能力适配 | LLM、Embedding、独立决策模型及多种索引后端 |
-| Service 层 | MemoryWriteAPI、ReadAPI、多租户隔离 |
-| HTTP REST API | Flask 服务、认证/RBAC、会话管理 |
-| 会话管理 | SessionManager、SessionTopicBuffer、RollingCompressor、SessionCompressor、SessionState 持久化、ArchiveMerger |
-| 上下文压缩 | 两阶段 compact、`prepareToken` 有效期、滚动压缩、after_turn 后台归档 |
-| [工具结果治理](features/tool_result_externalization/README.md) | 按需外置大型结果并回查原文，依赖宿主支持 |
-| [经验与技能](docs/guides/skills-and-agent-memory.md) | 从已完结的执行轨迹学习工具经验、沉淀技能。两项分别启用，AGFS 技能沉淀要求单 worker |
-| [图谱与场景](docs/guides/graph-and-scenes.md) | SQL 文本关系图、异构记忆图、场景聚合与检索。文本关系图需要 SQL 主存储 |
-| [记忆维护](docs/architecture/dreaming.md) | 可选的 Dreaming 后台维护 |
-| [团队空间](docs/guides/spaces-and-rbac.md) | 成员、来源和权限管理。要求 SQL 元数据连接、角色控制和特权密钥 |
-| [代码与知识库](docs/guides/code-and-knowledge.md) | 在允许目录内同步、检索和编辑代码。外部文档管理依赖 RAGFlow、SQL 与角色控制 |
-| [多模态与 M3](docs/guides/multimodal-and-m3.md) | 文档、图片、音视频算子与视频流水线。部分视觉算子默认使用模拟后端 |
-| [工作台](docs/guides/workbench-and-memorybot.md) | Memory Viewer 查看记忆与任务。可选的 memoryBot 需要 SQL 连接和 AGFS 文件后端 |
-| [计费与配额](docs/guides/billing-credits.md) | 可选的 Memory Credits 账本、用量统计与配额管理 |
-| [迁移](docs/deployment/memory-migration.md) | 快照导出、预检、导入和恢复。在线迁移要求 ROOT，导入涉及维护窗口 |
-| [测试](docs/testing/README_zh.md) | 契约、单元、集成与端到端测试 |
-
-### 文档
-
-| 文档 | 说明 |
-| ---- | ---- |
-| [docs/README\_zh.md](docs/README_zh.md) | 文档中心与角色导航 |
-| [特性使用指南](docs/guides/README_zh.md) | 覆盖记忆生命周期、检索治理、技能沉淀、图谱与场景、代码与知识库、多模态、团队空间及工作台的专题操作手册 |
-| [特性能力总览](docs/features.md) | 全特性能力速览与配置参考 |
-| [docs/OGMEMORY\_ENV.md](docs/OGMEMORY_ENV.md) | YAML 与环境变量完整配置参考 |
-| [快速开始](docs/QUICKSTART_zh.md) | 本地安装、启动与跨会话验证 |
-| [客户端 Agent 对接指南](docs/integrations/README_zh.md) | REST、Python、MCP 与 Agent 插件接入汇总 |
-| [部署指南](docs/deployment/deployment_operations_guide.md) | 生产环境部署 |
-| [OpenClaw + oGMemory Context Engine 单机部署](docs/deployment/openclaw_context_engine_quickstart_zh.md) | 单机部署与验证 |
-| [OpenClaw + oGMemory 双接入镜像部署](deploy/ogmem_opengauss_deploy.md) | 一键复用 Context Engine、独立配置 MCP 的验证教程 |
-| [基准测试](tests/e2e/) | LoCoMo 评测框架 |
+| 任务 | 相关文档 |
+| --- | --- |
+| 安装与配置 | [本地安装](docs/QUICKSTART_zh.md) · [配置参考](docs/OGMEMORY_ENV.md) · [Docker Compose](deploy/compose/README_zh.md) |
+| 接入应用 | [客户端接入](docs/integrations/README_zh.md) · [HTTP API](docs/integrations/apis/http-rest.md) · [Python SDK](docs/integrations/apis/python-api.md) |
+| 部署 OpenClaw | [单机部署](docs/deployment/openclaw_context_engine_quickstart_zh.md) · [Context Engine 与 MCP 双接入](deploy/ogmem_opengauss_deploy.md) |
+| 部署与迁移 | [部署指南](docs/deployment/deployment_operations_guide.md) · [记忆迁移](docs/deployment/memory-migration.md) |
+| 开发与评测 | [源码目录](docs/architecture/repository-layout.md) · [测试指南](docs/testing/README_zh.md) · [LoCoMo 评测框架](tests/e2e/) · [SWE-bench Lite 指南与脚本](benchmarks/swebench/README.md) |
 
 ---
 
@@ -650,10 +459,7 @@ oGMemory 可通过原生插件接入 Agent 的执行流程，在回答前自动�
 - oGMemory 支持通过 SQL 或 AGFS 持久化记忆与会话数据。
 - [AI Agent Memory Architectures](https://zylos.ai/research/2026-03-09-multi-agent-memory-architectures-shared-isolated-hierarchical) — Zylos Research, 2026
 
-## SWE-bench 测试参考
-
-参见 [SWE-bench Lite 测试指导与脚本](benchmarks/swebench/README.md)，对比 baseline 与使用 openGauss SQL 后端的 oGMemory，包含单题验证、连续执行、官方评分和用量统计。
-
 ## 许可证
 
-[木兰宽松许可证第 2 版](LICENSE)。当前 [Python 包元数据](pyproject.toml) 声明为 Apache-2.0，两处声明尚未统一。
+- oGMemory 主项目采用[木兰宽松许可证第 2 版（MulanPSL-2.0）](LICENSE)。
+- AGFS 文件存储组件采用 [Apache License 2.0](agfs/README.md#license)。
