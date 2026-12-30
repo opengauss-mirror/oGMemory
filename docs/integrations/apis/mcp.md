@@ -223,27 +223,28 @@ ogmem mcp --transport sse --host 0.0.0.0 --port 8191 --path /mcp
 - **无标识回退**：召回响应中的 `retrieval_id` 与 `item_id` 均为可选字段（清单落盘失败或响应预算不足时会省略并回退基础结果），客户端应先检查二者存在再提交评价，缺少标识时跳过提交。
 - **幂等键约束**：每次新建评价须生成独立的 `event_id`；仅重试同一笔提交时保留原 `event_id` 与相同载荷（复用同一 `event_id` 提交不同内容会被拒绝）。
 
-最小召回 → 反馈示例：
+示例假设用户已确认首条命中有用。请在运行 `main()` 前定义下方函数，并在 `main()` 内的 `await session.initialize()` 之后调用 `await query_and_submit_feedback(session)`。
 
 ```python
 from uuid import uuid4
 
-res = await session.call_tool("ogm_query_memory", {
-    "query": "导出报表步骤", "session_id": "s-1", "include_feedback_ids": True,
-})
-data = res.structured_content or {}
-hits = data.get("hits") or []
-retrieval_id = data.get("retrieval_id")
-item_id = hits[0].get("item_id") if hits else None
-if retrieval_id and item_id:
-    event_id = f"fb-{uuid4().hex}"  # 仅在重试同一笔提交时复用原 event_id 与载荷
-    await session.call_tool("ogm_submit_feedback", {
-        "session_id": "s-1",
-        "assessment": {
-            "event_id": event_id, "subject_type": "item", "subject_id": item_id,
-            "retrieval_id": retrieval_id, "item_id": item_id, "verdict": "useful",
-        },
+async def query_and_submit_feedback(session):
+    res = await session.call_tool("ogm_query_memory", {
+        "query": "导出报表步骤", "session_id": "s-1", "include_feedback_ids": True,
     })
+    data = res.structured_content or {}
+    hits = data.get("hits") or []
+    retrieval_id = data.get("retrieval_id")
+    item_id = hits[0].get("item_id") if hits else None
+    if retrieval_id and item_id:
+        event_id = f"fb-{uuid4().hex}"  # 仅在重试同一笔提交时复用原 event_id 与载荷
+        await session.call_tool("ogm_submit_feedback", {
+            "session_id": "s-1",
+            "assessment": {
+                "event_id": event_id, "subject_type": "item", "subject_id": item_id,
+                "retrieval_id": retrieval_id, "item_id": item_id, "verdict": "useful",
+            },
+        })
 ```
 
 #### `ogm_get_write_request_status`
