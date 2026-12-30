@@ -3433,8 +3433,16 @@ class AGFSContextFS:
     def _matches_archive_snapshot(node: ContextNode, metadata: Mapping, expected_version: int) -> bool:
         from commit.write_receipts import projection_receipts
 
+        created = node_created_at(node.metadata)
+        if created:
+            same_instance = node_created_at(metadata) == created
+        else:
+            # Legacy AGFS nodes can carry a non-ISO business timestamp.
+            raw = node.metadata.get("_storage_created_at") or node.metadata.get("created_at")
+            current = metadata.get("_storage_created_at") or metadata.get("created_at")
+            same_instance = raw is not None and type(current) is type(raw) and current == raw
         return (metadata.get("version") == expected_version
-                and node_created_at(metadata) == node_created_at(node.metadata)
+                and same_instance
                 and projection_receipts(metadata) == projection_receipts(node.metadata))
 
     @contextmanager
@@ -3447,7 +3455,8 @@ class AGFSContextFS:
             outbox.processing_lock(uri, timeout_seconds=5) if outbox is not None else nullcontext()
         ) as lease:
             current = self.read_node(uri, ctx)
-            if not self._matches_archive_snapshot(node, current.metadata, node.metadata["version"]):
+            if (not self._matches_archive_snapshot(node, current.metadata, node.metadata["version"])
+                    or current.metadata.get("updated_at") != node.metadata.get("updated_at")):
                 raise ConcurrentModificationError(uri, node.metadata["version"], current.metadata["version"])
 
             def rollback():
