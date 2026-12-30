@@ -601,6 +601,88 @@ assert.deepEqual(boundaryCalls, [
   },
 ]);
 
+// New hosts pass a transcript target and may expose only asynchronous writes.
+const sessionTarget = {
+  agentId: "main", sessionKey: "agent:main:test", sessionId: "session-test", storePath: "/store",
+};
+const targetParams = {
+  params: { sessionTarget, runtimeContext: { trigger: "manual" } },
+  summary: "summary",
+  tokensBefore: 42,
+};
+const asyncWrites = [];
+const asyncManager = {
+  getLeafId: () => "leaf",
+  getBranch: () => [messageEntry("leaf", "user", "hello")],
+  async appendCustomEntryAsync() {
+    return "marker";
+  },
+  async appendCompactionAsync(summary, firstKeptEntryId, tokensBefore) {
+    asyncWrites.push({ summary, firstKeptEntryId, tokensBefore });
+    return `compact-${asyncWrites.length}`;
+  },
+};
+const targetModule = async () => ({
+  SessionManager: {
+    async openAsync(target) {
+      assert.equal(target, sessionTarget);
+      return asyncManager;
+    },
+  },
+});
+const asyncBoundary = await appendTakeoverCompactionBoundary({
+  ...targetParams,
+  sessionFile: "/tmp/session.jsonl",
+  loadSessionManagerModule: targetModule,
+});
+assert.equal(asyncBoundary.compactionEntryId, "compact-1");
+assert.deepEqual(asyncWrites, [{ summary: "summary", firstKeptEntryId: "marker", tokensBefore: 42 }]);
+
+// Without a marker API the second write must reference the resolved anchor ID.
+delete asyncManager.appendCustomEntryAsync;
+const asyncCheckpoint = await appendTakeoverCompactionBoundary({
+  ...targetParams,
+  params: { runtimeContext: { sessionTarget, trigger: "manual" } },
+  loadSessionManagerModule: targetModule,
+});
+assert.equal(asyncCheckpoint.firstKeptEntryId, "compact-2");
+assert.equal(asyncWrites[2].firstKeptEntryId, "compact-2");
+assert.equal(asyncCheckpoint.compactionEntryId, "compact-3");
+
+let syncRetries = 0;
+asyncManager.appendCompaction = () => { syncRetries += 1; };
+asyncManager.appendCompactionAsync = async () => { throw new Error("write failed"); };
+await assert.rejects(appendTakeoverCompactionBoundary({
+  ...targetParams,
+  loadSessionManagerModule: targetModule,
+}), /write failed/);
+assert.equal(syncRetries, 0);
+
+const legacyBoundary = await appendTakeoverCompactionBoundary({
+  ...targetParams,
+  sessionFile: " /tmp/session.jsonl ",
+  loadSessionManagerModule: async () => ({
+    SessionManager: {
+      open(file) {
+        assert.equal(file, "/tmp/session.jsonl");
+        return createFakeSessionManager([messageEntry("leaf", "user", "hello")], "legacy");
+      },
+    },
+  }),
+});
+assert.equal(legacyBoundary.compactionEntryId, "legacy");
+
+await assert.rejects(appendTakeoverCompactionBoundary({
+  ...targetParams,
+  sessionFile: "/tmp/session.jsonl",
+  loadSessionManagerModule: async () => ({
+    SessionManager: {
+      async openAsync() { throw new Error("open failed"); },
+      open() { assert.fail("must not retry a failed async open"); },
+    },
+  }),
+}), /open failed/);
+
 const assistantAfterToolManager = createFakeSessionManager(
   [
     messageEntry("entry-user", "user", "read the large file"),

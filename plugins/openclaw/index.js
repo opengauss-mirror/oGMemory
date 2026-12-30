@@ -507,6 +507,10 @@ function writeSourceAccepted(result) {
     && ["BUFFERED", "CHECKPOINTED", "ARCHIVED", "RAW_ARCHIVED"].includes(result.source_status);
 }
 
+function writeRequestAccepted(result, expectedRequestId) {
+  return writeSourceAccepted(result) && result.request_id === expectedRequestId;
+}
+
 function writeRequestNeedsPoll(result) {
   return result.retry_action === "poll"
     || (degradedSourceArchived(result) && result.projection_status === "PENDING");
@@ -663,7 +667,7 @@ export async function callHttp(baseUrl, method, params, cfg = {}) {
       if (result.retry_action) result.retryable = result.retry_action === "retry_same_request";
     }
     if (acceptOnly) {
-      if (writeSourceAccepted(result) && result.request_id === params.clientRequestId) return result;
+      if (writeRequestAccepted(result, params.clientRequestId)) return result;
       return {
         ...result, ok: false, accepted: false, retryable: true,
         observation_status: "OBSERVATION_RECEIPT_UNCONFIRMED",
@@ -1263,8 +1267,10 @@ export function createSemanticTurnTracker({
     clear(params = {}) {
       const key = resolveSessionKey(params);
       if (!key) return;
+      const previous = semanticTurns.get(key);
       semanticTurns.delete(key);
       pendingSemanticAssembles.delete(key);
+      return previous;
     },
     clearAll() {
       semanticTurns.clear();
@@ -1925,12 +1931,12 @@ export default {
         return { bucket, result };
       });
     };
-    const firstViewOwnerIdentity = (params = {}) => ({
+    const sessionOwnerIdentity = (params = {}) => ({
       accountId: firstNonEmptyString(params?.accountId, cfg.accountId),
       userId: firstNonEmptyString(params?.userId, cfg.userId),
       agentId: firstNonEmptyString(params?.agentId, cfg.agentId),
     });
-    const firstViewOwnerKey = (identity) => createHash("sha256")
+    const sessionOwnerKey = (identity) => createHash("sha256")
       .update([
         identity.accountId,
         identity.userId,
@@ -1956,8 +1962,8 @@ export default {
         || !cfg.toolResultFirstViewExternalizationEnabled
       ) return null;
       const now = Date.now();
-      const identity = firstViewOwnerIdentity(params);
-      const ownerKey = firstViewOwnerKey(identity);
+      const identity = sessionOwnerIdentity(params);
+      const ownerKey = sessionOwnerKey(identity);
       const mutate = (bucket) => {
         const previous = bucket.leases.get(leaseKey);
         if (previous) {
@@ -2162,8 +2168,33 @@ export default {
     // Context engine registration
     // =======================================================================
 
-    const sessionIdentities = new Map();
-    const sessionAgents = createSessionAgentResolver(cfg.agentId);
+    const sessions = new Map();
+    // A reset can leave retries owned by another engine. Do not keep that engine alive.
+    const detachedRetries = new Set();
+    function pruneDetachedRetries(deleted) {
+      const owner = deleted && sessionOwnerKey(sessionOwnerIdentity(deleted));
+      for (const ref of detachedRetries) {
+        const registration = ref.deref();
+        if (!registration) detachedRetries.delete(ref);
+        else if (deleted && registration.sessionKey === deleted.sessionId) {
+          const { queue } = registration;
+          for (let i = queue.length - 1; i >= 0; i--) {
+            if (sessionOwnerKey(sessionOwnerIdentity(queue[i].params)) === owner) queue.splice(i, 1);
+          }
+          if (!queue.length) registration.release();
+        }
+      }
+    }
+    const sessionFor = (sessionId) => {
+      if (!sessions.has(sessionId)) sessions.set(sessionId, { registrations: new Set(), nextSequence: 0 });
+      return sessions.get(sessionId);
+    };
+    // Keep missing identity distinct from an explicit agent equal to the default.
+    const agentAliases = createSessionAgentResolver("");
+    const sessionAgents = {
+      ...agentAliases,
+      resolve: (params, ctx) => agentAliases.resolve(params, ctx) || cfg.agentId,
+    };
     const withSessionAgent = (params) => ({
       ...params,
       agentId: sessionAgents.resolve(params),
@@ -2191,50 +2222,159 @@ export default {
       });
     }
 
-    const sessionFlushers = new Map();
+    // Different engine instances can drain the same host outbox.
+    const afterTurnFlushChains = new Map();
+    const serializeAfterTurnFlush = (sessionKey, operation) => {
+      const previous = afterTurnFlushChains.get(sessionKey) || Promise.resolve();
+      const run = previous.then(operation, operation);
+      const tail = run.catch(() => null);
+      afterTurnFlushChains.set(sessionKey, tail);
+      void tail.then(() => {
+        if (afterTurnFlushChains.get(sessionKey) === tail) {
+          afterTurnFlushChains.delete(sessionKey);
+        }
+      });
+      return run;
+    };
+    // The host drains pending commits before starting the next turn. Keep the
+    // reset boundary open for that drain, even when dispose already succeeded.
+    let lifecycle;
+    const pendingDeletions = new Map();
+    const boundaryStore = () => lifecycle ??= api.runtime.state.openKeyedStoreV2({
+      namespace: "session-boundaries", retention: "retained",
+    });
+    function boundary(params, deleting = false) {
+      if (!params.sessionId || !api.runtime?.state?.openKeyedStoreV2) return;
+      const identity = sessionOwnerIdentity(params);
+      const key = createHash("sha256").update(sessionOwnerKey(identity)).update(params.sessionId).digest("hex");
+      // Opening the store can itself fail. Never let that prevent a backend DELETE.
+      if (!deleting && !pendingDeletions.has(key) &&
+          (!boundaryStore()?.register || !lifecycle.delete)) return;
+      async function mark(value) {
+        try {
+          await boundaryStore().register(key, value);
+          pendingDeletions.delete(key);
+        } catch (err) {
+          if (!value.deleting && !value.deleted) throw err;
+          pendingDeletions.set(key, value);
+          console.error(`[og-memory] deletion protected in memory only, sessionId=${params.sessionId}: ${err.message}`);
+        }
+      }
+      return {
+        async read() {
+          const pending = pendingDeletions.get(key);
+          if (!pending) return boundaryStore().lookup(key);
+          await mark(pending);
+          return pending;
+        },
+        mark,
+        clear: () => boundaryStore().delete(key),
+        target: { ...identity, sessionId: params.sessionId },
+      };
+    }
+    const settled = result => result?.disposed && (result.flushed === true ||
+      ["session_not_found", "no_pending_messages", "below_token_threshold", "no_user_messages"].includes(result.reason));
+    async function finishReset(fence) {
+      if (!settled(await disposeWithRetry(call, fence.target))) throw new Error("oGMemory reset still pending");
+    }
+    async function enterSession(params, startTurn = false) {
+      const fence = boundary(params);
+      if (!fence) return;
+      await serializeAfterTurnFlush(params.sessionId, async () => {
+        const state = await fence.read();
+        if (!state) return;
+        if (state.deleted || state.deleting) throw new Error("oGMemory session removed");
+        if (state === "dirty" || state === "isolating") {
+          // OpenClaw can still deliver commitTurn when assemble throws.
+          if (startTurn && state === "dirty") await fence.mark("isolating");
+          await finishReset(fence);
+          if (!startTurn && state === "dirty") await fence.mark("closed");
+        }
+        if (startTurn || state === "isolating") await fence.clear();
+      });
+    }
     api.on("session_end", async (event, ctx) => {
-      const sessionId = event?.sessionId || ctx?.sessionId || "";
+      const sessionId = firstNonEmptyString(event?.sessionId, ctx?.sessionId);
       if (!sessionId) {
         sessionAgents.forget(event, ctx);
         return;
       }
-      const reason = event?.reason || "unknown";
-      const deleteRequested = reason === "deleted";
-
-      const savedIdentity = sessionIdentities.get(sessionId);
-      const identity = {
-        accountId: cfg.accountId,
-        userId: cfg.userId,
-        ...savedIdentity,
-        agentId: sessionAgents.resolve(event, ctx),
-      };
+      // Detach before waiting. A reset may immediately reuse both the key and ID.
+      const session = sessionFor(sessionId);
+      sessions.delete(sessionId);
+      for (const registration of session.registrations) registration.detach();
+      session.endingAgent = agentAliases.resolve(event, ctx);
       sessionAgents.forget(event, ctx);
+      if (session.identity && session.endingAgent) session.identity.agentId = session.endingAgent;
+      return serializeAfterTurnFlush(sessionId, () => endSession(sessionId, session, event?.reason));
+    });
+
+    // Run inside the session chain. Each engine keeps its own snapshots and
+    // lifecycle state, but only the earliest ready write can make progress.
+    async function drainSessionWrites(session, { through, cleanup = false } = {}) {
+      const pending = [...session.registrations].flatMap(registration =>
+        registration.queue.filter(item => item.ready && (!through || item.sequence <= through.sequence))
+          .map(item => ({ registration, item })));
+      pending.sort((a, b) => a.item.sequence - b.item.sequence);
+      for (const { registration, item } of pending) {
+        if (registration.queue[0] !== item) continue; // Replaced while awaiting an earlier write.
+        const result = await registration.retry(item, cleanup);
+        if (!cleanup && item === through) return result;
+        if (registration.queue[0] === item) {
+          if (cleanup) return result;
+          // Never report the preceding turn's receipt as the caller's.
+          return { ok: false, retryable: true, status: "earlier_write_pending" };
+        }
+      }
+      if (cleanup) return { ok: true };
+    }
+
+    async function flushDetachedSession(session, reason) {
+      try {
+        return await drainSessionWrites(session, { cleanup: true });
+      } finally {
+        for (const registration of session.registrations) {
+          registration.previousTurn = null;
+          registration.finish(reason);
+        }
+      }
+    }
+
+    async function endSession(sessionId, session, reason = "unknown") {
       console.log(
         `[og-memory] session_end dispose called, sessionId=${sessionId}, reason=${reason}`,
       );
+      let flushed = false;
+      try {
+        const result = await flushDetachedSession(session, reason);
+        flushed = result.ok !== false;
+        if (!flushed) console.error(`[og-memory] session_end deferred, sessionId=${sessionId}: unconfirmed write`);
+      } catch (err) {
+        console.error(`[og-memory] session_end flush failed, sessionId=${sessionId}: ${err.message}`);
+      }
+      // An admitted commit may have supplied its identity while we were waiting.
+      const sessionParams = {
+        sessionId,
+        accountId: cfg.accountId,
+        userId: cfg.userId,
+        agentId: session.endingAgent || cfg.agentId,
+        ...session.identity,
+      };
+      const fence = ["new", "reset", "deleted"].includes(reason) && boundary(sessionParams, reason === "deleted");
+      const removed = { requestId: session.lastAttempt || null };
+      if (fence) await fence.mark(reason === "deleted" ? { ...removed, deleting: true } : "dirty");
       let disposeResult;
       try {
-        const flush = sessionFlushers.get(sessionId);
-        if (flush) {
-          const flushResult = await flush();
-          if (flushResult?.ok === false && flushResult?.retryable !== false) {
-            throw new Error(
-              `pending externalization checkpoints remain for session=${sessionId}`,
-            );
-          }
-        }
-        disposeResult = await disposeWithRetry(call, { sessionId, ...identity });
+        if (flushed) disposeResult = await disposeWithRetry(call, sessionParams);
+        if (fence && reason !== "deleted" && settled(disposeResult)) await fence.mark("closed");
       } catch (err) {
-        console.error(
-          `[og-memory] session_end dispose failed, sessionId=${sessionId}: ${err.message}`,
-        );
+        console.error(`[og-memory] session_end dispose failed, sessionId=${sessionId}: ${err.message}`);
       }
       try {
-        if (deleteRequested) {
-          const deleteResult = await deleteSessionWithRetry(deleteSession, {
-            sessionId,
-            ...identity,
-          });
+        if (reason === "deleted") {
+          pruneDetachedRetries(sessionParams);
+          const deleteResult = await deleteSessionWithRetry(deleteSession, sessionParams);
+          if (fence) await fence.mark({ ...removed, deleted: true });
           return { dispose: disposeResult, sessionDelete: deleteResult };
         }
         return disposeResult;
@@ -2242,26 +2382,39 @@ export default {
         console.error(
           `[og-memory] session delete cleanup failed, sessionId=${sessionId}: ${err.message}`,
         );
-      } finally {
-        sessionIdentities.delete(sessionId);
-        sessionFlushers.delete(sessionId);
       }
-    });
+    }
 
     api.registerContextEngine("og-memory-context-engine", () => {
-      const instanceSessionIds = new Set();
+      const readOnlyTurns = new Map();
+      let readOnlyReceipts;
+      const clearReadOnlyTurn = (sessionId) => {
+        readOnlyTurns.get(sessionId)?.unsubscribe?.();
+        readOnlyTurns.delete(sessionId);
+      };
       const instanceSessionFlushers = new Map();
+      // A session ID selects the current registration, but disposal owns all unreleased ones.
+      const ownedRegistrations = new Set();
       const engineFirstViewLeaseId = randomUUID();
       const instanceFirstViewLeases = new Map();
       const semanticTurnTracker = createSemanticTurnTracker();
       const semanticTrackingEnabled = Boolean(
         cfg.toolResultExternalizationEnabled,
       );
-      const pendingAfterTurns = new Map();
       const maxPendingAfterTurnsPerSession = 8;
       const maxAfterTurnGovernanceRetries = 1;
-      const afterTurnFlushChains = new Map();
 
+      const resolveTurnIdentity = (params, admission = params.admission) => {
+        const target = params.sessionTarget ?? params.runtimeContext?.sessionTarget;
+        return {
+          sessionId: firstNonEmptyString(params.sessionId, admission?.sessionId, target?.sessionId) || undefined,
+          sessionKey: params.sessionKey ?? target?.sessionKey,
+          agentId: firstNonEmptyString(admission?.agentId, params.agentId, target?.agentId),
+        };
+      };
+      const normalizeTurnAnchor = (anchor) => typeof anchor?.sessionId === "string"
+        ? { ...anchor, sessionId: anchor.sessionId.trim() }
+        : anchor;
       const afterTurnSessionKey = (params = {}) => firstNonEmptyString(
         params.sessionId,
         params.sessionKey,
@@ -2274,22 +2427,7 @@ export default {
         ? writeSourceAccepted(result)
         : degradedWriteSettled(result) || Boolean(result && result.ok !== false
           && !["DEGRADED", "FAILED", "NEEDS_CONFIRMATION"].includes(result.request_status));
-      const enqueuePendingAfterTurn = (params) => {
-        const sessionKey = afterTurnSessionKey(params);
-        if (!sessionKey) return false;
-        let snapshot;
-        try {
-          // Retry the exact JSON Turn snapshot that was append-only attested.
-          // OpenClaw can mutate nested content blocks in place after this hook.
-          snapshot = JSON.parse(JSON.stringify(params));
-        } catch (error) {
-          console.error(
-            `[og-memory] cannot queue non-JSON after_turn Turn snapshot for `
-              + `session=${sessionKey}: ${error.message}`,
-          );
-          return false;
-        }
-        const queue = pendingAfterTurns.get(sessionKey) || [];
+      const enqueuePendingAfterTurn = ({ sessionKey, session, queue }, snapshot) => {
         const checkpointKey = afterTurnCheckpointKey(snapshot);
         const existing = checkpointKey
           ? queue.findIndex((item) => item.checkpointKey === checkpointKey)
@@ -2298,15 +2436,18 @@ export default {
           ? Number(queue[existing]?.attempts || 0)
           : 0;
         const item = {
+          sequence: session.nextSequence++,
           checkpointKey,
+          ready: false,
           params: snapshot,
           attempts: previousAttempts,
           fallbackToken: "",
           receipt: existing >= 0 && JSON.stringify(queue[existing].params) === JSON.stringify(snapshot)
             ? queue[existing].receipt : null,
         };
-        if (existing >= 0) queue[existing] = item;
-        else queue.push(item);
+        // A replacement belongs to the new submission's position in the chain.
+        if (existing >= 0) queue.splice(existing, 1);
+        queue.push(item);
         while (queue.length > maxPendingAfterTurnsPerSession) {
           queue.shift();
           console.error(
@@ -2314,14 +2455,13 @@ export default {
               + "dropped oldest Turn snapshot",
           );
         }
-        pendingAfterTurns.set(sessionKey, queue);
-        return true;
+        return item;
       };
-      const flushPendingAfterTurns = async (sessionKey) => {
-        const queue = pendingAfterTurns.get(sessionKey) || [];
+      const drainAfterTurns = async (sessionKey, queue) => {
         let lastResult = null;
-        while (queue.length) {
-          const attempted = queue[0];
+        // The next snapshot may belong to a different engine.
+        const attempted = queue[0];
+        while (attempted && queue[0] === attempted && attempted.ready !== false) {
           attempted.attempts = Number(attempted.attempts || 0) + 1;
           const acceptOnly = isAfterTurnAcceptOnly(attempted.params);
           lastResult = !acceptOnly && attempted.receipt?.retry_action === "poll"
@@ -2424,21 +2564,7 @@ export default {
           }
           break;
         }
-        if (queue.length) pendingAfterTurns.set(sessionKey, queue);
-        else pendingAfterTurns.delete(sessionKey);
         return lastResult;
-      };
-      const serializeAfterTurnFlush = (sessionKey, operation) => {
-        const previous = afterTurnFlushChains.get(sessionKey) || Promise.resolve();
-        const run = previous.then(operation, operation);
-        const tail = run.catch(() => null);
-        afterTurnFlushChains.set(sessionKey, tail);
-        void tail.then(() => {
-          if (afterTurnFlushChains.get(sessionKey) === tail) {
-            afterTurnFlushChains.delete(sessionKey);
-          }
-        });
-        return run;
       };
       const clearFirstViewLeasesForSession = (sessionKey) => {
         const leases = instanceFirstViewLeases.get(sessionKey);
@@ -2448,79 +2574,203 @@ export default {
         }
         instanceFirstViewLeases.delete(sessionKey);
       };
-      const flushAndClearSession = async (sessionKey) => {
+      // Both session_end and engine disposal invoke this inside the shared chain.
+      const flushPendingItem = async (sessionKey, queue, item) => {
         let pendingResult = null;
-        if (sessionKey && pendingAfterTurns.has(sessionKey)) {
-          // afterTurn already made the initial request. Cleanup consumes the
-          // remaining bounded retry budget in one call so dispose/session_end
-          // cannot remain pending forever when the Artifact store stays down.
-          for (
-            let retry = 1;
-            retry <= maxAfterTurnGovernanceRetries
-              && pendingAfterTurns.has(sessionKey);
-            retry += 1
-          ) {
-            pendingResult = await serializeAfterTurnFlush(
-              sessionKey,
-              () => flushPendingAfterTurns(sessionKey),
-            );
-            if (
-              pendingAfterTurns.has(sessionKey)
-              && pendingResult?.retryable !== true
-            ) break;
-          }
-          if (pendingAfterTurns.has(sessionKey) && pendingResult?.observation_status
-              && isAfterTurnAcceptOnly(pendingAfterTurns.get(sessionKey)[0].params)) {
-            return pendingResult;
-          }
-          if (pendingAfterTurns.has(sessionKey)) {
-            const abandonedCheckpoints = (
-              pendingAfterTurns.get(sessionKey) || []
-            ).length;
-            pendingAfterTurns.delete(sessionKey);
-            console.error(
-              `[og-memory] abandoning ${abandonedCheckpoints} after_turn `
-                + `Turn snapshot(s) after cleanup exhausted its retry budget `
-                + `for session=${sessionKey}; an authorized original-Turn-snapshot `
-                + "fallback could not be completed",
-            );
-          }
+        // A snapshot blocked by another engine may still need its first attempt.
+        const budget = maxAfterTurnGovernanceRetries + (item.attempts === 0 ? 1 : 0);
+        for (let retry = 1; retry <= budget && queue[0] === item; retry += 1) {
+          pendingResult = await drainAfterTurns(sessionKey, queue);
+          if (pendingResult?.retryable !== true) break;
         }
-        semanticTurnTracker.clear({ sessionId: sessionKey });
-        pendingAfterTurns.delete(sessionKey);
-        clearFirstViewLeasesForSession(sessionKey);
-        const ownedFlusher = instanceSessionFlushers.get(sessionKey);
-        if (ownedFlusher && sessionFlushers.get(sessionKey) === ownedFlusher) {
-          sessionFlushers.delete(sessionKey);
+        if (queue[0] !== item) return { ok: true };
+        if (pendingResult?.observation_status && isAfterTurnAcceptOnly(item.params)) {
+          return pendingResult;
         }
-        instanceSessionFlushers.delete(sessionKey);
-        instanceSessionIds.delete(sessionKey);
+        queue.shift();
+        console.error(
+          `[og-memory] abandoning after_turn snapshot after cleanup exhausted its retry budget `
+            + `for session=${sessionKey}; an authorized original-Turn-snapshot `
+            + "fallback could not be completed",
+        );
         return { ok: true };
+      };
+      const releaseRegistration = (sessionKey, registration) => {
+        ownedRegistrations.delete(registration);
+        registration.session.registrations.delete(registration);
+        detachedRetries.delete(registration.retryRef);
+        // A newer assemble may already own the same ID and transcript listener.
+        if (instanceSessionFlushers.get(sessionKey) !== registration) return;
+        semanticTurnTracker.clear({ sessionId: sessionKey });
+        clearFirstViewLeasesForSession(sessionKey);
+        instanceSessionFlushers.delete(sessionKey);
+        clearReadOnlyTurn(sessionKey);
+        if (!registration.session.registrations.size && !registration.session.identity
+            && sessions.get(sessionKey) === registration.session) sessions.delete(sessionKey);
       };
       const registerInstanceSession = (sessionKey) => {
         if (!sessionKey) return;
-        instanceSessionIds.add(sessionKey);
-        let flusher = instanceSessionFlushers.get(sessionKey);
-        if (!flusher) {
-          flusher = () => flushAndClearSession(sessionKey);
-          instanceSessionFlushers.set(sessionKey, flusher);
-        }
-        sessionFlushers.set(sessionKey, flusher);
+        const session = sessionFor(sessionKey);
+        const existing = instanceSessionFlushers.get(sessionKey);
+        if (existing?.session === session) return existing;
+        // A reset may reuse the ID while the old registration still has retries.
+        const queue = [];
+        const registration = {
+          sessionKey, session, queue,
+          retry(item, cleanup) {
+            return cleanup ? flushPendingItem(sessionKey, queue, item) : drainAfterTurns(sessionKey, queue);
+          },
+          async flush() {
+            if (registration.retryRef && queue.length) return flushDetachedSession(session);
+            try {
+              const through = queue.findLast(item => item.ready);
+              if (through) return await drainSessionWrites(session, { through, cleanup: true });
+              return { ok: true };
+            } finally {
+              registration.finish();
+            }
+          },
+          finish(reason) {
+            // A queued dispose may still hold this registration after DELETE.
+            if (reason === "deleted") queue.length = 0;
+            if (!queue.length) registration.release();
+            else if (Object.hasOwn(session, "endingAgent") && !registration.retryRef) {
+              pruneDetachedRetries();
+              registration.retryRef = new WeakRef(registration);
+              detachedRetries.add(registration.retryRef);
+            }
+          },
+          release: () => releaseRegistration(sessionKey, registration),
+          detach() {
+            // Queued commits already captured their evidence. Later replays must not reuse it.
+            if (instanceSessionFlushers.get(sessionKey) === registration) clearReadOnlyTurn(sessionKey);
+            // Pending commits still need their original semantic generation.
+            registration.previousTurn = semanticTurnTracker.clear({ sessionId: sessionKey });
+            clearFirstViewLeasesForSession(sessionKey);
+          },
+        };
+        instanceSessionFlushers.set(sessionKey, registration);
+        ownedRegistrations.add(registration);
+        session.registrations.add(registration);
+        return registration;
       };
       const clearAllInstanceState = () => {
         semanticTurnTracker.clearAll();
-        pendingAfterTurns.clear();
         for (const sessionKey of instanceFirstViewLeases.keys()) {
           clearFirstViewLeasesForSession(sessionKey);
         }
-        for (const [sessionKey, flusher] of instanceSessionFlushers.entries()) {
-          if (sessionFlushers.get(sessionKey) === flusher) {
-            sessionFlushers.delete(sessionKey);
+      };
+
+      function resolveCommitAgent(params, session) {
+        if (!Object.hasOwn(session, "endingAgent")) return withSessionAgent(params);
+        // A delayed commit must not rebind the next session's live aliases.
+        const agentId = params.agentId || session.endingAgent || createSessionAgentResolver(cfg.agentId).resolve(params);
+        return { ...params, agentId };
+      }
+
+      async function handleAfterTurn(params, { hostManaged, registration }) {
+        const session = registration?.session;
+        const method = hostManaged ? "commitTurn" : "afterTurn";
+        const detached = session && Object.hasOwn(session, "endingAgent");
+        if (!hostManaged) params = withSessionAgent(params);
+        if (isHeartbeatContextRun(params)) return;
+        const messages = params?.messages || [];
+        const filtered = withoutHeartbeatTurns(
+          messages,
+          params?.prePromptMessageCount,
+        );
+        if (
+          filtered.messages.length < messages.length
+          && filtered.messages.length <= filtered.prefixCount
+        ) return;
+        const lifecycleParams = filtered.messages.length === messages.length
+          ? params
+          : {
+              ...params,
+              messages: filtered.messages,
+              prePromptMessageCount: filtered.prefixCount,
+            };
+        if (!detached) clearFirstViewLeasesForSession(afterTurnSessionKey(lifecycleParams));
+        // Session cleanup still needs the host identity when capture is disabled.
+        const identity = {
+          accountId: lifecycleParams?.accountId || cfg.accountId,
+          userId: lifecycleParams?.userId || cfg.userId,
+          agentId: lifecycleParams?.agentId || cfg.agentId,
+        };
+        if (lifecycleParams?.sessionId) {
+          if (!detached) sessionAgents.retain(lifecycleParams.sessionId);
+          (session ?? sessionFor(lifecycleParams.sessionId)).identity = identity;
+        }
+        // Only capture work is skipped; local lifecycle bookkeeping remains active.
+        if (!cfg.autoCapture || !filtered.messages.length) return;
+        let semanticTurn = null;
+        if (semanticTrackingEnabled) {
+          if (detached) {
+            semanticTurn = updateSemanticTurnState(registration.previousTurn, lifecycleParams);
+            registration.previousTurn = semanticTurn;
+          } else {
+            semanticTurn = semanticTurnTracker.update(lifecycleParams);
+            semanticTurnTracker.enqueue(lifecycleParams, semanticTurn);
           }
         }
-        instanceSessionFlushers.clear();
-        instanceSessionIds.clear();
-      };
+        const semanticParams = withSemanticTurnParams(
+          lifecycleParams,
+          semanticTurn,
+          semanticTrackingEnabled,
+        );
+        const externalizationParams = withExternalizationSemanticTurnModeParams(
+          semanticParams,
+          cfg.toolResultExternalizationEnabled,
+        );
+
+        console.log(`[og-memory] ${method} called, sessionId=${lifecycleParams?.sessionId || "unknown"}, messages=${filtered.messages.length}, userId=${lifecycleParams?.userId || cfg.userId || "(none)"}`);
+
+        // Always route through server's after_turn endpoint
+        // It handles: session buffer → memory extraction → write AGFS → index → archive
+        const enhancedParams = {
+          ...withOgmemSourceParams(externalizationParams, cfg.toolResultExternalizationEnabled),
+          ...identity,
+          commitTokenThreshold: cfg.commitTokenThreshold,
+          wait: hostManaged ? false : !isAfterTurnAcceptOnly(lifecycleParams),
+        };
+
+        const sessionKey = afterTurnSessionKey(enhancedParams);
+        if (hostManaged) {
+          // commitTurn already cloned the input. OpenClaw redelivers unconfirmed turns.
+          const result = await callAsync("after_turn", enhancedParams);
+          if (result?.status !== "tool_result_governance_pending" || !result.retryable) return result;
+          // Only the server-authorized artifact fallback needs a local retry.
+          return drainAfterTurns(sessionKey, [{
+            params: enhancedParams, attempts: 1, checkpointKey: enhancedParams.clientRequestId,
+            fallbackToken: result.toolResultGovernanceFallbackToken,
+          }]);
+        }
+        if (!sessionKey) {
+          return call("after_turn", enhancedParams);
+        }
+        // Snapshot before waiting for earlier writes. OpenClaw may mutate nested blocks.
+        let snapshot;
+        try {
+          snapshot = JSON.parse(JSON.stringify(enhancedParams));
+        } catch (error) {
+          console.error(`[og-memory] cannot queue non-JSON after_turn Turn snapshot for session=${sessionKey}: ${error.message}`);
+          return { ok: false, retryable: false, status: "invalid_after_turn_payload" };
+        }
+        const legacy = registerInstanceSession(sessionKey);
+        const { queue } = legacy;
+        if (!cfg.toolResultExternalizationEnabled && enhancedParams.wait) {
+          return serializeAfterTurnFlush(sessionKey, async () => {
+            const blocked = await drainSessionWrites(legacy.session);
+            return blocked ?? call("after_turn", snapshot);
+          });
+        }
+        const item = enqueuePendingAfterTurn(legacy, snapshot);
+        return serializeAfterTurnFlush(sessionKey, () => {
+          if (!queue.includes(item)) return; // Superseded or evicted.
+          item.ready = true;
+          return drainSessionWrites(legacy.session, { through: item });
+        });
+      }
 
       return ({
       info: {
@@ -2528,12 +2778,17 @@ export default {
         name: "oG-Memory Context Engine",
         version: "1.0.0",
         ownsCompaction: cfg.compactTakeoverEnabled,
+        transcriptSemantics: {
+          currentTurnFence: "before-current-turn-entry-v1",
+          turnAdvancementIdempotency: "atomic-idempotent-v1",
+        },
       },
 
       async ingest(params) {
         params = withSessionAgent(params);
         if (!cfg.autoCapture) return { ingested: false };
         if (isHeartbeatContextRun(params)) return { ingested: false };
+        await enterSession(params);
         return call(
           "ingest",
           withOgmemSourceParams(params, cfg.toolResultExternalizationEnabled),
@@ -2541,27 +2796,33 @@ export default {
       },
 
       async assemble(params) {
-        params = withSessionAgent(params);
+        params = withSessionAgent({ ...params, ...resolveTurnIdentity(params) });
+        if (api.runtime?.state?.openKeyedStoreV2) await enterSession(params, true);
+        const { sessionId } = params;
         const messages = params?.messages || [];
         const sessionKey = afterTurnSessionKey(params);
-        if (sessionKey) {
-          registerInstanceSession(sessionKey);
+        const registration = registerInstanceSession(sessionKey);
+        const queue = registration?.queue;
+        if (!cfg.autoCapture && sessionId && api.runtime?.events?.onSessionTranscriptUpdate) {
+          // assemble has no advancement key. Match the live assistant entry to
+          // the host's terminal anchor instead of acknowledging the whole session.
+          clearReadOnlyTurn(sessionId);
+          const turn = { sessionKey: params.sessionKey };
+          turn.unsubscribe = api.runtime.events.onSessionTranscriptUpdate(({ target, message, messageId }) => {
+            if (firstNonEmptyString(target?.sessionId) !== sessionId || target.sessionKey !== turn.sessionKey) return;
+            if (message?.role === "assistant") turn.entryId = messageId;
+          });
+          readOnlyTurns.set(sessionId, turn);
         }
-        if (
-          cfg.toolResultExternalizationEnabled
-          && sessionKey
-          && pendingAfterTurns.has(sessionKey)
-        ) {
-          await serializeAfterTurnFlush(
-            sessionKey,
-            () => flushPendingAfterTurns(sessionKey),
-          );
+        if (cfg.toolResultExternalizationEnabled && queue?.length) {
+          await serializeAfterTurnFlush(sessionKey, () => {
+            const through = queue.findLast(item => item.ready);
+            if (through) return drainSessionWrites(registration.session, { through });
+          });
         }
-        if (
-          sessionKey
-          && !pendingAfterTurns.has(sessionKey)
-        ) {
-          const ownerKey = firstViewOwnerKey(firstViewOwnerIdentity(params));
+        const active = registration && sessions.get(sessionKey) === registration.session;
+        if (active && !queue.length) {
+          const ownerKey = sessionOwnerKey(sessionOwnerIdentity(params));
           const leases = instanceFirstViewLeases.get(sessionKey) || new Map();
           const leaseKey = leases.get(ownerKey)
             || `${engineFirstViewLeaseId}:${randomUUID()}`;
@@ -2579,7 +2840,7 @@ export default {
         if (!cfg.autoRecall) {
           return { messages, estimatedTokens: 0, systemPromptAddition: "" };
         }
-        const semanticTurn = semanticTrackingEnabled
+        const semanticTurn = semanticTrackingEnabled && active
           ? semanticTurnTracker.take(params)
           : null;
         const semanticParams = withSemanticTurnParams(
@@ -2662,7 +2923,8 @@ export default {
       },
 
       async compact(params) {
-        params = withSessionAgent(params);
+        params = withSessionAgent({ ...params, ...resolveTurnIdentity(params) });
+        await enterSession(params);
         return runCompactControlFlow({
           cfg,
           params,
@@ -2670,115 +2932,92 @@ export default {
         });
       },
 
-      async afterTurn(params) {
-        params = withSessionAgent(params);
-        if (isHeartbeatContextRun(params)) return;
-        const messages = params?.messages || [];
-        const filtered = withoutHeartbeatTurns(
-          messages,
-          params?.prePromptMessageCount,
-        );
-        if (
-          filtered.messages.length < messages.length
-          && filtered.messages.length <= filtered.prefixCount
-        ) return;
-        const lifecycleParams = filtered.messages.length === messages.length
-          ? params
-          : {
-              ...params,
-              messages: filtered.messages,
-              prePromptMessageCount: filtered.prefixCount,
-            };
-        if (
-          cfg.toolResultExternalizationEnabled
-          && cfg.toolResultFirstViewExternalizationEnabled
-        ) {
-          const completedSessionKey = afterTurnSessionKey(lifecycleParams);
-          if (completedSessionKey) {
-            const leases = instanceFirstViewLeases.get(completedSessionKey);
-            if (leases) {
-              for (const leaseKey of leases.values()) {
-                clearFirstViewSessionContext(completedSessionKey, leaseKey);
-              }
-              instanceFirstViewLeases.delete(completedSessionKey);
-            }
-          }
+      async commitTurn({ advancementKey, admission, terminal, ...params }) {
+        if (typeof advancementKey !== "string" || !advancementKey.trim()) {
+          throw new Error("Missing OpenClaw turn advancement key");
         }
-        // Session cleanup still needs the host identity when capture is disabled.
-        const identity = {
-          accountId: lifecycleParams?.accountId || cfg.accountId,
-          userId: lifecycleParams?.userId || cfg.userId,
-          agentId: lifecycleParams?.agentId || cfg.agentId,
-        };
-        if (lifecycleParams?.sessionId) {
-          sessionAgents.retain(lifecycleParams.sessionId);
-          sessionIdentities.set(lifecycleParams.sessionId, identity);
-        }
-        // Only capture work is skipped; local lifecycle bookkeeping remains active.
-        if (!cfg.autoCapture || !filtered.messages.length) return;
-        const semanticTurn = semanticTrackingEnabled
-          ? semanticTurnTracker.update(lifecycleParams)
-          : null;
-        const semanticParams = withSemanticTurnParams(
-          lifecycleParams,
-          semanticTurn,
-          semanticTrackingEnabled,
-        );
-        const externalizationParams = withExternalizationSemanticTurnModeParams(
-          semanticParams,
-          cfg.toolResultExternalizationEnabled,
-        );
-
-        const currentSessionKey = (
-          cfg.toolResultExternalizationEnabled
-        )
-          ? afterTurnSessionKey(lifecycleParams)
-          : firstNonEmptyString(lifecycleParams?.sessionId);
-        if (currentSessionKey) {
-          registerInstanceSession(currentSessionKey);
-        }
-
-        console.log(`[og-memory] afterTurn called, sessionId=${lifecycleParams?.sessionId || "unknown"}, messages=${filtered.messages.length}, userId=${lifecycleParams?.userId || cfg.userId || "(none)"}`);
-
-        // Always route through server's after_turn endpoint
-        // It handles: session buffer → memory extraction → write AGFS → index → archive
-        const enhancedParams = {
-          ...withOgmemSourceParams(externalizationParams, cfg.toolResultExternalizationEnabled),
+        const identity = resolveTurnIdentity(params, admission);
+        const { sessionId } = identity;
+        if (!sessionId) throw new Error("Missing OpenClaw session ID");
+        // Normalize each anchor independently for both matching and receipt fingerprints.
+        admission = normalizeTurnAnchor(admission);
+        terminal = normalizeTurnAnchor(terminal);
+        const clientRequestId = "oc-" + createHash("sha256").update(advancementKey).digest("hex");
+        // The host can replay a committed turn in a new engine, even after
+        // capture resumes, if completing its outbox entry failed.
+        readOnlyReceipts ??= api.runtime?.state?.openKeyedStoreV2?.({
+          namespace: "readonly-turn-receipts",
+          retention: "retained",
+        });
+        const turn = readOnlyTurns.get(sessionId);
+        const fingerprint = readOnlyReceipts && runtimeMessageFingerprint({ sessionId, admission, terminal });
+        const currentReadOnly = !cfg.autoCapture && turn?.entryId && terminal?.entryId === turn.entryId
+          && terminal.sessionId === sessionId && terminal.sessionKey === turn.sessionKey
+          && admission?.sessionId === sessionId && admission.logicalTurnId === advancementKey;
+        const input = {
+          ...structuredClone(params),
           ...identity,
-          commitTokenThreshold: cfg.commitTokenThreshold,
-          wait: !isAfterTurnAcceptOnly(lifecycleParams),
+          prePromptMessageCount: 0,
+          clientRequestId,
         };
+        // Reserve the session order before any asynchronous receipt lookup.
+        const registration = registerInstanceSession(sessionId);
+        return serializeAfterTurnFlush(sessionId, async () => {
+          if (readOnlyReceipts) {
+            // A later assemble can replace the listener, not the evidence verified at enqueue.
+            if (currentReadOnly && await readOnlyReceipts.registerIfAbsent(clientRequestId, fingerprint)) {
+              if (readOnlyTurns.get(sessionId) === turn) clearReadOnlyTurn(sessionId);
+            } else {
+              const previous = await readOnlyReceipts.lookup(clientRequestId);
+              if (previous === fingerprint) return { status: "duplicate" };
+              if (previous !== undefined) throw new Error("Conflicting OpenClaw read-only turn receipt");
+              if (!cfg.autoCapture) {
+                throw new Error("Cannot confirm a replayed OpenClaw turn while capture is disabled");
+              }
+            }
+          } else if (!cfg.autoCapture) {
+            throw new Error("OpenClaw read-only receipt store unavailable");
+          }
+          const resolved = resolveCommitAgent(input, registration.session);
+          const fence = boundary(resolved);
+          const state = await fence?.read();
+          if (state?.deleted || state?.deleting) {
+            if (state.requestId !== clientRequestId) throw new Error("Cannot confirm unknown turn for removed session");
+            if (state.deleting) {
+              await deleteSessionWithRetry(deleteSession, fence.target);
+              await fence.mark({ deleted: true, requestId: clientRequestId });
+            }
+            console.warn("[og-memory] discarded obsolete turn after confirmed deletion", clientRequestId);
+            return { status: "committed" };
+          }
+          registration.session.lastAttempt = clientRequestId;
+          if (state === "isolating") {
+            await finishReset(fence);
+            await fence.clear();
+          }
+          if (state === "closed") await fence.mark("dirty");
+          const result = await handleAfterTurn(resolved, { hostManaged: true, registration });
+          if (result === undefined) return { status: "committed" }; // Intentionally excluded from capture.
+          if (!writeRequestAccepted(result, clientRequestId)) {
+            throw new Error("oGMemory did not confirm the turn write");
+          }
+          return { status: result.status === "duplicate" ? "duplicate" : "committed" };
+        });
+      },
 
-        if (cfg.toolResultExternalizationEnabled) {
-          semanticTurnTracker.enqueue(lifecycleParams, semanticTurn);
-        }
-        if (cfg.toolResultExternalizationEnabled || isAfterTurnAcceptOnly(enhancedParams)) {
-          const sessionKey = afterTurnSessionKey(enhancedParams);
-          if (sessionKey && enqueuePendingAfterTurn(enhancedParams)) {
-            return serializeAfterTurnFlush(
-              sessionKey,
-              () => flushPendingAfterTurns(sessionKey),
-            );
-          }
-          if (sessionKey) {
-            return {
-              ok: false,
-              retryable: false,
-              status: "invalid_after_turn_payload",
-            };
-          }
-        }
-        return call("after_turn", enhancedParams);
+      afterTurn(params) {
+        return handleAfterTurn({ ...params, ...resolveTurnIdentity(params) }, { hostManaged: false });
       },
 
       async dispose() {
-        const sessionIds = [...instanceSessionIds];
+        const registrations = [...ownedRegistrations];
         let deferredResult = null;
         let cleanupError = null;
-        for (const sessionId of sessionIds) {
+        for (const registration of registrations) {
+          const sessionId = registration.sessionKey;
           console.log(`[og-memory] dispose called, sessionId=${sessionId}`);
           try {
-            const cleanupResult = await flushAndClearSession(sessionId);
+            const cleanupResult = await serializeAfterTurnFlush(sessionId, registration.flush);
             if (cleanupResult?.ok === false && deferredResult == null) {
               console.error(
                 `[og-memory] dispose deferred for session=${sessionId}; `
@@ -2790,7 +3029,7 @@ export default {
             cleanupError ||= error;
           }
         }
-        if (instanceSessionIds.size === 0) clearAllInstanceState();
+        if (ownedRegistrations.size === 0) clearAllInstanceState();
         if (cleanupError) throw cleanupError;
         if (deferredResult) return deferredResult;
         return { disposed: true, flushed: false, reason: "run_cleanup" };
