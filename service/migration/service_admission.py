@@ -254,6 +254,7 @@ class ServiceAdmission(Admission):
         from pyagfs.client import AGFSClient
         from fs.agfs_adapter.agfs_context_fs import AGFSContextFS
         from fs.agfs_adapter.client import AGFS_SDK_MIGRATION_READ_METHODS, NativeAGFSClient
+        from fs.trace_contract import TRACE_READ_METHODS
 
         reads = set()
         runtime_writes = set()
@@ -283,7 +284,10 @@ class ServiceAdmission(Admission):
                 def write_once(path, data, max_retries=0, _write=original_write):
                     return _write(path, data, max_retries=0)
                 function = write_once
-            content = False if name in runtime_writes else content_arguments
+            # Trace reads take runtime evidence identifiers, not content node URIs.
+            # Keep the adapter's admission kind (SQL paging can perform writes).
+            trace_read = not write and name in TRACE_READ_METHODS
+            content = False if name in runtime_writes or trace_read else content_arguments
             if write and isinstance(storage, (AGFSClient, NativeAGFSClient)):
                 signature = inspect.signature(function)
                 @wraps(function)
