@@ -6,9 +6,13 @@ from copy import deepcopy
 from dataclasses import replace
 from datetime import timedelta
 from threading import Barrier, Event
+from unittest.mock import Mock
+
+import pytest
 
 from commit.outbox_store import OutboxStore
-from fs.agfs_adapter.agfs_context_fs import AGFSContextFS
+from core.write_contract import error_fields
+from fs.agfs_adapter.agfs_context_fs import AGFSContextFS, AGFSWriteCompletionUnconfirmedError
 from index.index_record_builder import build_index_records
 from index.outbox_worker import OutboxWorker
 from providers.embedder.mock_embedder import MockEmbedder
@@ -20,6 +24,39 @@ def publish(fs, store, ctx, key="receiver"):
     node = memory_node(ctx, key)
     fs.write_node(node, ctx)
     return store.register_write(fs.read_node(node.uri, ctx), ctx)
+
+
+@pytest.mark.parametrize("operation", ["processing", "post_move"])
+def test_staging_cleanup_preserves_unconfirmed_ownership(monkeypatch, caplog, operation):
+    client, fs, store = make_runtime()
+    ctx = request_context()
+    node = memory_node(ctx)
+    fs.write_node(node, ctx)
+    event = store.build_write_event(node)
+    original = AGFSWriteCompletionUnconfirmedError("ownership unconfirmed")
+    with store.processing_lock(node.uri) as lease:
+        event._outbox_processing_lease = lease
+        owned = lease.ensure_owned
+
+        def check_ownership():
+            if operation == "post_move":
+                if any(path.endswith("/" + event.event_id + ".json") for path in client.files):
+                    raise original
+            elif any(path.startswith(lease.outbox_directory + "/") for path in client.files):
+                raise original
+            owned()
+
+        with monkeypatch.context() as fault:
+            fault.setattr(lease, "ensure_owned", check_ownership)
+            cleanup = Mock(side_effect=OSError("cleanup unavailable"))
+            fault.setattr(client, "rm", cleanup)
+            with pytest.raises(AGFSWriteCompletionUnconfirmedError) as failure:
+                store.increment_retry(event, node.uri)
+            assert failure.value is original
+            assert error_fields(failure.value)["error_detail"]["code"] == "WRITE_CONFIRMATION_REQUIRED"
+            cleanup.assert_called_once()
+            assert "cleanup unavailable" in caplog.text
+    assert not any(path.startswith(lease.outbox_directory) for path in client.files)
 
 
 def test_shared_uri_workers_preserve_completed_projection():

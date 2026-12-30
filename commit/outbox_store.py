@@ -287,8 +287,13 @@ class OutboxStore:
                 self.ensure_processing_owned(event, node_uri)
                 self._client.write(path, data)
             self.ensure_processing_owned(event, node_uri)
-        finally:
-            self._rm_if_present(temporary)
+        except Exception:
+            try:
+                self._rm_if_present(temporary)
+            except Exception:
+                logger.warning("Failed to clean up staged outbox file %s", temporary, exc_info=True)
+            raise
+        self._rm_if_present(temporary)
 
     def _remove_processing_file(self, path: str, event: OutboxEvent, node_uri: str) -> bool:
         """Acknowledge by moving a file into the current owner's private directory."""
