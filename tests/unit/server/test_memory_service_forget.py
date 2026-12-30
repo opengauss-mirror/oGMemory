@@ -329,3 +329,35 @@ def test_forget_rejects_unbound_snapshot_after_concurrent_bound_merge(dreaming, 
     assert current.content == updated.content
     assert current.metadata == updated.metadata
     assert "concurrent" in projection_receipts(current.metadata)
+
+
+def test_forget_rejects_recreated_unbound_memory_with_same_business_timestamp():
+    from commit.memory_archive import archive_memory
+    from commit.write_receipts import projection_receipts
+    from core.dreaming_evidence import node_created_at
+    from core.errors import ConcurrentModificationError
+    from tests.unit.commit.test_request_outbox_events import make_runtime, memory_node, request_context
+
+    _, fs, store = make_runtime()
+    fs.dreaming_enabled = True
+    ctx = request_context()
+
+    def create(text):
+        node = memory_node(ctx, text=text)
+        node.metadata["created_at"] = "2026-01-01T00:00:00+00:00"
+        fs.write_node(node, ctx)
+        return fs.read_node(node.uri, ctx)
+
+    original = create("Original")
+    fs.delete_node(original.uri, ctx)
+    replacement = create("Replacement")
+    assert original.uri == replacement.uri
+    assert original.metadata["version"] == replacement.metadata["version"]
+    assert original.metadata["created_at"] == replacement.metadata["created_at"]
+    assert not projection_receipts(original.metadata)
+    assert not projection_receipts(replacement.metadata)
+    assert node_created_at(original.metadata) != node_created_at(replacement.metadata)
+
+    with pytest.raises(ConcurrentModificationError):
+        archive_memory(fs, store, original, ctx)
+    assert fs.read_node(original.uri, ctx).content == replacement.content
