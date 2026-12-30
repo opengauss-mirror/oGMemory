@@ -47,7 +47,7 @@ flowchart LR
 | --- | --- |
 | [特性使用指南总览](guides/README_zh.md) · [English](guides/README.md) | 9 大特性域选型导航、通用环境变量与 URI 约定、客户端接入及 MCP 权限速查。 |
 | [记忆生命周期管理指南](guides/memory-lifecycle.md) | 显式与轮次写入、4 种抽取引擎选型、Dreaming 后台整理与时态读写、分页遗忘与 AGFS CacheFS 读加速。 |
-| [记忆检索与上下文治理指南](guides/retrieval-and-context.md) | L0/L1/L2 分层读取、混合检索（BM25 / FTS5）、无向量模式、JEV 决策重排、两阶段压缩、大工具结果外置化与输出过滤。 |
+| [记忆检索与上下文治理指南](guides/retrieval-and-context.md) | L0/L1/L2 分层读取、混合检索（BM25 / FTS5）、无向量模式、JEV 重排与片段筛选、两阶段压缩、大工具结果外置化与输出过滤。 |
 | [技能沉淀与 Agent 经验记忆指南](guides/skills-and-agent-memory.md) | Agent Skill 校验与上传（JSON / ZIP）、轨迹自动沉淀（Worked Examples IR）、`ogmem skill sync` 与 `agent_memory` 工具/经验单元读取。 |
 | [记忆关系图与场景记忆指南](guides/graph-and-scenes.md) | SQL 语义关系图（1/2 跳扩展）、异构图模型、场景记忆自动聚类、乐观并发控制（`revision`）与热更新运维。 |
 | [代码理解与知识库文档指南](guides/code-and-knowledge.md) | 代码工作区 Fail-Closed 白名单同步、四路融合检索（`full`/`candidate_local`）、MCP 精确编辑与外部 RAGFlow 知识库 ACL 管理。 |
@@ -109,7 +109,7 @@ flowchart LR
 | [Milvus 2.6 外部向量数据库](integrations/backends/milvus.md) · [English](integrations/backends/milvus_en.md) | 通过 `pymilvus` 对接外部 Milvus 2.6 集群。 |
 | [RAGFlow 外部知识库](integrations/backends/ragflow.md) · [English](integrations/backends/ragflow_en.md) | 外部文档解析、个人/共享知识库 ACL 与 SQL CAS 文档替换。 |
 | [Redis 与 DynamicProvider（CacheFS / PathLock）](integrations/backends/cachefs-redis.md) · [English](integrations/backends/cachefs-redis_en.md) | 基于 Redis 或 C ABI v1 动态库的 AGFS 只读缓存与可选缓存路径锁。 |
-| [Jev 兼容决策模型](integrations/backends/decision-models_zh.md) · [English](integrations/backends/decision-models.md) | 独立决策模型接入协议与检索重排配置。 |
+| [Jev 兼容决策模型](integrations/backends/decision-models_zh.md) · [English](integrations/backends/decision-models.md) | 接入协议、开关与排查，参见[节点重排与片段筛选设计](architecture/decision-retrieval_zh.md)。 |
 
 ### 5.3 对接 API、标准协议与 Python 框架（`integrations/apis/`）
 

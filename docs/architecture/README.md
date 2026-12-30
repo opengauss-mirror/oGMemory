@@ -95,7 +95,7 @@ Core domain objects live in `core/models.py` and `scene/models.py` as lightweigh
 | | `extraction/` | YAML schema registry, `fast`/`eager`/`lazy`/`deterministic` extractors, card validator, two-stage node processing, and multimodal operator framework |
 | | `commit/` | `PolicyRouter`, 4 merge policies, `ContextWriter`, write receipts, dual Outbox stores, and Dreaming maintenance engine |
 | | `index/` | `IndexRecordBuilder`, `OutboxWorker`, SQL `LISTEN/NOTIFY` listener, DAG directory summarizer, and `RepairJob` |
-| | `retrieval/` | Query planner, hybrid/hierarchical/vector-free retrieval, hotness & valid-fact ranking, JEV reranker, graph expansion, 4-way code search, and access tracker |
+| | `retrieval/` | Query planner, hybrid/hierarchical/vector-free retrieval, hotness & valid-fact ranking, JEV reranking and passage selection, graph expansion, 4-way code search, and access tracker |
 | | `providers/` | LLM, Embedding, Decision (JEV), Vector DBs (openGauss/Chroma/Milvus/Memory), Graph stores, RAGFlow, and unified config loader |
 | | `service/` | `MemoryWriteAPI`, `MemoryReadAPI`, code resources/sync, tool-output filter, Shared Spaces lifecycle, offline migration coordinator, and `GraphService`/`OperatorService` |
 | | `server/` | Flask HTTP API (`app.py`), management gateway (`management_app.py`), MCP server, auth/tenant admin, Knowledge Base API, migration GUI/API, and Memory Viewer SPA |
@@ -315,9 +315,10 @@ flowchart LR
     SR -->|"L0/L1 Signposts"| HS["HierarchicalSearcher<br/>Expand to L2 · Score Propagation<br/>α·child + (1-α)·parent"]
     SR -->|"Direct L2 Hits"| RK
     HS --> RK["Ranking & Temporal Filtering<br/>Hotness Decay · Valid-Fact valid_at ·<br/>current_fact_ranking"]
-    RK --> OPT["Optional Enrichment<br/>Scene Augmentation · SemanticContextGraph (1/2-hop) ·<br/>JEV Decision Rerank"]
+    RK --> OPT["Optional Enrichment<br/>Scene Augmentation · SemanticContextGraph (1/2-hop)"]
     OPT --> HYD["ContextReader Canonical ACL Hydration<br/>+ AccessTracker Hit Accounting"]
-    HYD --> BUD["4-Tier TokenBudget Allocation & Assembly<br/>Stable Slots First (KV-Cache Friendly)"]
+    HYD --> DEC["Optional reranking → optional passage selection"]
+    DEC --> BUD["4-Tier TokenBudget Allocation & Assembly<br/>Stable Slots First (KV-Cache Friendly)"]
 ```
 
 ### 5.2 Retrieval Stages
@@ -326,7 +327,7 @@ flowchart LR
 2. **Seed Recall (`SeedRetriever`)**: Runs vector similarity search—or fuses vector and inverted-index matches (`opengauss_native` BM25 / `sqlite_fts`) via weighted RRF (`rrf_k=60`) when `retrieval.hybrid_enabled: true`. In `vector_free` mode, queries AGFS SQLite FTS5 or literal scan directly.
 3. **Hierarchical Expansion (`HierarchicalSearcher`)**: Uses L0 abstracts and L1 directory overviews as focused signposts to traverse down to L2 evidence with score propagation (`α·child + (1-α)·parent`). Set `retrieval.expand_hierarchy: false` to bypass expansion and search L2 directly.
 4. **Hotness & Valid-Fact Ranking**: Combines recency/access hotness (7-day half-life, `hotness_alpha=0.2`), Dreaming `recall_eligible()` temporal validity, and `current_fact_ranking` lexical scoring over hydrated current bodies.
-5. **Optional Enrichment & Reranking**: Applies Scene retrieval augmentation, zero-LLM 1-hop/2-hop SemanticContextGraph expansion, and optional JEV decision reranking (`retrieval.decision_rerank_enabled: true`, generic models reorder only; fixed-capacity JEV 1.14 models batch ACL-hydrated ordinary memories and summaries, then retain probabilities >= 0.35 with a top-three floor; native admission and budgets remain unchanged).
+5. **Enrichment and evidence selection**. Scenes and semantic graph neighbors can add candidates. After authorized reads, Compose optionally applies [node reranking and passage selection](decision-retrieval.md) before native selection and budgeting.
 
 ### 5.3 4-Tier `TokenBudget` & KV-Cache Slot Ordering
 

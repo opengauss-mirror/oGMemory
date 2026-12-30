@@ -14,7 +14,7 @@ oGMemory is a multi-tenant long-term memory and context management engine for AI
 | --- | --- | --- |
 | [Prerequisites: Tenant Setup & Authentication](#prerequisites-tenant-setup--authentication) | Multi-tenant hierarchy (`ROOT` → accounts → users → agents), API Key authentication, and identity headers. | [Architecture & Design](architecture/README.md) |
 | [Memory Write](#memory-write) | Single-item, per-turn, and batch ingestion with idempotent write receipts; YAML schema categories; 4 extraction options (`fast`/`eager`/`lazy`/`deterministic`); Card Format, Two-Stage Node Processing, and Dreaming background maintenance. | [Architecture & Design](architecture/README.md) |
-| [Memory Retrieval](#memory-retrieval) | `compose` / `query` / `read` and MCP retrieval; `deterministic` `message_evidence` and `owner_scope` disambiguation; L0/L1/L2 hierarchy; openGauss native BM25 / SQLite FTS5 hybrid RRF, `vector_free`, and JEV reranking. | [Decision Models](integrations/backends/decision-models.md) |
+| [Memory Retrieval](#memory-retrieval) | `compose` / `query` / `read` and MCP retrieval; `deterministic` `message_evidence` and `owner_scope` disambiguation; L0/L1/L2 hierarchy; openGauss native BM25 / SQLite FTS5 hybrid RRF, `vector_free`, plus JEV reranking and passage selection. | [Decision Models](integrations/backends/decision-models.md) |
 | [Memory Management & Cache Acceleration](#memory-management--cache-acceleration) | Paginated memory listing, soft-archive deletion, and opt-in AGFS CacheFS (Redis / DynamicProvider) read acceleration. | [CacheFS Setup](integrations/backends/cachefs-redis_en.md) |
 | [Context Management](#context-management) | Rolling compression, Two-Stage Compaction, Large Tool-Result Externalization v2 with Artifact byte-range recall, TTL Cache-Delay, and Adaptive `Read`/`Bash` Output Filtering. | [Tool-Result Externalization](../features/tool_result_externalization/README.md) |
 | [Skill Learning & Reuse](#skill-learning--reuse) | Trace sedimentation with Worked Examples IR, JSON & 20 MiB ZIP package validation/upload, MCP skill tools, and `ogmem skill` CLI synchronization. | [Architecture & Design](architecture/README.md) |
@@ -183,7 +183,7 @@ curl -fsS -X POST "$BASE/api/v1/call/restore_dreaming_memory" \
 
 ## Memory Retrieval
 
-oGMemory supports semantic search, hybrid lexical/vector fusion, vector-free search, and JEV evidence reranking, paired with L0/L1/L2 progressive disclosure to keep token usage bounded.
+oGMemory supports semantic search, hybrid lexical/vector fusion, vector-free search, and optional JEV reranking and passage selection, paired with L0/L1/L2 progressive disclosure to keep token usage bounded.
 
 ### Retrieval Entry Points
 
@@ -251,20 +251,9 @@ retrieval:
     provider: sqlite_fts             # sqlite_fts (process-local temp FTS5) or none (direct AGFS scan)
 ```
 
-#### 3. JEV Decision Model Reranking
+#### 3. JEV node reranking and passage selection
 
-Enable JEV-compatible evidence reranking (official Jev, Vercel AI Gateway, or self-hosted Laya) for high-accuracy recall; see [Decision Models Reference](integrations/backends/decision-models.md):
-
-```yaml
-decision:
-  provider: jev
-  base_url: "https://ai-gateway.vercel.sh/typesafe"
-  model: "typesafe-ai/jev"           # Provide secret via OGMEM_DECISION_API_KEY
-  timeout_seconds: 30
-
-retrieval:
-  decision_rerank_enabled: true
-```
+Enable reranking when relevant nodes rank too low. Enable passage selection when long memories contain unrelated text. Both are optional. When enabled together, reranking runs first. See [configuration and troubleshooting](integrations/backends/decision-models.md) and [design](architecture/decision-retrieval.md).
 
 ---
 

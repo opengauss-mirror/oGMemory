@@ -95,7 +95,7 @@ flowchart TB
 | | `extraction/` | YAML Schema 注册表、`fast`/`eager`/`lazy`/`deterministic` 抽取器、卡片校验、两阶段节点处理与多模态算子框架 |
 | | `commit/` | 策略路由、4 种合并策略、原子写入器、写回执、双端 Outbox 与 Dreaming 后台整合引擎 |
 | | `index/` | `IndexRecordBuilder`、多引擎 `OutboxWorker`、SQL `LISTEN/NOTIFY` 监听、目录 DAG 摘要与 `RepairJob` |
-| | `retrieval/` | 查询规划、混合/分层/无向量检索、热度与有效事实排序、JEV 决策重排、语义图扩展、四路代码搜索与访问追踪 |
+| | `retrieval/` | 查询规划、混合/分层/无向量检索、热度与有效事实排序、JEV 节点重排与片段筛选、语义图扩展、四路代码搜索与访问追踪 |
 | | `providers/` | LLM、Embedding、Decision（JEV）、向量库（openGauss/Chroma/Milvus/Memory）、图存储、RAGFlow 与统一配置加载 |
 | | `service/` | `MemoryWriteAPI`、`MemoryReadAPI`、代码资源与同步、工具输出过滤、团队空间生命周期、离线迁移协调与 `GraphService`/`OperatorService` |
 | | `server/` | Flask HTTP API（`app.py`）、团队管理网关（`management_app.py`）、MCP 服务、认证与租户管理、知识库 API、离线迁移服务与 Memory Viewer 静态 SPA |
@@ -320,9 +320,10 @@ flowchart LR
     SR -->|"L0/L1 目录路标"| HS["HierarchicalSearcher<br/>树展开至 L2 · 分数传播<br/>α·child + (1-α)·parent"]
     SR -->|"L2 直接命中"| RK
     HS --> RK["排序与时态过滤<br/>热度衰减 · 有效事实 valid_at ·<br/>current_fact_ranking"]
-    RK --> OPT["可选增强通道<br/>Scene 场景补充 · SemanticContextGraph (1/2-hop) ·<br/>JEV Decision 重排"]
+    RK --> OPT["可选增强通道<br/>Scene 场景补充 · SemanticContextGraph (1/2-hop)"]
     OPT --> HYD["ContextReader 权威 ACL 水合<br/>+ AccessTracker 访问记账"]
-    HYD --> BUD["4-Tier TokenBudget 分配与组装<br/>稳定槽位在前（KV-Cache 友好）"]
+    HYD --> DEC["可选节点重排 → 可选片段筛选"]
+    DEC --> BUD["4-Tier TokenBudget 分配与组装<br/>稳定槽位在前（KV-Cache 友好）"]
 ```
 
 ### 5.2 分层检索与排序机制
@@ -331,7 +332,7 @@ flowchart LR
 2. **混合与无向量召回（`SeedRetriever`）**：`default` 模式下支持纯向量检索，或在 `retrieval.hybrid_enabled: true` 时并行查询向量库与倒排索引（`opengauss_native` BM25 / `sqlite_fts`）并按加权 RRF（`rrf_k=60`）融合；`vector_free` 模式直接走 AGFS + SQLite FTS5 或字面扫描。
 3. **L0/L1 → L2 分层展开（`HierarchicalSearcher`）**：利用聚焦的 L0 摘要与 L1 概述作为目录路标递归展开子节点，通过分数传播公式将强匹配父主题的信号传递给其下 L2 正文，解决长文档向量信号被稀释的召回盲区。配置 `retrieval.expand_hierarchy: false` 可关闭展开直查 L2。
 4. **热度与有效事实过滤**：结合 `hotness_score`（默认半衰期 7 天、`hotness_alpha=0.2`）、Dreaming `recall_eligible()` 时效判定及 `current_fact_ranking` 排序，优先返回当前有效、高信噪比证据。
-5. **可选增强与重排**：按部署配置依次叠加场景记忆补充、语义关系图一/二跳邻居（零检索期 LLM）及 JEV 决策重排（`retrieval.decision_rerank_enabled: true`，通用模型仅排序；固定容量 JEV 1.14 模型对授权水合普通记忆及摘要分批评分，保留概率 >= 0.35 并保底前三条，沿用原生准入与预算）。
+5. **增强与证据选择**。场景记忆与语义图邻居可补充候选。Compose 读取获授权的内容后，按配置执行[节点重排与片段筛选](decision-retrieval_zh.md)，再交由原生选择器按预算组装。
 
 ### 5.3 四级优先级 Token 预算与 KV-Cache 友好排布
 

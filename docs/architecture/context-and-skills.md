@@ -15,9 +15,10 @@ flowchart LR
     QP -->|"Lexical Top-K"| Lex["InvertedIndex<br/>(openGauss BM25 / SQLite FTS5)"]
     Vec & Lex --> RRF["Weighted RRF 融合<br/>(vector_top_k / lexical_top_k / rrf_k)"]
     RRF --> Hier["HierarchicalSearcher<br/>L0 种子 → L1 目录导航 → L2 渐进展开"]
-    Hier --> Rerank["可选 Jev 决策重排<br/>(decision_rerank_enabled)"]
-    Rerank --> Read["ContextReader.read_many<br/>权限校验 + Dreaming 有效事实快照复用"]
-    Read --> Out["已排序 RetrievedBlock 列表"]
+    Hier --> Read["权限校验与正文读取"]
+    Read --> Rerank["可选节点重排"]
+    Rerank --> Select["可选片段筛选"]
+    Select --> Out["原生证据选择与上下文组装"]
 ```
 
 ### 核心设计要点
@@ -26,7 +27,7 @@ flowchart LR
 - **双模式检索**：
   - `default` 模式：支持纯向量检索，或在 `retrieval.hybrid_enabled: true` 下以 RRF 融合向量与词法倒排（`opengauss_native` / `sqlite_fts`）。
   - `vector_free` 模式：搭配 AGFS 存储运行，省略 Embedding 与向量库，直接基于 `sqlite_fts`（支持 `literal` 或 `sqlite_bm25` 排序）、`opengauss_native` 或 AGFS 字面扫描检索。
-- **Jev 兼容决策重排**：启用 `retrieval.decision_rerank_enabled: true` 且配置 `decision` 块后，使用独立决策模型对候选证据重排，详见 [决策模型参考](../integrations/backends/decision-models_zh.md)。
+- **证据选择**。Compose 支持独立开启[节点重排与片段筛选](decision-retrieval_zh.md)。前者调整候选集，后者限制可用原文区间。参见[开关与示例](../integrations/backends/decision-models_zh.md)。
 
 ---
 

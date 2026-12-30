@@ -100,7 +100,7 @@ Visit the [Integrations Hub](integrations/README.md) ([中文](integrations/READ
 | [Milvus 2.6 External Vector Store](integrations/backends/milvus_en.md) · [中文](integrations/backends/milvus.md) | External Milvus 2.6 cluster configuration via `pymilvus`. |
 | [RAGFlow External Knowledge Base](integrations/backends/ragflow_en.md) · [中文](integrations/backends/ragflow.md) | External document parsing, personal/shared KB ACLs, and SQL CAS document replacement. |
 | [Redis & DynamicProvider (CacheFS / PathLock)](integrations/backends/cachefs-redis_en.md) · [中文](integrations/backends/cachefs-redis.md) | AGFS read-through caching via Redis or C ABI v1 dynamic libraries plus optional cache-backed path locks. |
-| [Jev-Compatible Decision Models](integrations/backends/decision-models.md) · [中文](integrations/backends/decision-models_zh.md) | Dedicated decision model protocol and retrieval reranking configuration. |
+| [Jev-Compatible Decision Models](integrations/backends/decision-models.md) · [中文](integrations/backends/decision-models_zh.md) | Protocol, switches and troubleshooting. See [reranking and passage selection design](architecture/decision-retrieval.md). |
 
 ### 5.3 APIs, Protocols & Python Frameworks (`integrations/apis/`)
 

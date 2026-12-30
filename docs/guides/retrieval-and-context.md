@@ -2,7 +2,7 @@
 
 [特性使用指南](README_zh.md) · [文档中心](../README_zh.md) · [检索与上下文设计](../architecture/context-and-skills.md)
 
-本指南说明如何为不同业务场景选择检索模式（分层向量、混合 BM25、无向量、JEV 重排），并结合两阶段会话压缩、大工具结果外置化与自适应输出过滤控制上下文窗口长度与 Token 成本。
+本指南说明如何为不同业务场景选择检索模式（分层向量、混合 BM25、无向量）及可选的 JEV 重排与片段筛选，并结合两阶段会话压缩、大工具结果外置化与自适应输出过滤控制上下文窗口长度与 Token 成本。
 
 ---
 
@@ -15,7 +15,8 @@
 | **默认分层向量检索（`default`）** | 向量召回 + L0/L1 目录路标分层下钻至 L2 | 常规自然语言问答与跨会话语义召回 | 已配置 Embedding 与向量库 |
 | **混合检索（`hybrid_enabled: true`）** | 向量召回 + 倒排词法（openGauss 原生 BM25 / SQLite FTS5）加权 RRF 融合 | 同时覆盖语义改写与精确标识符（项目代号、错误码、接口名） | API 与全部 Outbox Worker 保持一致的 `inverted_index` 配置 |
 | **无向量模式（`vector_free`）** | 关闭向量库，直接基于 AGFS 词法/字面核验排序 | 无 Embedding 服务或轻量本地 AGFS 部署 | 需 `storage.backend: agfs`、`hybrid_enabled: false`，且关闭团队空间/代码检索/场景/技能沉淀 |
-| **JEV 决策重排（`decision_rerank_enabled`）** | 在召回候选上调用独立 JEV 兼容决策模型重排 | 候选池已包含正确答案但排序靠后的高准确率问答场景 | 已配置 `decision` 模型与 `OGMEM_DECISION_API_KEY` |
+| **节点重排（`decision_rerank_enabled`）** | 对已有候选排序，指定版本还会过滤低分节点 | 相关记忆已召回但排序靠后 | 有效的 `decision` 配置 |
+| **片段筛选（`passage_selection_enabled`）** | 在 Compose 中限制可用原文区间 | 长记忆中仅部分内容有用 | `jev-1.14.0` 或 `typesafe-ai/jev-1.14.0` |
 
 ---
 
@@ -114,20 +115,17 @@ retrieval:
     provider: sqlite_fts             # sqlite_fts（进程内临时 FTS5）或 none（直接扫描 AGFS）
 ```
 
-### 3.3 JEV 决策模型重排
+### 3.3 节点重排与片段筛选
 
-配置 JEV 兼容协议决策模型（官方 Jev、Vercel 网关或自托管 Laya），仅对已水合的普通记忆候选执行重排（详细协议见 [决策模型配置参考](../integrations/backends/decision-models_zh.md)）：
+先按[决策模型参考](../integrations/backends/decision-models_zh.md)配置模型和服务凭据。在已有重排部署上，先检查模型名是否支持筛选。若只希望减少长记忆中的无关正文，可单开筛选。
 
 ```yaml
-decision:
-  provider: jev
-  base_url: "https://ai-gateway.vercel.sh/typesafe"
-  model: "typesafe-ai/jev"           # API Key 通过环境变量 OGMEM_DECISION_API_KEY 提供
-  timeout_seconds: 30
-
 retrieval:
-  decision_rerank_enabled: true
+  decision_rerank_enabled: false
+  passage_selection_enabled: true
 ```
+
+用同一身份、问题和预算对比原生与开启后的 Compose 上下文，检查目标事实和补充线索是否保留。分别记录回答模型输入、决策调用用量及耗时。若关键记忆从未进入候选集，先检查召回范围与权限。详见[设计与失败行为](../architecture/decision-retrieval_zh.md)。
 
 ---
 

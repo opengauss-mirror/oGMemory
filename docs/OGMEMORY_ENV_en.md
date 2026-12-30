@@ -133,7 +133,7 @@ cache:
 
 Extraction tool selection requires valid `decision` configuration and explicit `memory.extraction.decision_tool_selection_enabled` (`OGMEM_EXTRACTION_DECISION_TOOL_SELECTION_ENABLED`, default `false`), independently of retrieval reranking. See [data sent to the provider](integrations/backends/decision-models.md#extraction-modes).
 
-`decision` is explicitly opt-in and independent of `llm` (setting the env var alone does not activate it). Supports Jev-compatible endpoints (TypeSafe, Vercel AI Gateway, or self-hosted Laya). See the [Jev-Compatible Decision Model Reference](integrations/backends/decision-models.md) for full protocol, reranking, and Lazy controller details.
+`decision` is explicitly opt-in and independent of `llm` (setting the env var alone does not activate it). Supports Jev-compatible endpoints (TypeSafe, Vercel AI Gateway, or self-hosted Laya). See the [Jev-Compatible Decision Model Reference](integrations/backends/decision-models.md) for protocol, reranking, passage selection and extraction tool selection.
 
 | YAML Path | Environment Variable | Default | Description |
 | --- | --- | --- | --- |
@@ -285,6 +285,7 @@ Configured on the server and shared by HTTP, MCP, and all Agent adapters:
 | `retrieval.inverted_index.options.table_name` | — | `lexical_index_opengauss_native` | Native BM25 table name |
 | `retrieval.agfs_fts_ranker` | `OGMEM_RETRIEVAL_AGFS_FTS_RANKER` | `literal` | `vector_free` + `sqlite_fts` only: `literal` or `sqlite_bm25` |
 | `retrieval.decision_rerank_enabled` | `OGMEM_RETRIEVAL_DECISION_RERANK_ENABLED` | `false` | Enables Jev decision reranking over ACL-hydrated ordinary memories (requires valid `decision` block) |
+| `retrieval.passage_selection_enabled` | `OGMEM_RETRIEVAL_PASSAGE_SELECTION_ENABLED` | `false` | Select source spans in Compose independently of reranking. Requires valid `decision` and either `jev-1.14.0` or `typesafe-ai/jev-1.14.0`. |
 | `retrieval.vector_top_k` / `lexical_top_k` | `OGMEM_RETRIEVAL_VECTOR_TOP_K` / `LEXICAL_TOP_K` | `100` / `50` | Per-branch candidate limits |
 | `retrieval.rrf_k` / `semantic_weight` / `lexical_weight` | `OGMEM_RETRIEVAL_RRF_K` / `SEMANTIC_WEIGHT` / `LEXICAL_WEIGHT` | `60` / `1.0` / `1.0` | Weighted RRF smoothing constant and branch weights |
 | `retrieval.max_top_k` / `default_top_k` / `global_search_topk` | `OGMEM_RETRIEVAL_MAX_TOP_K` / `DEFAULT_TOP_K` / `GLOBAL_SEARCH_TOPK` | `50` / `10` / `30` | Query `top_k` ceiling, default, and global seed limit |
