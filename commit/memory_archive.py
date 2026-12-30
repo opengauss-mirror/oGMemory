@@ -16,7 +16,7 @@ def archive_memory(fs: ContextFS, outbox, node: ContextNode, ctx: RequestContext
     uri = node.uri
     original = deepcopy(node)
     guard = getattr(fs, "memory_archive_guard", None)
-    protection = guard(original, ctx, outbox) if callable(guard) and outbox is not None else nullcontext()
+    protection = guard(original, ctx, outbox) if callable(guard) else nullcontext()
     with protection as rollback:
         fs.archive_node(uri, ctx)
         if outbox is None:

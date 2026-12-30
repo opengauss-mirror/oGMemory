@@ -3434,23 +3434,20 @@ class AGFSContextFS:
         """Exclude deletion and projection recovery until registration or rollback."""
         from commit.write_receipts import projection_receipts
 
-        bindings = projection_receipts(node.metadata)
-        if not bindings:
-            yield None
-            return
-
+        # Even an unbound snapshot may have acquired a receipt since authorization.
         uri = node.uri
-        with self.memory_identity_lock(uri.rsplit("/", 1)[0], ctx), outbox.processing_lock(
-            uri, timeout_seconds=5,
+        with self.memory_identity_lock(uri.rsplit("/", 1)[0], ctx), (
+            outbox.processing_lock(uri, timeout_seconds=5) if outbox is not None else nullcontext()
         ) as lease:
             current = self.read_node(uri, ctx)
-            if (projection_receipts(current.metadata) != bindings
+            if (projection_receipts(current.metadata) != projection_receipts(node.metadata)
                     or current.metadata["version"] != node.metadata["version"]
                     or current.metadata.get("created_at") != node.metadata.get("created_at")):
                 raise ConcurrentModificationError(uri, node.metadata["version"], current.metadata["version"])
 
             def rollback():
-                lease.ensure_owned()
+                if lease is not None:
+                    lease.ensure_owned()
                 self._rollback_memory_archive(current, ctx)
 
             yield rollback

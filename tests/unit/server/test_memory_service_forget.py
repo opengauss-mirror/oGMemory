@@ -153,18 +153,19 @@ def test_forget_memory_allows_admin_for_agent_scoped_memory():
     assert fs.archived == [uri]
 
 
-def _write_bound_memory(fs, store, ctx, operation_id="forget-test"):
+def _write_memory(fs, store, ctx, operation_id="forget-test", content="The receiver was repaired."):
     from commit.write_receipts import receipt_projection
     from service.api import MemoryWriteAPI
     from tests.unit.commit.test_memory_identity import memory
     from tests.unit.server.test_extraction_batch_recovery import NoModel
 
     writer = MemoryWriteAPI(fs, NoModel(), store, directory_summary_enabled=False)
-    candidate = memory("receiver", content="The receiver was repaired.", write_operation_id=operation_id)
+    candidate = memory("receiver", content=content, write_operation_id=operation_id)
     plan = writer._writer.write_candidate(candidate, ctx)
     node = fs.read_node(plan.target_uri, ctx)
-    event_id = receipt_projection(node, candidate.write_operation_id)["event_id"]
-    assert store.get_event_status(node.uri, event_id) == "PENDING"
+    if operation_id:
+        event_id = receipt_projection(node, operation_id)["event_id"]
+        assert store.get_event_status(node.uri, event_id) == "PENDING"
     return node
 
 
@@ -180,7 +181,7 @@ def test_agfs_forget_rollback_preserves_bound_memory(dreaming, monkeypatch):
     client, fs, store = make_runtime()
     fs.dreaming_enabled = dreaming
     ctx = request_context()
-    node = _write_bound_memory(fs, store, ctx)
+    node = _write_memory(fs, store, ctx)
     path = fs._uri_to_agfs_path(node.uri) + fs.FILE_META
     meta = json.loads(client.read(path))
 
@@ -241,9 +242,9 @@ def test_agfs_archive_guard_rechecks_receipts_through_wrapped_backends():
 
     _, fs, store = make_runtime()
     ctx = request_context()
-    original = _write_bound_memory(fs, store, ctx)
+    original = _write_memory(fs, store, ctx)
     fs.delete_node(original.uri, ctx)
-    replacement = _write_bound_memory(fs, store, ctx, "replacement")
+    replacement = _write_memory(fs, store, ctx, "replacement")
     assert replacement.uri == original.uri
     with pytest.raises(ConcurrentModificationError):
         archive_memory(Wrapper(fs), Wrapper(store), original, ctx)
@@ -263,7 +264,7 @@ def test_forget_does_not_restore_active_memory_when_archive_publish_is_unconfirm
     client, fs, store = make_runtime()
     ctx = request_context()
     if bound:
-        node = _write_bound_memory(fs, store, ctx)
+        node = _write_memory(fs, store, ctx)
     else:
         node = memory_node(ctx)
         fs.write_node(node, ctx)
@@ -297,3 +298,34 @@ def test_forget_does_not_restore_active_memory_when_archive_publish_is_unconfirm
     assert worker.process_event(event, ctx).success
     index.delete.assert_called_once()
     assert json.loads(client.read(path))["status"] == "ARCHIVED"
+
+
+@pytest.mark.parametrize("dreaming", [False, True])
+def test_forget_rejects_unbound_snapshot_after_concurrent_bound_merge(dreaming, monkeypatch):
+    from commit.write_receipts import projection_receipts
+    from core.errors import ConcurrentModificationError
+    from tests.unit.commit.test_request_outbox_events import make_runtime, request_context
+
+    _, fs, store = make_runtime()
+    fs.dreaming_enabled = dreaming
+    ctx = request_context()
+    original = _write_memory(fs, store, ctx, operation_id="")
+    assert not projection_receipts(original.metadata)
+    read = fs.read_node
+    updated = None
+
+    def read_then_merge(uri, context):
+        nonlocal updated
+        snapshot = read(uri, context)
+        monkeypatch.setattr(fs, "read_node", read)
+        updated = _write_memory(fs, store, ctx, "concurrent", "New repair details.")
+        return snapshot
+
+    monkeypatch.setattr(fs, "read_node", read_then_merge)
+    with pytest.raises(ConcurrentModificationError):
+        _service(fs, store).forget_memory(original.uri, ctx)
+    current = read(original.uri, ctx)
+    assert updated.uri == original.uri
+    assert current.content == updated.content
+    assert current.metadata == updated.metadata
+    assert "concurrent" in projection_receipts(current.metadata)
