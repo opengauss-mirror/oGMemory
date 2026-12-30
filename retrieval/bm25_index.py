@@ -16,6 +16,7 @@ Uses rank_bm25 library with English tokenization (NLTK).
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import math
@@ -574,6 +575,32 @@ class Bm25Index:
         """Number of BM25 builds, useful for lifecycle diagnostics/tests."""
         with self._lock:
             return self._rebuild_count
+
+    def snapshot(self) -> dict:
+        """Return a stable read-only snapshot of documents, tokens, and materialized BM25 scoring state."""
+        with self._lock:
+            self._ensure_built()
+            scoring = None
+            if self._bm25 is not None:
+                scoring = {
+                    "corpus_size": int(self._bm25.corpus_size),
+                    "avgdl": float(self._bm25.avgdl),
+                    "doc_len": [int(n) for n in self._bm25.doc_len],
+                    "doc_freqs": [sorted(freq.items()) for freq in self._bm25.doc_freqs],
+                    "idf": sorted((str(term), float(weight)) for term, weight in self._bm25.idf.items()),
+                    "k1": float(self._bm25.k1),
+                    "b": float(self._bm25.b),
+                    "epsilon": float(self._bm25.epsilon),
+                }
+            return {
+                "rebuild_count": self._rebuild_count,
+                "dirty": self._dirty,
+                "ids": list(self._ids),
+                "metas": copy.deepcopy(self._metas),
+                "texts": list(self._texts),
+                "tokenized": [list(tokens) for tokens in self._tokenized],
+                "scoring": scoring,
+            }
 
 
 def _matches_filters(metadata: dict, filters: dict) -> bool:

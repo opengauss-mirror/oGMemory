@@ -417,3 +417,25 @@ def test_reuses_field_tokenization_only_within_a_bulk_update():
         assert tokenize.call_count == 1
         index.bulk_upsert(docs)
         assert tokenize.call_count == 2
+
+
+def test_snapshot_materializes_and_reflects_scoring_state():
+    index = Bm25Index()
+    index.bulk_upsert([
+        Bm25Document("d1", "alpha beta", {"account_id": "acme", "nested": {"tags": ["a"]}}),
+        Bm25Document("d2", "gamma delta", {"account_id": "acme"}),
+    ])
+    before = index.snapshot()
+    assert before["rebuild_count"] == 1 and not before["dirty"]
+    assert before["ids"] == ["d1", "d2"] and before["scoring"]["corpus_size"] == 2
+    # Nested metadata in snapshot is isolated from the live index in both directions.
+    before["metas"][0]["nested"]["tags"].append("from-snapshot")
+    assert index._metas[0]["nested"]["tags"] == ["a"]
+    prior = index.snapshot()
+    index._metas[0]["nested"]["tags"].append("from-index")
+    assert prior["metas"][0]["nested"]["tags"] == ["a"]
+    assert index.snapshot()["metas"][0]["nested"]["tags"] == ["a", "from-index"]
+    index._bm25.idf["gamma"] = 99.0
+    after = index.snapshot()
+    assert after["ids"] == before["ids"] and after["tokenized"] == before["tokenized"]
+    assert after["scoring"]["idf"] != before["scoring"]["idf"]
