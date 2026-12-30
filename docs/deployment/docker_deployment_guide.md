@@ -17,6 +17,20 @@
 | 构建上下文 | **必须从仓库根目录构建**，且上下文中同时包含 `agfs/` 与 `cache_runtime/`（`agfs/go.mod` 通过 `replace ../cache_runtime` 引用统一缓存运行时） |
 | 数据库依赖 | 外部或 Compose 托管的 [openGauss](../OGMEMORY_ENV.md#opengauss-700-版本兼容性与空库验收)、PostgreSQL 16（含 `pgvector`）或外部 Milvus 2.6 |
 
+### Docker 快速启动
+
+在 ARM64 Linux 主机上使用已安装的 `ogmem` CLI，从仓库根目录运行以下命令。此流程调用 [快速部署脚本](../../deploy/user-quickstart/deploy.sh)，需要 Docker、Bash、`ss` 和常用 GNU 命令行工具。在交互式终端中，请按提示确认并启动容器。
+
+请预先设置下方的环境变量，分别提供语言模型和嵌入模型的 API 密钥、服务地址和模型名称。将 `EMBEDDING_DIMENSION` 设为嵌入模型的实际输出维度。若宿主机端口 `18090` 已占用，请调整 `--port`。
+
+```bash
+ogmem onboard --non-interactive --mode docker --provider openai --api-key "$LLM_API_KEY" \
+  --base-url "$LLM_BASE_URL" --model "$LLM_MODEL" \
+  --embedding-provider openai --embedding-api-key "$EMBEDDING_API_KEY" \
+  --embedding-base-url "$EMBEDDING_BASE_URL" \
+  --embedding-model "$EMBEDDING_MODEL" --embedding-dimension "$EMBEDDING_DIMENSION" --port 18090
+```
+
 ---
 
 ## 2. 仓库 Dockerfile 矩阵

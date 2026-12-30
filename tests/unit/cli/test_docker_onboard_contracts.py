@@ -211,11 +211,15 @@ def test_docker_menus_offer_only_supported_providers(monkeypatch):
     assert [label for label, _ in menus] == ["LLM provider:", "Embedding provider:"]
 
 
-@pytest.mark.parametrize("readme", ["README.md", "README_zh.md"])
-def test_documented_docker_command_consumes_all_explicit_model_settings(monkeypatch, readme):
-    text = (ROOT / readme).read_text(encoding="utf-8")
-    block = next(block for block in re.findall(r"```bash\n(.*?)```", text, re.S)
-                 if "ogmem onboard" in block and "--mode docker" in block)
+@pytest.mark.parametrize("guide", ["docker_deployment_guide.md", "docker_deployment_guide_en.md"])
+def test_documented_docker_command_consumes_all_explicit_model_settings(monkeypatch, guide):
+    text = (ROOT / "docs" / "deployment" / guide).read_text(encoding="utf-8")
+    block = next(
+        (b for b in re.findall(r"```bash\n(.*?)```", text, re.S)
+         if "ogmem onboard" in b and "--mode docker" in b and "--non-interactive" in b),
+        None,
+    )
+    assert block, f"Missing non-interactive Docker onboarding example in {guide}"
     values = {
         "LLM_API_KEY": "explicit-llm-key", "LLM_BASE_URL": "https://private-llm.example.test/v1",
         "LLM_MODEL": "custom-llm", "EMBEDDING_API_KEY": "explicit-embedding-key",
@@ -227,7 +231,7 @@ def test_documented_docker_command_consumes_all_explicit_model_settings(monkeypa
     command = shlex.split(block.replace("\\\n", ""))
     args = build_parser().parse_args(command[1:])
     def forbidden(*args, **kwargs):
-        raise AssertionError("fully configured README example must not prompt")
+        raise AssertionError("fully configured Docker example must not prompt")
     for name in ("select", "confirm", "input_masked", "input_validated"):
         monkeypatch.setattr(onboard, name, forbidden)
     assert args.non_interactive
