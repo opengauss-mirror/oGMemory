@@ -195,27 +195,30 @@ ogmem mcp --transport sse --host 0.0.0.0 --port 8191 --path /mcp
 ### 4.2 Memory Write, Feedback, Status & Delete (4 Tools)
 
 - **`ogm_write_memory(session_id, text=None, messages=None, agent_id=None, client_request_id=None, trace_request_id=None, force_extract=False, wait=False)`**: Submit either `text` or `messages` (never both). Accepted writes automatically capture redacted Trace events (up to 10,000 chars each) finalized by `turn_end` across stdio, Streamable HTTP, and SSE; retrying a write with the same `client_request_id` reuses event IDs. On an accepted write, a retryable Trace failure (`trace_captured=false`, `trace_status="PENDING"`) preserves the write receipt and returns a batch-bound token in `trace_error.trace_request_id` (alongside `trace_batch_id` and optional `stop_event_index`), while a permanent Trace failure sets `trace_captured=false`, `trace_status="FAILED"`, and `trace_error.retryable=false`; pass `trace_request_id` while resending the exact original `session_id`, `agent_id`, and `text` or `messages` (and if `client_request_id` is passed, it must match the request ID in `trace_request_id`) to retry only the original Trace batch without repeating the memory write. `CallToolResult.isError` is set to `true` when `request_status` is `FAILED`, `DEGRADED`, or `NEEDS_CONFIRMATION` (including when a `trace_request_id` trace-only retry fails).
-- **`ogm_submit_feedback(session_id, assessment=None, receipt=None, body=None, agent_id=None)`**: Registered when write tools are enabled (non-`code`, non-`search-edit`) and `memory_evolution.feedback_observation_enabled: true` (`OGMEM_FEEDBACK_OBSERVATION_ENABLED=true`, SQL backend; see [Configuration Reference](../../OGMEMORY_ENV_en.md)). Submit either a user `assessment` (`event_id`, `subject_type` [`task`/`step`/`item`], `subject_id`, `verdict`, plus `run_id`/`phase` for `task`, `retrieval_id`/`item_id` for `item`, optional `reason`/`source_ref`/`observed_at`/`supersedes_id`; server enforces `source_tier="user"`) or a `receipt` (+ optional `body`). **Controlled-host restriction**: `receipt` is accepted only from an in-process controlled host bound via `MemoryService.feedback_run(...)` / `server.feedback.controlled_run(...)`; external MCP clients submitting `receipt` are rejected (`AccessDeniedError`). Generate a unique `event_id` per new assessment and reuse the same `event_id` + payload only when retrying that exact submission (reusing an `event_id` with different content fails with a conflict). `retrieval_id` and `item_id` are optional (omitted on manifest persistence failure or `max_response_chars` budget exhaustion); skip feedback submission when either is absent:
+- **`ogm_submit_feedback(session_id, assessment=None, receipt=None, body=None, agent_id=None)`**: Registered when write tools are enabled (non-`code`, non-`search-edit`) and `memory_evolution.feedback_observation_enabled: true` (`OGMEM_FEEDBACK_OBSERVATION_ENABLED=true`, SQL backend; see [Configuration Reference](../../OGMEMORY_ENV_en.md)). Submit either a user `assessment` (`event_id`, `subject_type` [`task`/`step`/`item`], `subject_id`, `verdict`, plus `run_id`/`phase` for `task`, `retrieval_id`/`item_id` for `item`, optional `reason`/`source_ref`/`observed_at`/`supersedes_id`; server enforces `source_tier="user"`) or a `receipt` (+ optional `body`). **Controlled-host restriction**: `receipt` is accepted only from an in-process controlled host bound via `MemoryService.feedback_run(...)` / `server.feedback.controlled_run(...)`; external MCP clients submitting `receipt` are rejected (`AccessDeniedError`). Generate a unique `event_id` per new assessment and reuse the same `event_id` + payload only when retrying that exact submission (reusing an `event_id` with different content fails with a conflict). `retrieval_id` and `item_id` are optional (omitted on manifest persistence failure or `max_response_chars` budget exhaustion); skip feedback submission when either is absent.
+
+Define the helper below before running `main()`. In `main()`, call `await query_and_submit_feedback(session)` after `await session.initialize()`. This example assumes the user has marked the first hit as useful.
 
 ```python
 from uuid import uuid4
 
-res = await session.call_tool("ogm_query_memory", {
-    "query": "export report workflow", "session_id": "s-1", "include_feedback_ids": True,
-})
-data = res.structured_content or {}
-hits = data.get("hits") or []
-retrieval_id = data.get("retrieval_id")
-item_id = hits[0].get("item_id") if hits else None
-if retrieval_id and item_id:
-    event_id = f"fb-{uuid4().hex}"  # reuse the same event_id + payload only when retrying
-    await session.call_tool("ogm_submit_feedback", {
-        "session_id": "s-1",
-        "assessment": {
-            "event_id": event_id, "subject_type": "item", "subject_id": item_id,
-            "retrieval_id": retrieval_id, "item_id": item_id, "verdict": "useful",
-        },
+async def query_and_submit_feedback(session):
+    res = await session.call_tool("ogm_query_memory", {
+        "query": "export report workflow", "session_id": "s-1", "include_feedback_ids": True,
     })
+    data = res.structured_content or {}
+    hits = data.get("hits") or []
+    retrieval_id = data.get("retrieval_id")
+    item_id = hits[0].get("item_id") if hits else None
+    if retrieval_id and item_id:
+        event_id = f"fb-{uuid4().hex}"  # reuse the same event_id + payload only when retrying
+        await session.call_tool("ogm_submit_feedback", {
+            "session_id": "s-1",
+            "assessment": {
+                "event_id": event_id, "subject_type": "item", "subject_id": item_id,
+                "retrieval_id": retrieval_id, "item_id": item_id, "verdict": "useful",
+            },
+        })
 ```
 - **`ogm_get_write_request_status(session_id, client_request_id, agent_id=None)`**: Inspect durable source, semantic extraction, and projection status for a submitted write.
 - **`ogm_delete_memory(uri, reason=None, session_id=None, agent_id=None, client_request_id=None)`**: Soft-archive one explicit memory URI. Rejects collection URIs, Skills (use `ogm_delete_skill`), and `profile`; deleting agent-scoped items requires `ADMIN` or `ROOT`.
