@@ -39,6 +39,7 @@ RUN apk add --no-cache ca-certificates sqlite-libs python3 jq oniguruma
 WORKDIR /app
 
 # Copy binary from builder
+COPY LICENSE ./LICENSE
 COPY --from=builder /build/agfs-server .
 
 # Copy configuration files to root

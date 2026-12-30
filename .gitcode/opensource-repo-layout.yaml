@@ -1,0 +1,40 @@
+project: opengauss/oGMemory
+version: "1.0"
+
+directories:
+  - path: "./agfs/"
+    type: upstream
+  - path: "./scripts/vendor/beam/"
+    type: third_party
+  - path: "./plugins/agent-plugins/tests/"
+    type: test
+  - path: "./plugins/deepseek-harness/tests/"
+    type: test
+  - path: "./plugins/opencode/tests/"
+    type: test
+  - path: "./tests/"
+    type: test
+
+files:
+  - path: "./plugins/deepseek-harness/LICENSE"
+    type: license
+  - path: "./plugins/openclaw/LICENSE"
+    type: license
+  - path: "./plugins/opencode/LICENSE"
+    type: license
+  - path: "./plugins/openclaw/artifact-recall-session.test.js"
+    type: test
+  - path: "./plugins/openclaw/capture-recall.test.js"
+    type: test
+  - path: "./plugins/openclaw/compact.test.js"
+    type: test
+  - path: "./plugins/openclaw/first-view-externalization.test.js"
+    type: test
+  - path: "./plugins/openclaw/source-identity.test.js"
+    type: test
+  - path: "./plugins/openclaw/trace.test.js"
+    type: test
+  - path: "./plugins/openclaw/write-receipts.test.js"
+    type: test
+  - path: "./LICENSE"
+    type: license

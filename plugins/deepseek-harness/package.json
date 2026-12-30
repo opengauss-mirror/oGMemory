@@ -6,6 +6,7 @@
   "main": "index.js",
   "exports": "./index.js",
   "files": [
+    "LICENSE",
     "index.js",
     "lib",
     "scripts",
