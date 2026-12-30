@@ -213,3 +213,53 @@ def test_agfs_forget_rollback_preserves_bound_memory(dreaming, monkeypatch):
     current = fs.read_node(node.uri, ctx)
     assert current.content == replacement.content
     assert "_projection_event_id" not in current.metadata
+
+
+@pytest.mark.parametrize("bound", [False, True])
+def test_forget_does_not_restore_active_memory_when_archive_publish_is_unconfirmed(bound, monkeypatch):
+    import json
+    from pathlib import PurePosixPath
+    from unittest.mock import Mock
+
+    from commit.outbox_store import OutboxPublishOutcomeUnknownError
+    from index.outbox_worker import OutboxWorker
+    from tests.unit.commit.test_request_outbox_events import make_runtime, memory_node, request_context
+
+    client, fs, store = make_runtime()
+    ctx = request_context()
+    node = memory_node(ctx)
+    fs.write_node(node, ctx)
+    path = fs._uri_to_agfs_path(node.uri) + fs.FILE_META
+    if bound:
+        meta = json.loads(client.read(path))
+        meta["_projection_event_id"] = store.build_write_event(node).event_id
+        client.write(path, json.dumps(meta).encode())
+
+    move, read = client.mv, client.read
+    published = None
+
+    def lose_ack(src, dst):
+        nonlocal published
+        move(src, dst)
+        if PurePosixPath(src).name.startswith(".tmp_"):
+            published = dst
+            raise TimeoutError("rename response lost")
+
+    def fail_confirmation(target):
+        if target == published:
+            raise TimeoutError("confirmation unavailable")
+        return read(target)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(client, "mv", lose_ack)
+        patch.setattr(client, "read", fail_confirmation)
+        with pytest.raises(OutboxPublishOutcomeUnknownError):
+            _service(fs, store).forget_memory(node.uri, ctx)
+
+    event_id = PurePosixPath(published).stem
+    [(_, event)] = store.list_pending_events([(node.uri, event_id)])
+    index = Mock()
+    worker = OutboxWorker(index, None, fs=fs)
+    assert worker.process_event(event, ctx).success
+    index.delete.assert_called_once()
+    assert json.loads(client.read(path))["status"] == "ARCHIVED"

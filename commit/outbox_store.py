@@ -21,7 +21,7 @@ from commit.code_resource_events import (
 )
 from commit.outbox_scope import record_persisted_event, remember_persisted_event
 from core.enums import EventType
-from core.errors import ConcurrentModificationError
+from core.errors import ConcurrentModificationError, OutboxPublishOutcomeUnknownError
 from core.interfaces import ContextFS
 from core.lexical import lexical_scopes_from_index_records
 from core.logging_config import get_logger
@@ -30,10 +30,6 @@ from core.models import ContextNode, IndexRecord, OutboxEvent, RequestContext
 logger = get_logger(__name__)
 _AGENT_PROCESSING_LEASE = ContextVar("agent_processing_lease", default=None)
 _PROCESSING_LEASES = ContextVar("outbox_processing_leases", default=None)
-
-
-class OutboxPublishOutcomeUnknownError(RuntimeError):
-    """Raised when an atomic event publish cannot be classified safely."""
 
 
 def serialize_outbox_event(event: OutboxEvent) -> bytes:

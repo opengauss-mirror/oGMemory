@@ -3,7 +3,7 @@
 from contextlib import ExitStack
 from copy import deepcopy
 
-from core.errors import ConcurrentModificationError
+from core.errors import ConcurrentModificationError, OutboxPublishOutcomeUnknownError
 from core.interfaces import ContextFS
 from core.logging_config import get_logger
 from core.models import ContextNode, RequestContext
@@ -21,7 +21,7 @@ def _has_bound_projection(fs, outbox, node: ContextNode) -> bool:
 
 
 def archive_memory(fs: ContextFS, outbox, node: ContextNode, ctx: RequestContext) -> str | None:
-    """Archive an authorized memory and undo the archive if registration fails."""
+    """Archive an authorized memory and roll back only on definite registration failure."""
     uri = node.uri
     with ExitStack() as locks:
         lease = None
@@ -47,6 +47,9 @@ def archive_memory(fs: ContextFS, outbox, node: ContextNode, ctx: RequestContext
             else:
                 event = outbox.register_archive(uri, ctx)
             return getattr(event, "event_id", None)
+        except OutboxPublishOutcomeUnknownError:
+            # The worker may already have a durable event that removes this projection.
+            raise
         except Exception:
             try:
                 if lease is not None:
