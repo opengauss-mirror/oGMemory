@@ -65,7 +65,7 @@ def test_sql_batch_only_loads_visible_owners(visible):
     team = ContextNode(TEAM, "MEMORY", "pattern", 1, "agent:shared", "", "", "guide")
     nodes = {PERSONAL: personal, TEAM: team}
     expected = [PERSONAL, TEAM] if visible else [PERSONAL]
-    fs.active_uris.side_effect = lambda uris, ctx: set(uris)
+    fs.active_uris = Mock(side_effect=lambda uris, ctx: set(uris))
     fs.read_nodes.side_effect = lambda uris, ctx: {uri: nodes[uri] for uri in uris}
 
     assert reader.visible_uris([PERSONAL, TEAM], ctx) == set(expected)
