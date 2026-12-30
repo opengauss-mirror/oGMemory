@@ -68,6 +68,7 @@ from fs.agfs_adapter.client import (
     confirmed_rejection,
     enable_registration_fence,
     ensure_agfs_directory,
+    is_agfs_path_missing,
     is_not_found_error as _is_not_found_error,
     publish_staged_file,
     rejection_status,
@@ -2320,7 +2321,7 @@ class AGFSContextFS:
         try:
             raw = self._client.read(path)
         except Exception as exc:
-            if self._is_not_found_error(exc):
+            if is_agfs_path_missing(exc):
                 return None
             raise
         if isinstance(raw, bytes):

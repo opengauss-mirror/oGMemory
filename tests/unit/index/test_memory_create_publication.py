@@ -1,11 +1,13 @@
 """Publication and recovery of ordinary new AGFS memories."""
 
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
+from pyagfs.exceptions import AGFSClientError
 
 from commit.outbox_scope import capture_outbox_events, current_outbox_events
 from commit.outbox_store import OutboxStore
+from commit.write_receipts import WriteOutcomeUnknownError
 from fs.agfs_adapter.agfs_context_fs import AGFSContextFS
 from index.index_record_builder import build_index_records
 from index.outbox_worker import OutboxWorker
@@ -13,7 +15,7 @@ from providers.embedder.mock_embedder import MockEmbedder
 from providers.vector_index.in_memory_index import InMemoryVectorIndex
 from service.api import MemoryWriteAPI
 from tests.unit.commit.test_memory_identity import memory
-from tests.unit.commit.test_request_outbox_events import make_runtime, request_context
+from tests.unit.commit.test_request_outbox_events import make_runtime, memory_node, request_context
 from tests.unit.server.test_extraction_batch_recovery import NoModel
 
 
@@ -129,3 +131,77 @@ def test_lost_create_response_confirms_node_and_event_without_repeating_write(dr
     assert worker.run_once(restored, [ctx.account_id])["succeeded"] == 1
     assert worker.run_once(restored, [ctx.account_id])["processed"] == 0
     assert restored.get_event_status(uri, event_id) == "DONE"
+
+
+@pytest.mark.parametrize("status", [403, 500])
+def test_recovery_keeps_lexical_copy_until_metadata_is_readable(status):
+    client, fs, _ = make_runtime()
+    store = OutboxStore(client, fs, invalidate_lexical_scopes=Mock())
+    ctx = request_context()
+    assert store.prepare_lexical_projection(account_id=ctx.account_id)
+    node = memory_node(ctx)
+    fs.write_node(node, ctx)
+    event = store.build_write_event(fs.read_node(node.uri, ctx))
+    path = fs._uri_to_agfs_path(node.uri)
+
+    # A previous writer persisted the lexical entry but could not register the node event.
+    def interrupt(source, target):
+        if target.startswith(path + ".outbox/"):
+            raise OSError("registration interrupted")
+
+    with patch.object(client, "before_mv", interrupt), pytest.raises(OSError, match="registration interrupted"):
+        store.persist_event(event)
+
+    def unreadable(target):
+        if target == path + ".meta.json":
+            client._reject(status, "resource not found")
+
+    with patch.object(client, "before_read", unreadable):
+        assert store.list_pending(ctx.account_id) == []
+        assert store.projection_is_quiescent(account_id=ctx.account_id) is False
+    assert store._lexical_queue_entries(ctx.account_id) == {event.event_id + ".json"}
+    worker = OutboxWorker(InMemoryVectorIndex(16), MockEmbedder(16), fs=fs)
+    store.list_pending(ctx.account_id)
+    assert store.get_event_status(node.uri, event.event_id) == "PENDING"
+    assert worker.run_once(store, [ctx.account_id])["succeeded"] == 1
+    assert worker.run_once(store, [ctx.account_id])["processed"] == 0
+    assert store.projection_is_quiescent(account_id=ctx.account_id) is True
+
+
+@pytest.mark.parametrize("status", [403, 500])
+def test_lost_create_response_with_unreadable_publication_is_unconfirmed(status):
+    client, fs, store = make_runtime()
+    ctx = request_context()
+    api = MemoryWriteAPI(fs, NoModel(), store, directory_summary_enabled=False)
+
+    def lost_response(source, target):
+        if ".create-" in source.rsplit("/", 1)[-1]:
+            def unreadable(path):
+                if path == target + "/.meta.json" or path.startswith(target + "/.outbox/"):
+                    client._reject(status, "resource not found")
+
+            client.before_read = unreadable
+            raise OSError("response lost")
+
+    client.after_mv = lost_response
+    with pytest.raises(WriteOutcomeUnknownError):
+        api.write_memory(memory("receiver"), ctx)
+    client.before_read = None
+    ((uri, event),) = store.list_pending(ctx.account_id)
+    assert fs.read_node(uri, ctx).metadata["version"] == 1
+    assert store.get_event_status(uri, event.event_id) == "PENDING"
+
+
+@pytest.mark.parametrize("status", [403, 500])
+def test_lexical_queue_listing_failure_cannot_certify_readiness(status):
+    client, fs, _ = make_runtime()
+    store = OutboxStore(client, fs, invalidate_lexical_scopes=Mock())
+    ctx = request_context()
+    assert store.prepare_lexical_projection(account_id=ctx.account_id)
+
+    def unavailable(path):
+        client._reject(status, "resource not found")
+
+    assert store.projection_is_quiescent(account_id=ctx.account_id) is True
+    with patch.object(client, "ls", unavailable), pytest.raises(AGFSClientError):
+        store.projection_is_quiescent(account_id=ctx.account_id)

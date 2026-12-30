@@ -135,7 +135,7 @@ class OutboxStore:
             return {entry["name"] for entry in self._client.ls(self._lexical_queue(account_id))
                     if re.fullmatch(r"[a-f0-9-]+\.json", entry["name"])}
         except Exception as exc:
-            if self._is_not_found_error(exc):
+            if is_agfs_path_missing(exc):
                 return set()
             raise
 
@@ -161,7 +161,7 @@ class OutboxStore:
             try:
                 raw = self._client.read(path)
             except Exception as exc:
-                if self._is_not_found_error(exc):
+                if is_agfs_path_missing(exc):
                     continue
                 raise
             data = self._load_event_json(raw)
@@ -201,7 +201,7 @@ class OutboxStore:
         try:
             meta = json.loads(self._client.read(self._uri_to_agfs_path(uri) + ".meta.json"))
         except Exception as exc:
-            if self._is_not_found_error(exc):
+            if is_agfs_path_missing(exc):
                 return True
             raise
         created = identity.get("node_created_at")
