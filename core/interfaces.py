@@ -127,6 +127,13 @@ class ContextFS(Protocol):
 
 
 @runtime_checkable
+class VisibleAgentReader(Protocol):
+    """Optional storage check for an Agent URI already in the request's visible scope."""
+
+    def _can_read_visible_agent(self, uri: str, ctx: RequestContext) -> bool: ...
+
+
+@runtime_checkable
 class BatchVisibilityReader(Protocol):
     """Optional ContextFS visibility check for canonical node URIs.
 

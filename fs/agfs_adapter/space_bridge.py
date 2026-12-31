@@ -17,6 +17,7 @@ from pyagfs.exceptions import AGFSClientError
 
 from core.agfs_layout import SHARED_CONTENT_DIRECTORY
 from core.errors import NodeBrokenError
+from core.models import RequestContext
 from core.operation_deadline import check_deadline, current_deadline, operation_deadline_at
 from fs.agfs_adapter.agfs_context_fs import AGFSContextFS
 from fs.agfs_adapter.client import ensure_agfs_directory, is_agfs_path_missing
@@ -118,6 +119,10 @@ class AGFSSpaceBridge(SQLContextFS):
         self._content_reads = ThreadPoolExecutor(max_workers=8, thread_name_prefix="space-agfs")
         self._read_lock = threading.Lock()
         self._read_futures = set()
+
+    def _can_read_visible_agent(self, uri: str, ctx: RequestContext) -> bool:
+        """AGFS bodies use the SQL catalog's current owner checks."""
+        return self._is_accessible(uri, ctx)
 
     def _map_reads(self, function, values):
         deadline = current_deadline()
