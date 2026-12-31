@@ -427,8 +427,6 @@ def test_snapshot_materializes_and_reflects_scoring_state():
     ])
     before = index.snapshot()
     assert before["rebuild_count"] == 1 and not before["dirty"]
-    with index._lock:
-        assert index.snapshot() == before
     assert before["ids"] == ["d1", "d2"] and before["scoring"]["corpus_size"] == 2
     before["scoring"]["doc_freqs"][0].clear()
     assert index._bm25.doc_freqs[0]

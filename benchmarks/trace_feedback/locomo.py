@@ -18,7 +18,6 @@ from unittest.mock import patch
 
 from nltk.stem import PorterStemmer
 
-from benchmarks.swebench.prepare import digest
 from core.models import ContextNode, RequestContext, RetrievalConfig
 from providers.unified_config import OgMemConfig
 from retrieval.bm25_index import Bm25Document, Bm25Index
@@ -31,9 +30,9 @@ from server import mcp_tools
 from service.api import ReadAPI
 
 if __package__:
-    from .records import build_hash, checked, ref, seal, source_hash
+    from .records import build_hash, checked, digest, ref, seal, source_hash
 else:  # Same runner, product imports from the selected PYTHONPATH.
-    from records import build_hash, checked, ref, seal, source_hash
+    from records import build_hash, checked, digest, ref, seal, source_hash
 
 
 ROLES = ("baseline", "candidate")
@@ -56,8 +55,11 @@ def _canonical_bm25_snapshot(raw):
     return state
 
 
-def _legacy_locked_bm25_view(index):
-    """Compat adapter for legacy baseline builds lacking Bm25Index.snapshot()."""
+def _locked_bm25_view(index):
+    """Scoring already holds the lock. A public snapshot alone may try to acquire it again."""
+    if callable(getattr(index, "_snapshot_locked", None)):
+        return _canonical_bm25_snapshot(index._snapshot_locked())
+    # Older builds have no lock-held view, even when they expose snapshot().
     return _canonical_bm25_snapshot(dict(
         rebuild_count=index._rebuild_count, dirty=index._dirty, ids=index._ids,
         metas=index._metas, texts=index._texts, fields=index._fields, tokenized=index._tokenized,
@@ -66,29 +68,22 @@ def _legacy_locked_bm25_view(index):
 
 
 def _bm25_snapshot(index):
-    if callable(getattr(index, "snapshot", None)):
+    if callable(getattr(index, "_snapshot_locked", None)) and callable(getattr(index, "snapshot", None)):
         return _canonical_bm25_snapshot(index.snapshot())
     with index._lock:
         index._ensure_built()
-        return copy.deepcopy(_legacy_locked_bm25_view(index))
+        return copy.deepcopy(_locked_bm25_view(index))
 
 
 def _observe_searches(index):
-    has_snapshot = callable(getattr(index, "snapshot", None))
     expected = _bm25_snapshot(index)
     if index._bm25 is None:
         raise ValueError("empty LoCoMo scoring index")
     score, search = index._bm25.get_scores, index.search
     reads, current = [], local()
 
-    def current_view():
-        if has_snapshot:
-            return _canonical_bm25_snapshot(index.snapshot())
-        # Legacy baseline lacks snapshot() and holds a non-reentrant lock here.
-        return _legacy_locked_bm25_view(index)
-
     def checked_scores(tokens):
-        if not tokens or current_view() != expected:
+        if not tokens or _locked_bm25_view(index) != expected:
             raise ValueError("LoCoMo read view changed")
         scores = score(tokens)
         current.scored = len(scores) == len(expected["ids"]) and all(map(isfinite, scores))
@@ -173,7 +168,16 @@ def build(sample_id, conversation):
         return dict(memory=digest([ids, [asdict(node) for node in nodes.values()]]),
                     index=dict(generation=state["rebuild_count"], sha256=digest(state)))
 
-    reader = ContextReader(SimpleNamespace(read_node=lambda uri, ctx: nodes[uri]))
+    frozen = {uri: asdict(node) for uri, node in nodes.items()}
+
+    def read_node(uri, ctx):
+        node = nodes.get(uri)
+        if node is None or asdict(node) != frozen.get(uri):
+            reads.append(False)
+            raise ValueError("LoCoMo memory changed")
+        return node
+
+    reader = ContextReader(SimpleNamespace(read_node=read_node))
     config = RetrievalConfig(hybrid_enabled=True, semantic_weight=0, expand_hierarchy=False,
                              hotness_alpha=0, lexical_top_k=50)
     ready = SimpleNamespace(ensure_ready=lambda context, spaces: index.doc_count == len(nodes))
@@ -242,6 +246,8 @@ def collect(path, spec, role, *, execute):
         loaded = run.snapshot()
         memory[sid], indexes[sid] = loaded["memory"], loaded["index"]
         valid = set(run.ids.values())
+        if len(valid) != len(run.ids):
+            raise ValueError(f"duplicate dialogue ID in {sid}")
         turns += len(run.ids)
         if not execute:
             continue
@@ -253,6 +259,8 @@ def collect(path, spec, role, *, execute):
                 raise ValueError(f"LoCoMo read view changed or BM25 scoring incomplete: {sid}/{i}")
             retrieved = [run.ids[h["id"]] for h in payload["hits"]]
             # Gold is first consulted after the public tool has returned. No answer is used.
+            if not isinstance(qa["evidence"], list):
+                raise ValueError(f"invalid evidence list: {sid}/{i}")
             labels = set(re.findall(r"D\d+:\d+", " ".join(qa["evidence"])))
             gold = labels & valid
             matches = [n for n, key in enumerate(retrieved, 1) if key in gold]

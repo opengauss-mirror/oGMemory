@@ -3,9 +3,11 @@
 import hashlib
 from dataclasses import replace
 from pathlib import Path
+from threading import Lock
 from unittest.mock import Mock
 
 import pytest
+from rank_bm25 import BM25Okapi
 
 from benchmarks.swebench.prepare import save_json
 from benchmarks.trace_feedback import locomo
@@ -91,77 +93,91 @@ def test_scoring_excludes_unknown_evidence_and_keeps_all_queries(tmp_path, monke
     assert summary["factual"]["unscored"] == 1
 
 
-@pytest.mark.parametrize("fault", ["idf", "skip", "error", "empty", "short_scores", "nan_score", "post_score_error"])
+def test_product_hash_covers_billing(monkeypatch):
+    import billing.context
+
+    source = Path(billing.context.__file__).resolve()
+    read = Path.read_bytes
+    before = locomo.build_hash()
+    monkeypatch.setattr(Path, "read_bytes", lambda p: read(p) + (b"# edit" if p == source else b""))
+    assert locomo.build_hash() != before
+
+
+class BoundedLock:
+    def __init__(self):
+        self.lock = Lock()
+
+    def __enter__(self):
+        if not self.lock.acquire(timeout=1):
+            pytest.fail("recursive index lock acquisition")
+
+    def __exit__(self, *args):
+        self.lock.release()
+
+
+@pytest.mark.parametrize("fault", [
+    "idf", "skip", "error", "empty", "short_scores", "nan_score", "post_score_error", "legacy_idf", "legacy_ok",
+])
 def test_zero_hit_query_requires_successful_read(tmp_path, monkeypatch, fault):
     path = tmp_path / "sample.json"
     sample = _sample()
     if fault == "empty":
         sample["qa"][-1]["question"] = "X?"
     save_json(path, [sample])
-    active = False
-
-    class FaultyBm25Index(locomo.Bm25Index):
-        def bulk_upsert(self, documents):
-            super().bulk_upsert(documents)
-            with self._lock:
-                self._ensure_built()
-            raw_scores = self._bm25.get_scores
-            raw_search = self.search
-
-            def wrapped_scores(tokens):
-                if active:
-                    if fault == "error":
-                        raise RuntimeError("failed scoring")
-                    if fault == "short_scores":
-                        return raw_scores(tokens)[:-1]
-                    if fault == "nan_score":
-                        return [float("nan"), *raw_scores(tokens)[1:]]
-                return raw_scores(tokens)
-
-            def wrapped_search(*args, **kwargs):
-                hits = raw_search(*args, **kwargs)
-                if active and fault == "post_score_error":
-                    raise RuntimeError("post-score search failure")
-                return hits
-
-            # Wrap BEFORE _observe_searches installs checked_scores / checked_search.
-            self._bm25.get_scores = wrapped_scores
-            self.search = wrapped_search
-
-    index = FaultyBm25Index()
-    monkeypatch.setattr(locomo, "Bm25Index", lambda: index)
+    index = locomo.Bm25Index()
+    if fault.startswith("legacy_"):
+        index._lock = BoundedLock()
+        index.snapshot = index._snapshot_locked = None
     query = locomo.mcp_tools.query_memory
+    score, search = BM25Okapi.get_scores, index.search
+
+    def faulty_scores(model, tokens):
+        scores = score(model, tokens)
+        if tokens == locomo.tokenize("unmatchedterm"):
+            if fault == "error":
+                raise RuntimeError("failed scoring")
+            if fault == "short_scores":
+                return scores[:-1]
+            if fault == "nan_score":
+                scores[0] = float("nan")
+        return scores
+
+    def faulty_search(query, *args, **kwargs):
+        hits = search(query, *args, **kwargs)
+        if query == "unmatchedterm" and fault == "post_score_error":
+            raise RuntimeError("post-score search failure")
+        return hits
 
     def tamper(service, **kwargs):
-        nonlocal active
-        if kwargs["query"] != "unmatchedterm":
-            return query(service, **kwargs)
-        if fault == "skip":
-            return {"hits": []}
-        active = True
-        try:
-            with monkeypatch.context() as mp:
-                if fault == "idf":
+        if kwargs["query"] == "unmatchedterm":
+            if fault == "skip":
+                return {"hits": []}
+            if fault in ("idf", "legacy_idf"):
+                with monkeypatch.context() as mp:
                     mp.setitem(index._bm25.idf, "holiday", 99.0)
-                return query(service, **kwargs)
-        finally:
-            active = False
+                    return query(service, **kwargs)
+        return query(service, **kwargs)
 
+    monkeypatch.setattr(locomo, "Bm25Index", lambda: index)
+    monkeypatch.setattr(BM25Okapi, "get_scores", faulty_scores)
+    monkeypatch.setattr(index, "search", faulty_search)
     monkeypatch.setattr(locomo.mcp_tools, "query_memory", tamper)
     spec = _spec(path, candidate_build=locomo.build_hash())
+    if fault == "legacy_ok":
+        _, rows = locomo.collect(path, spec, "candidate", execute=True)
+        assert rows[0]["retrieved"] == ["D1:1"] and not rows[-1]["retrieved"]
+        return
     with pytest.raises(ValueError, match="BM25 scoring incomplete: c1/3"):
         locomo.collect(path, spec, "candidate", execute=True)
 
 
 def test_bm25_snapshot_compat_and_schema_isolation(monkeypatch):
-    from retrieval.bm25_index import Bm25Document, Bm25Index
-
-    index = Bm25Index()
+    index = locomo.Bm25Index()
     monkeypatch.setattr("retrieval.bm25_index._tokenize", locomo.tokenize)
-    index.bulk_upsert([Bm25Document("t0", "Jasmine railway", {"uri": "ctx://a/t0"})])
+    index.bulk_upsert([locomo.Bm25Document("t0", "Jasmine railway", {"uri": "ctx://a/t0"})])
     public = locomo._bm25_snapshot(index)
     assert locomo._canonical_bm25_snapshot({**index.snapshot(), "extra_diag": 42}) == public
-    monkeypatch.setattr(index, "snapshot", None)
+    index.snapshot = index._snapshot_locked = None
     assert locomo._bm25_snapshot(index) == public
 
 
@@ -181,14 +197,16 @@ def test_compare_rejects_different_questions_and_reports_swapped_ranks():
 def test_vx2_evidence_receipts_verify_frozen_batch():
     root = Path(locomo.__file__).parent / "vx2_evidence"
     spec = locomo.ComparisonSpec(
-        batch="p0-master-822-r4", comparison="master-vs-p0",
-        baseline_build="a0bf57132bc3cea45342b0c3a393832be57f27bacc1d97ba5fe9337d92853f13",
-        candidate_build="3573766626cc3669e0c5bb0dbde0c0f7069593916cc95a17ea09612ff7a11aec",
+        batch="p0-master-822-r5", comparison="master-vs-p0",
+        baseline_build="b4b0dcc5431b5c6902f53aed40e5410d9400711726a2cd88d10a2954841ac7ca",
+        candidate_build="5aff58a39c3efd50e36df6752e4d022b8a6ab54421b0ccf72c0cb1aa58996cef",
         dataset_sha256="79fa87e90f04081343b8c8debecb80a9a6842b76a7aa537dc9fdf651ea698ff4",
     )
-    runner_hash = "208953290ed642c6feee9b336d22219276217c6775c8afa866e597b2aaee82d0"
+    runner_hash = "988fd26b6e6aa24bc6d7fa3cedf3a6d5fa3359e0355c45d5cfe53ee9068f517e"
     plan, sides = locomo.registration(root, spec, expected_protocol=ref("VX-2", runner_hash))
-    report = checked(root / "report.json")["data"]
+    receipt = checked(root / "report.json")
+    assert receipt["ref"]["sha256"] in (root.parent / "VX2.md").read_text(encoding="utf-8")
+    report = receipt["data"]
     assert report["passed"] is True and report["plan"] == plan
     assert report["comparison"]["changed_rankings"] == 0 and report["comparison"]["changed_payloads"] == 0
     for role in locomo.ROLES:

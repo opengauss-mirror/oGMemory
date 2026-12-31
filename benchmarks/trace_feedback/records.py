@@ -2,9 +2,13 @@
 
 import hashlib
 import json
+import tomllib
 from pathlib import Path
 
-from benchmarks.swebench.prepare import digest, read_json
+
+def digest(value):
+    """VX-2 v1 uses sorted keys and Python's default JSON separators and ASCII escaping."""
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode("utf-8")).hexdigest()
 
 
 def source_hash(root, paths):
@@ -20,8 +24,10 @@ def build_hash():
     import core.models
 
     root = Path(core.models.__file__).resolve().parents[1]
-    return source_hash(root, ("core", "retrieval", "providers", "server", "service", "fs", "session",
-                              "benchmarks/swebench/prepare.py", "uv.lock"))
+    # Follow the product package manifest, including newly added packages.
+    manifest = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+    packages = manifest["tool"]["hatch"]["build"]["targets"]["wheel"]["only-include"]
+    return source_hash(root, [*packages, "pyproject.toml", "uv.lock"])
 
 
 def ref(name, value):
@@ -40,7 +46,7 @@ def seal(path, value):
 
 
 def checked(path):
-    record = read_json(path)
+    record = json.loads(Path(path).read_text(encoding="utf-8"))
     if record["ref"] != ref(path.stem, record["data"]):
         raise ValueError(f"record mismatch: {path}")
     return record

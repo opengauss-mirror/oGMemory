@@ -179,7 +179,7 @@ class Bm25Index:
     """
 
     def __init__(self) -> None:
-        self._lock = threading.RLock()
+        self._lock = threading.Lock()
         self._ids: list[str] = []       # parallel to _texts
         self._texts: list[str] = []
         self._metas: list[dict] = []
@@ -580,22 +580,21 @@ class Bm25Index:
         """Materialize and detach the state used by lexical search under the index lock."""
         with self._lock:
             self._ensure_built()
-            model = self._bm25
-            return {
-                "rebuild_count": self._rebuild_count,
-                "dirty": self._dirty,
-                "ids": self._ids.copy(),
-                "metas": copy.deepcopy(self._metas),
-                "texts": self._texts.copy(),
-                "fields": [fields.copy() for fields in self._fields],
-                "tokenized": [tokens.copy() for tokens in self._tokenized],
-                "scoring": None if model is None else {
-                    "corpus_size": model.corpus_size, "avgdl": model.avgdl,
-                    "doc_len": model.doc_len.copy(), "idf": model.idf.copy(),
-                    "doc_freqs": [freq.copy() for freq in model.doc_freqs],
-                    "k1": model.k1, "b": model.b, "epsilon": model.epsilon,
-                },
-            }
+            return copy.deepcopy(self._snapshot_locked())
+
+    def _snapshot_locked(self) -> dict:
+        """Borrow the materialized search state only while holding the index lock."""
+        model = self._bm25
+        return {
+            "rebuild_count": self._rebuild_count, "dirty": self._dirty,
+            "ids": self._ids, "metas": self._metas, "texts": self._texts,
+            "fields": self._fields, "tokenized": self._tokenized,
+            "scoring": None if model is None else {
+                "corpus_size": model.corpus_size, "avgdl": model.avgdl,
+                "doc_len": model.doc_len, "idf": model.idf, "doc_freqs": model.doc_freqs,
+                "k1": model.k1, "b": model.b, "epsilon": model.epsilon,
+            },
+        }
 
 
 def _matches_filters(metadata: dict, filters: dict) -> bool:
