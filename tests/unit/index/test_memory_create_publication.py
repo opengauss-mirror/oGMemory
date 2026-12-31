@@ -12,6 +12,7 @@ from commit.outbox_scope import capture_outbox_events, current_outbox_events
 from commit.outbox_store import OutboxStore
 from commit.write_receipts import WriteOutcomeUnknownError
 from fs.agfs_adapter.agfs_context_fs import AGFSContextFS
+from index.activation_projection import ACTIVATION_LEVEL, ACTIVATION_VERSION
 from index.index_record_builder import build_index_records
 from index.outbox_worker import OutboxWorker
 from providers.embedder.mock_embedder import MockEmbedder
@@ -60,12 +61,14 @@ def test_create_rejects_event_for_different_content_before_publication():
     assert not store._lexical_queue_entries(ctx.account_id)
 
 
-@pytest.mark.parametrize("recreated", [False, True])
+@pytest.mark.parametrize("recreated", [None, "different_time", "same_time"])
 def test_interrupted_create_with_empty_records_is_not_republished_on_restart(recreated):
     client, fs, _ = make_runtime()
     ctx = request_context()
     store = OutboxStore(client, fs, invalidate_lexical_scopes=Mock())
-    node = replace(memory_node(ctx), metadata={"_expected_version": 0, "indexing_disabled": True})
+    node = replace(memory_node(ctx), metadata={
+        "_expected_version": 0, "indexing_disabled": True, "created_at": "2021-01-01T00:00:00Z",
+    })
     event = store.build_write_event(node)
     assert event.payload["records"] == []
 
@@ -76,13 +79,38 @@ def test_interrupted_create_with_empty_records_is_not_republished_on_restart(rec
     with patch.object(client, "before_mv", interrupt), pytest.raises(OSError, match="create unpublished"):
         store.publish_memory_create(node, ctx, event, fs.create_memory_with_outbox)
     raw = client.read(f"{store._lexical_queue(ctx.account_id)}/{event.event_id}.json")
-    if recreated:
+    if recreated == "same_time":
+        replacement = store.build_write_event(node)
+        store.publish_memory_create(node, ctx, replacement, fs.create_memory_with_outbox)
+    elif recreated:
         fs.write_node(replace(node, metadata={**node.metadata, "created_at": "2020-01-01T00:00:00Z"}), ctx)
     restored = OutboxStore(client, AGFSContextFS(client), invalidate_lexical_scopes=Mock())
-    assert restored.list_pending(ctx.account_id) == []
-    assert not restored._lexical_queue_entries(ctx.account_id)
+    if recreated == "same_time":
+        for _ in range(2):
+            restored.list_pending(ctx.account_id)
+            assert restored.get_event_status(node.uri, replacement.event_id) == "PENDING"
+            assert restored._lexical_queue_entries(ctx.account_id) == {replacement.event_id + ".json"}
+    else:
+        assert restored.list_pending(ctx.account_id) == []
+        assert not restored._lexical_queue_entries(ctx.account_id)
     assert restored.get_event_status(node.uri, event.event_id) is None
-    assert json.loads(raw)["payload"]["staged_memory_created_at"]
+    assert json.loads(raw)["payload"]["staged_memory_create"] is True
+
+
+def test_recover_create_by_original_event_id_after_versioned_merge():
+    client, fs, _ = make_runtime()
+    ctx = request_context()
+    store = OutboxStore(client, fs, invalidate_lexical_scopes=Mock())
+    node = replace(memory_node(ctx), metadata={"_expected_version": 0})
+    event = store.build_write_event(node)
+    store.publish_memory_create(node, ctx, event, fs.create_memory_with_outbox)
+    path = fs._uri_to_agfs_path(node.uri)
+    client.rm(path + f".outbox/{event.event_id}.json")
+    fs.write_node(replace(node, content="Updated.", metadata={"_expected_version": 1}), ctx)
+    assert json.loads(client.read(path + ".meta.json"))["_memory_create_event_id"] == event.event_id
+    restored = OutboxStore(client, AGFSContextFS(client), invalidate_lexical_scopes=Mock())
+    restored.list_pending(ctx.account_id)
+    assert restored.get_event_status(node.uri, event.event_id) == "PENDING"
 
 
 def test_unpublished_create_is_invisible_to_pollers():
@@ -131,9 +159,10 @@ def test_live_create_blocks_certified_lexical_readiness(unavailable):
     assert observer.projection_is_quiescent(account_id=ctx.account_id) is True
 
 
+@pytest.mark.parametrize("activation", [False, True])
 @pytest.mark.parametrize("dreaming", [False, True])
 @capture_outbox_events
-def test_lost_create_response_confirms_node_and_event_without_repeating_write(dreaming):
+def test_lost_create_response_confirms_node_and_event_without_repeating_write(dreaming, activation):
     client, fs, _ = make_runtime()
     fs.dreaming_enabled = dreaming
     store = OutboxStore(client, fs, invalidate_lexical_scopes=Mock())
@@ -156,7 +185,8 @@ def test_lost_create_response_confirms_node_and_event_without_repeating_write(dr
             raise OSError("response lost")
 
     client.after_mv = lost_response
-    uri = api.write_memory(memory("receiver"), ctx)["target_uri"]
+    metadata = {"update_activation": "Inspect receiver", "update_activation_version": ACTIVATION_VERSION}
+    uri = api.write_memory(memory("receiver", metadata=metadata if activation else {}), ctx)["target_uri"]
     assert fs.read_node(uri, ctx).metadata["version"] == 1
     assert store.count_unfinished(ctx.account_id)["total"] == 1
     (target, event_id), = current_outbox_events()
@@ -168,6 +198,7 @@ def test_lost_create_response_confirms_node_and_event_without_repeating_write(dr
     if dreaming:
         assert node.metadata["_storage_created_at"] != node.metadata["created_at"]
     (_, event), = store.list_pending_events([(uri, event_id)])
+    assert any(record["level"] == ACTIVATION_LEVEL for record in event.payload["records"]) == activation
     assert fs._canonical_index_records(event.payload["records"]) == fs._canonical_node_index_records(node)
     queue = store._lexical_queue(ctx.account_id)
     assert client.read(f"{queue}/{event_id}.json") == client.read(fs._uri_to_agfs_path(uri) + f".outbox/{event_id}.json")
@@ -179,15 +210,19 @@ def test_lost_create_response_confirms_node_and_event_without_repeating_write(dr
     assert restored.get_event_status(uri, event_id) == "DONE"
 
 
+@pytest.mark.parametrize("timestamp_marker", [False, True])
 @pytest.mark.parametrize("status", [403, 500])
-def test_recovery_keeps_lexical_copy_until_metadata_is_readable(status):
+def test_recovery_keeps_lexical_copy_until_metadata_is_readable(status, timestamp_marker):
     client, fs, _ = make_runtime()
     store = OutboxStore(client, fs, invalidate_lexical_scopes=Mock())
     ctx = request_context()
     assert store.prepare_lexical_projection(account_id=ctx.account_id)
     node = memory_node(ctx)
     fs.write_node(node, ctx)
-    event = store.build_write_event(fs.read_node(node.uri, ctx))
+    committed = fs.read_node(node.uri, ctx)
+    event = store.build_write_event(committed)
+    if timestamp_marker:
+        event.payload["staged_memory_created_at"] = committed.metadata["created_at"]
     path = fs._uri_to_agfs_path(node.uri)
 
     # A previous writer persisted the lexical entry but could not register the node event.

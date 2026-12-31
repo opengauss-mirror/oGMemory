@@ -39,8 +39,6 @@ from core.models import ContextNode, IndexRecord, OutboxEvent, RequestContext
 from core.operation_deadline import check_deadline, operation_deadline_expired, remaining_seconds
 from fs.agfs_adapter.client import is_agfs_path_missing, is_transient_agfs_error
 
-STAGED_MEMORY_CREATED_AT = "staged_memory_created_at"
-
 logger = get_logger(__name__)
 _AGENT_PROCESSING_LEASE = ContextVar("agent_processing_lease", default=None)
 _PROCESSING_LEASES = ContextVar("outbox_processing_leases", default=None)
@@ -194,9 +192,12 @@ class OutboxStore:
 
     def _unpublished_memory_create(self, uri: str, data: dict) -> bool:
         """Under the URI lease, reject a lexical entry left by an interrupted create."""
+        from fs.agfs_adapter.agfs_context_fs import MemoryCreatePublication
+
         payload = data["payload"]
-        staged = payload.get(STAGED_MEMORY_CREATED_AT)
-        if staged is None:
+        staged = payload.get(MemoryCreatePublication.STAGED)
+        legacy_time = payload.get("staged_memory_created_at")
+        if not staged and legacy_time is None:
             # Legacy entries identified creates only through the first index record.
             records = payload.get("records", [])
             if not records or records[0]["filters"].get("context_type") != "MEMORY":
@@ -210,8 +211,11 @@ class OutboxStore:
             if is_agfs_path_missing(exc):
                 return True
             raise
-        if staged is not None:
-            return staged != normalize_creation_time(meta.get("_storage_created_at") or meta.get("created_at"))
+        published_id = meta.get(MemoryCreatePublication.NODE_EVENT_ID)
+        if staged or (legacy_time is not None and published_id is not None):
+            return data["event_id"] != published_id
+        if legacy_time is not None:
+            return legacy_time != normalize_creation_time(meta.get("_storage_created_at") or meta.get("created_at"))
         created = identity.get("node_created_at")
         # Older events used the logical creation time even for dreaming nodes.
         return bool(created and created not in (

@@ -161,17 +161,15 @@ class MemoryCreatePublication:
     lease: _ResourceMutationLease
     track: Callable[[str, bytes], None]
 
-    def staged_event(self, node: ContextNode) -> OutboxEvent:
-        from commit.outbox_store import STAGED_MEMORY_CREATED_AT
-        from index.index_record_builder import creation_metadata
+    # The event already carries its ID. Only the node needs a copy.
+    STAGED = "staged_memory_create"
+    NODE_EVENT_ID = "_memory_create_event_id"
 
-        creation = creation_metadata(node)
-        records = [
-            {**record, "metadata": {**record["metadata"], **creation}}
-            for record in self.event.payload["records"]
-        ]
+    def staged_event(self, node: ContextNode) -> OutboxEvent:
+        from commit.code_resource_events import build_write_records
+
         return replace(self.event, payload={
-            **self.event.payload, "records": records, STAGED_MEMORY_CREATED_AT: creation.get("node_created_at", ""),
+            **self.event.payload, "records": build_write_records(node), self.STAGED: True,
         })
 
 
@@ -691,6 +689,7 @@ class AGFSContextFS:
     _DELETE_TOMBSTONE_PENDING = "PENDING"
     _DELETE_TOMBSTONE_ACKNOWLEDGING = "ACKNOWLEDGING"
     _STRUCTURAL_META_FIELDS = {
+        MemoryCreatePublication.NODE_EVENT_ID,
         "uri",
         "context_type",
         "category",
@@ -1959,20 +1958,9 @@ class AGFSContextFS:
 
     @classmethod
     def _canonical_node_index_records(cls, node: ContextNode) -> str:
-        from index.index_record_builder import build_index_records
+        from commit.code_resource_events import build_write_records
 
-        records = [
-            {
-                "id": record.id,
-                "uri": record.uri,
-                "level": record.level,
-                "text": record.text,
-                "filters": record.filters,
-                "metadata": record.metadata,
-            }
-            for record in build_index_records(node)
-        ]
-        return cls._canonical_index_records(records)
+        return cls._canonical_index_records(build_write_records(node))
 
     def _validate_code_resource_write_event(
         self,
@@ -2438,7 +2426,10 @@ class AGFSContextFS:
                 with self.session_recovery_lock(node.uri, ctx) as lease:
                     self._write_node_files(node_path, node, expected_version, mutation_lease=lease)
             else:
-                staged_meta = self._write_node_files(node_path, node, expected_version)
+                staged_meta = self._write_node_files(
+                    node_path, node, expected_version,
+                    create_event_id=publication.event.event_id if publication else None,
+                )
             if create_only:
                 if publication is not None:
                     from commit.outbox_store import serialize_outbox_event
@@ -2793,6 +2784,7 @@ class AGFSContextFS:
         meta_path: str | None = None,
         existing_meta: dict | None = None,
         mutation_lease: _ResourceMutationLease | None = None,
+        create_event_id: str | None = None,
     ) -> dict:
         """Write a complete node and return the metadata written to disk."""
 
@@ -2857,6 +2849,12 @@ class AGFSContextFS:
         meta = self._build_node_metadata(
             node, expected_version, existing_meta=stored_meta if isinstance(stored_meta, dict) else None,
         )
+        # Keep the original publication identity across versioned merges.
+        key = MemoryCreatePublication.NODE_EVENT_ID
+        if create_event_id is not None:
+            meta[key] = create_event_id
+        elif existing_meta and key in existing_meta:
+            meta[key] = existing_meta[key]
         if layout is not None:
             meta["session_state_layout"] = layout
         meta_json = json.dumps(meta, ensure_ascii=False, indent=2)

@@ -22,11 +22,11 @@ from core.enums import EventType
 from core.models import ContextNode, IndexRecord, OutboxEvent
 
 
-def build_code_resource_write_event(node: ContextNode) -> OutboxEvent:
-    """Build a complete UPSERT event for one code RESOURCE node."""
-    from index.index_record_builder import agent_memory_index_ids, build_index_records
+def build_write_records(node: ContextNode) -> list[dict]:
+    """Project the node into the worker-visible records of an UPSERT."""
+    from index.index_record_builder import build_index_records
 
-    records_data = [
+    return [
         {
             "id": record.id,
             "uri": record.uri,
@@ -37,7 +37,13 @@ def build_code_resource_write_event(node: ContextNode) -> OutboxEvent:
         }
         for record in build_index_records(node)
     ]
-    payload = {"records": records_data, "task_owner_spaces": _task_owner_spaces(node)}
+
+
+def build_code_resource_write_event(node: ContextNode) -> OutboxEvent:
+    """Build a complete UPSERT event for one code RESOURCE node."""
+    from index.index_record_builder import agent_memory_index_ids
+
+    payload = {"records": build_write_records(node), "task_owner_spaces": _task_owner_spaces(node)}
     if node.metadata.get("agent_memory_version") == 1:
         payload["agent_memory_version"] = 1
         payload["ids_to_delete"] = agent_memory_index_ids(node)
