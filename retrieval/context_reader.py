@@ -386,11 +386,9 @@ class ContextReader:
             if ctx.agent_id and uri.startswith(f"{prefix}agents/{ctx.agent_id}/"):
                 return
             if self._storage_backend == "agfs" and not ctx.agent_id and ctx.visible_owner_spaces:
-                # Only the SQL catalog bridge can authorize a multi-Agent read.
-                from fs.agfs_adapter.space_bridge import AGFSSpaceBridge
-
-                if isinstance(self._fs, AGFSSpaceBridge):
-                    owner, sep, _ = uri.removeprefix(f"{prefix}agents/").partition("/")
-                    if sep and owner and f"agent:{owner}" in ctx.visible_owner_spaces:
+                owner, sep, _ = uri.removeprefix(f"{prefix}agents/").partition("/")
+                if sep and owner and f"agent:{owner}" in ctx.visible_owner_spaces:
+                    can_read = getattr(self._fs, "_can_read_visible_agent", None)
+                    if callable(can_read) and can_read(uri, ctx) is True:
                         return
             raise AccessDeniedError(uri, ctx.account_id, "owner_space mismatch")

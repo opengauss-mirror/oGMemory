@@ -80,9 +80,8 @@ def test_sql_batch_only_loads_visible_owners(visible):
 
 
 def test_agfs_sql_catalog_search_respects_current_agent_grants():
-    from fs.agfs_adapter.space_bridge import AGFSSpaceBridge
-
-    fs = Mock(spec=AGFSSpaceBridge, dreaming_enabled=False)
+    fs = Mock(spec=["exists", "_can_read_visible_agent"], dreaming_enabled=False)
+    fs._can_read_visible_agent.return_value = True
     fs.exists.return_value = True
     reader = ContextReader(fs, storage_backend="agfs")
     ctx = RequestContext("T", "Lin", "", "session", "trace", visible_owner_spaces=VISIBLE)
@@ -100,4 +99,7 @@ def test_agfs_sql_catalog_search_respects_current_agent_grants():
     for agent, visible in (("other", VISIBLE), ("", ("user:Lin",)), ("", ())):
         narrowed = RequestContext("T", "Lin", agent, "session", "trace", visible_owner_spaces=visible)
         assert not reader.is_visible(TEAM, narrowed)
+    fs._can_read_visible_agent.assert_called_once_with(TEAM, ctx)
+    fs._can_read_visible_agent.return_value = False
+    assert not reader.is_visible(TEAM, ctx)
     fs.exists.assert_not_called()
