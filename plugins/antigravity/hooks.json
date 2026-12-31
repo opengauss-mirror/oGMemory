@@ -1,0 +1,10 @@
+{
+  "ogmemory": {
+    "SessionStart": [
+      { "type": "command", "command": "node ./scripts/ogmemory_antigravity_hook.mjs", "timeout": 8 }
+    ],
+    "PreInvocation": [
+      { "type": "command", "command": "node ./scripts/ogmemory_antigravity_hook.mjs", "timeout": 8 }
+    ]
+  }
+}
