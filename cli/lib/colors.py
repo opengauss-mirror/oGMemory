@@ -24,12 +24,21 @@ DIM = "\033[2m" if not _NO_COLOR else ""
 NC = "\033[0m" if not _NO_COLOR else ""
 
 
+def _symbol(symbol: str, fallback: str) -> str:
+    """Redirected output on Windows can use a legacy code page."""
+    try:
+        symbol.encode(getattr(sys.stdout, "encoding", None) or "utf-8")
+    except UnicodeEncodeError:
+        return fallback
+    return symbol
+
+
 def ok(msg: str) -> str:
-    return f"  {GREEN}✓{NC} {msg}"
+    return f"  {GREEN}{_symbol('✓', '[OK]')}{NC} {msg}"
 
 
 def fail(msg: str) -> str:
-    return f"  {RED}✗{NC} {msg}"
+    return f"  {RED}{_symbol('✗', '[ERROR]')}{NC} {msg}"
 
 
 def warn(msg: str) -> str:
@@ -37,4 +46,4 @@ def warn(msg: str) -> str:
 
 
 def info(msg: str) -> str:
-    return f"  {CYAN}ℹ{NC} {msg}"
+    return f"  {CYAN}{_symbol('ℹ', '[INFO]')}{NC} {msg}"

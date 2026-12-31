@@ -2,12 +2,26 @@
 
 import ast
 import shlex
+import subprocess
+import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
 
 
 def test_compose_image_includes_runtime_package_dependencies():
+    # Early CPython 3.11 shares AST recursion state between threads (gh-106905).
+    # Keep this scan separate from background threads in the pytest worker.
+    result = subprocess.run(
+        [sys.executable, "-I", "-S", "-X", "utf8", __file__],
+        capture_output=True,
+        encoding="utf-8",
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def _check_runtime_packages():
     packages = {path.name for path in ROOT.iterdir() if (path / "__init__.py").is_file()}
     copied = set()
     for line in (ROOT / "docker/Dockerfile.compose").read_text().splitlines():
@@ -46,3 +60,7 @@ def test_compose_image_includes_runtime_package_dependencies():
                 if package in packages - copied:
                     missing.append(f"{path.relative_to(ROOT)}:{node.lineno}: {name}")
     assert not missing, "Runtime packages missing from Dockerfile.compose:\n" + "\n".join(missing)
+
+
+if __name__ == "__main__":
+    _check_runtime_packages()

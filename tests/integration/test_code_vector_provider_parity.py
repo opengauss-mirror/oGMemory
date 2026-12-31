@@ -9,6 +9,7 @@ import pytest
 from core.models import ContextNode, IndexRecord, TypedQuery
 from index.index_record_builder import build_index_records
 from providers.vector_index.chroma_index import ChromaVectorIndex
+from providers.vector_index.faiss_index import FaissVectorIndex
 from providers.vector_index.in_memory_index import InMemoryVectorIndex
 from providers.vector_index.opengauss_index import OpenGaussVectorIndex
 
@@ -64,7 +65,7 @@ def _assert_provider_parity(index, account_id: str, expected_chunk_key: str) -> 
         resource_type="code",
         top_k=4,
     )
-    if isinstance(index, ChromaVectorIndex):
+    if isinstance(index, (ChromaVectorIndex, FaissVectorIndex)):
         hits = index.search_by_vector(
             [1.0, 0.0, 0.0],
             {
@@ -111,6 +112,19 @@ def test_chroma_code_prefilter_parity(tmp_path):
     index.upsert(records)
 
     _assert_provider_parity(index, account_id, chunk_key)
+
+
+@pytest.mark.integration
+def test_faiss_code_prefilter_parity(tmp_path):
+    pytest.importorskip("faiss")
+    account_id = f"ogmemory-code-faiss-{uuid.uuid4().hex[:12]}"
+    records, chunk_key = _records(account_id)
+    index = FaissVectorIndex(persist_directory=str(tmp_path), dimension=3)
+    try:
+        index.upsert(records)
+        _assert_provider_parity(index, account_id, chunk_key)
+    finally:
+        index.close()
 
 
 @pytest.mark.integration

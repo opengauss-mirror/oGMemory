@@ -21,12 +21,18 @@ from pathlib import Path
 from cli.lib.colors import CYAN, NC, YELLOW, fail, ok
 from cli.lib.health import check_agfs
 from cli.lib.local_config import load_local_config
-from cli.lib.process import ensure_data_dirs, find_project_root, spawn_process, start_and_wait, write_pid
+from cli.lib.process import (
+    ensure_data_dirs,
+    find_project_root,
+    spawn_process,
+    start_and_wait,
+    write_pid,
+)
 
 
 def start_headless(args) -> int:
     root = find_project_root()
-    from cli.lib.local_runtime import require_stopped
+    from cli.lib.local_runtime import local_service_limitation, require_stopped
     if not getattr(args, "dry_run", False):
         try:
             require_stopped(root)
@@ -41,6 +47,10 @@ def start_headless(args) -> int:
         return 1
     except Exception as exc:
         print(fail(f"Cannot load local configuration ({type(exc).__name__}); check --config / OGMEM_CONFIG"))
+        return 1
+    limitation = local_service_limitation(cfg.vector_db_type)
+    if limitation:
+        print(fail(limitation))
         return 1
     ensure_data_dirs(root)
     env, d = os.environ, root / ".ogmem_data"

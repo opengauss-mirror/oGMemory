@@ -33,6 +33,13 @@ ProviderType = Literal["mock", "openai", "openai-cached", "st", "volcengine"]
 VectorDbType = str
 
 
+class _DefaultDimension(int):
+    """Distinguish an omitted dimension from an explicit 1024 in the constructor."""
+
+
+_DEFAULT_DIMENSION = _DefaultDimension(1024)
+
+
 @dataclass
 class ProviderConfig:
     """Configuration for LLM and Embedder providers."""
@@ -69,7 +76,7 @@ class ProviderConfig:
     vector_db_type: VectorDbType = "chroma"
     vector_db_dialect: str | None = None
     opengauss_connection_string: str | None = None
-    opengauss_dimension: int = 1024
+    opengauss_dimension: int = _DEFAULT_DIMENSION
     opengauss_table_name: str = "vector_index"
     opengauss_pool_size: int = 5
     sql_schema_connection_string: str | None = field(default=None, repr=False)
@@ -78,6 +85,7 @@ class ProviderConfig:
     # ChromaDB configuration
     chroma_persist_directory: str = ".chroma_data"
     chroma_collection_name: str = "contextengine"
+    faiss_persist_directory: str = ".ogmem_data/faiss"
 
     milvus_uri: str = field(default="http://localhost:19530", repr=False)
     milvus_token: str = field(default="", repr=False)
@@ -93,7 +101,7 @@ class ProviderConfig:
 
     # Embedding output dimension. In the current design this must stay aligned
     # with the vector-index schema dimension configured for persistence.
-    embedding_dimension: int = 1024
+    embedding_dimension: int = _DEFAULT_DIMENSION
 
     # Embedding multimodal flag
     embedding_multimodal: bool = False
@@ -106,6 +114,22 @@ class ProviderConfig:
     _cached_openai_api_key: str | None = field(default=None, init=False, repr=False)
     _cached_embedding_api_key: str | None = field(default=None, init=False, repr=False)
 
+    def __post_init__(self) -> None:
+        # Embedders read the legacy field, while FAISS reads embedding_dimension.
+        if str(self.vector_db_type).strip().casefold() == "faiss":
+            if self.opengauss_dimension is _DEFAULT_DIMENSION:
+                self.opengauss_dimension = self.embedding_dimension
+            elif self.embedding_dimension is _DEFAULT_DIMENSION:
+                self.embedding_dimension = self.opengauss_dimension
+            elif self.opengauss_dimension != self.embedding_dimension:
+                raise ValueError(
+                    "FAISS requires opengauss_dimension and embedding_dimension to match"
+                )
+        if self.opengauss_dimension is _DEFAULT_DIMENSION:
+            self.opengauss_dimension = int(_DEFAULT_DIMENSION)
+        if self.embedding_dimension is _DEFAULT_DIMENSION:
+            self.embedding_dimension = int(_DEFAULT_DIMENSION)
+
     @classmethod
     def from_env(cls) -> ProviderConfig:
         """Create configuration from the unified config loader.
@@ -116,7 +140,8 @@ class ProviderConfig:
             OGMEM_BASE_URL: Custom base URL for OpenAI-compatible API (auto-appends /v1 if needed)
             OGMEM_EMBEDDING_MODEL: Embedding model name
             OGMEM_LLM_MODEL: LLM model name
-            VECTOR_DB_TYPE: Vector database type (memory/opengauss)
+            VECTOR_DB_TYPE: Vector database type (memory/opengauss/chroma/faiss/milvus)
+            FAISS_PERSIST_DIR: Directory for the local FAISS record store
             VECTOR_DB_CONNECTION_STRING: PostgreSQL/openGauss connection string
                 (legacy alias: OPENGAUSS_CONNECTION_STRING)
             VECTOR_DB_DIMENSION: Embedding dimension (default 1024)
@@ -166,6 +191,7 @@ class ProviderConfig:
             tenancy_enforce_db_isolation=cfg.tenancy_enforce_db_isolation,
             chroma_persist_directory=cfg.chroma_persist_directory,
             chroma_collection_name=cfg.chroma_collection_name,
+            faiss_persist_directory=cfg.faiss_persist_directory,
             milvus_uri=cfg.milvus_uri,
             milvus_token=cfg.milvus_token,
             milvus_collection_name=cfg.milvus_collection_name,
@@ -346,6 +372,7 @@ class ProviderConfig:
             embedding_max_input_chars=self.embedding_max_input_chars,
             embedding_batch_size=self.embedding_batch_size,
             vector_db_type=self.vector_db_type,
+            faiss_persist_directory=self.faiss_persist_directory,
             vector_db_dialect=self.vector_db_dialect,
             opengauss_connection_string=self.opengauss_connection_string,
             opengauss_dimension=self.opengauss_dimension,

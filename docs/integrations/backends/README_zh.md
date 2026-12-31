@@ -12,6 +12,7 @@
 | --- | --- | --- | --- |
 | **关系型 / 向量 / 倒排数据库** | **openGauss 与 PostgreSQL** | [中文](opengauss-postgres.md) · [EN](opengauss-postgres_en.md) | SQL 主存储与多租户控制面（`storage.backend: sql`）、HNSW 向量索引（`vector_db.type: opengauss`）与 openGauss 原生 BM25 倒排索引（`retrieval.inverted_index.provider: opengauss_native`） |
 | **独立向量数据库** | **Milvus 2.6** | [中文](milvus.md) · [EN](milvus_en.md) | 通过 `pymilvus` 对接外部 Milvus 2.6 集群（`vector_db.type: milvus`），实现向量检索独立扩容 |
+| **本地向量索引** | **FAISS** | [中文](faiss.md) · [EN](faiss_en.md) | 在 local 和 headless 模式下使用 CPU 检索向量，SQLite 保存索引数据 |
 | **外部文档知识库** | **RAGFlow** | [中文](ragflow.md) · [EN](ragflow_en.md) | 外部文档解析、分块与检索（`knowledge_base.mode: external`、`provider: ragflow`），支持个人/共享库与成员 ACL |
 | **缓存加速与分布式锁** | **Redis、CacheFS 与 Cache PathLock** | [中文](cachefs-redis.md) · [EN](cachefs-redis_en.md) | 单写者 AGFS 挂载可选只读缓存（Redis / C ABI v1 DynamicProvider），以及可选的缓存后端 PathLock（`pathlock.backend: cache`）与批量租约续期 |
 | **外部决策模型** | **Jev 兼容决策模型** | [中文](decision-models_zh.md) · [EN](decision-models.md) | 节点重排、片段筛选与抽取工具选型 |
@@ -24,7 +25,7 @@
 | --- | --- | --- | --- |
 | `sql`（`dialect: opengauss`） | `opengauss`（`datavec`） | `opengauss_native`（7.0.0-RC3 / LTS）或 `none`（7.0.0-RC2） | 推荐的生产一体化数据库部署 |
 | `sql`（`dialect: postgresql`） | `opengauss`（兼容 `pgvector`）或 `milvus` | `sqlite_fts` 或 `none` | PostgreSQL 16+ 生产部署 |
-| `agfs`（`native` 或 `http`） | `opengauss` / `milvus` / `chroma` | `opengauss_native` / `sqlite_fts` / `none` | 文件树存储、Dreaming 后台整理与可选 CacheFS |
+| `agfs`（`native` 或 `http`） | `opengauss` / `milvus` / `chroma` / `faiss` | `opengauss_native` / `sqlite_fts` / `none` | 文件树存储、Dreaming 后台整理与可选 CacheFS |
 | `agfs`（`retrieval.mode: vector_free`） | *（可省略）* | `sqlite_fts`（进程内临时 FTS5）/ `opengauss_native` / `none` | 零向量库、零 Embedding 模型的纯词法模式 |
 
 ---

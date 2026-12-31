@@ -128,10 +128,11 @@ def test_agfs_recovery_scope_includes_shared_content():
 
 
 def test_sql_chroma_binding_ignores_inactive_resource_locators(tmp_path):
+    import json
+
     from providers.unified_config import OgMemConfig
     from service.migration.bundle import configuration_binding
     from service.migration.recovery import RecoveryImport
-    import json
 
     cfg = OgMemConfig(storage_backend='sql', vector_db_type='chroma', agfs_transport='native',
                       agfs_native_config=str(tmp_path / 'missing.yaml'), sql_connection_string='dbname=target')
@@ -170,6 +171,7 @@ def test_registered_vector_controls_scope_and_resource_binding_without_opening_i
 
 @pytest.mark.parametrize("backend, fields", [
     ("chroma", {"chroma_collection_name": "docs"}),
+    ("faiss", {}),
     ("milvus", {"milvus_collection_name": "docs", "milvus_db_name": "test",
                 "milvus": {"scheme": "https", "host": "example.test", "port": 123, "path": ""}}),
     ("opengauss", {"opengauss_table_name": "docs", "vector_db_dialect": "postgresql",
@@ -182,13 +184,29 @@ def test_builtin_vector_locators_preserve_persisted_field_names(backend, fields,
 
     cfg = OgMemConfig()
     cfg.chroma_collection_name, cfg.chroma_persist_directory = "docs", str(tmp_path / "store")
+    cfg.faiss_persist_directory = str(tmp_path / "faiss")
     if backend == "chroma":
         fields = {**fields, "chroma_directory": str((tmp_path / "store").resolve())}
+    elif backend == "faiss":
+        fields = {"faiss_directory": str((tmp_path / "faiss").resolve())}
     cfg.milvus_collection_name, cfg.milvus_db_name = "docs", "test"
     cfg.milvus_uri = "https://alice:secret@example.test:123"
     cfg.opengauss_table_name, cfg.vector_db_dialect = "docs", "postgresql"
     cfg.opengauss_connection_string = "host=localhost dbname=test user=alice password=secret"
     assert vector_migration_binding(backend)(cfg) == fields
+
+
+@pytest.mark.parametrize('attachments', ['state', 'state/vectors', 'state/vectors/attachments'])
+def test_faiss_index_must_be_disjoint_from_restored_attachments(tmp_path, attachments):
+    from providers.unified_config import OgMemConfig
+    from service.migration.instance import InstanceMigration
+
+    cfg = OgMemConfig(vector_db_type=' FaIsS ', faiss_persist_directory=str(tmp_path / 'state' / 'vectors'))
+    participant = SimpleNamespace(store=SimpleNamespace(workspace=tmp_path / 'control'))
+    service = SimpleNamespace(_cfg=cfg, _migration_participant=participant)
+    migration = InstanceMigration(service, asset_root=tmp_path / attachments)
+    with pytest.raises(PackageError, match='attachment directory overlaps FAISS storage'):
+        migration.preview(tmp_path / 'unopened.tar.gz')
 
 
 def test_shared_agfs_binding_tracks_catalog_database_and_registered_vector(tmp_path):

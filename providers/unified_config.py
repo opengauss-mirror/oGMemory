@@ -644,6 +644,7 @@ class OgMemConfig:
     opengauss_pool_size: int = 5
     chroma_persist_directory: str = ".chroma_data"
     chroma_collection_name: str = "contextengine"
+    faiss_persist_directory: str = ".ogmem_data/faiss"
 
     milvus_uri: str = field(default="http://localhost:19530", repr=False)
     milvus_token: str = field(default="", repr=False)
@@ -1106,7 +1107,7 @@ class OgMemConfig:
         ):
             raise ValueError(
                 "vector_db.type=opengauss does not support MySQL (vector_db.dialect=mysql or mysql:// DSN); "
-                "use chroma, milvus, memory, or a separate PostgreSQL/openGauss vector database"
+                "use chroma, faiss, milvus, memory, or a separate PostgreSQL/openGauss vector database"
             )
         if self.graph_backend == "sql" and effective_sql_dialect == "mysql":
             raise ValueError("graph.backend=sql requires postgresql or opengauss (not mysql)")
@@ -1694,6 +1695,9 @@ class OgMemConfig:
                 vdb.get("chroma_collection"),
                 "CHROMA_COLLECTION",
                 "contextengine",
+            ),
+            faiss_persist_directory=_resolve(
+                vdb.get("faiss_persist_dir"), "FAISS_PERSIST_DIR", ".ogmem_data/faiss",
             ),
             milvus_uri=_resolve(vdb.get("milvus_uri"), "MILVUS_URI", "http://localhost:19530"),
             milvus_token=_resolve(vdb.get("milvus_token"), "MILVUS_TOKEN", ""),

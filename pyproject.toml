@@ -76,6 +76,7 @@ mysql = []  # pymysql now in core dependencies
 m3-budget = ["tokenizers>=0.20,<1"]
 chroma = ["chromadb>=0.4.0"]
 chroma-migration = ["chromadb>=1.5.2"]
+faiss = ["faiss-cpu>=1.16.1,<2", "numpy>=1.26"]
 milvus = ["pymilvus>=2.6.17,<2.7"]
 deepagents = ["deepagents>=0.7.23,<0.8"]
 sentence-transformers = ["sentence-transformers>=2.0.0"]
@@ -114,7 +115,7 @@ e2e = [
     "numpy>=1.21.0",
 ]
 
-# All extras
+# Keep FAISS opt-in because its wheels have stricter platform requirements.
 all = [
     "context-engine[opengauss,mysql,chroma,milvus,sentence-transformers,cv,asr]",
 ]
