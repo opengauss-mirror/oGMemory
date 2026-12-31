@@ -31,7 +31,7 @@ from commit.code_resource_events import (
 )
 from commit.outbox_scope import record_persisted_event, remember_persisted_event
 from core.enums import EventType
-from core.errors import ConcurrentModificationError
+from core.errors import ConcurrentModificationError, OutboxPublishOutcomeUnknownError
 from core.interfaces import ContextFS
 from core.lexical import lexical_scopes_from_index_records
 from core.logging_config import get_logger
@@ -40,10 +40,6 @@ from core.models import ContextNode, IndexRecord, OutboxEvent, RequestContext
 logger = get_logger(__name__)
 _AGENT_PROCESSING_LEASE = ContextVar("agent_processing_lease", default=None)
 _PROCESSING_LEASES = ContextVar("outbox_processing_leases", default=None)
-
-
-class OutboxPublishOutcomeUnknownError(RuntimeError):
-    """Raised when an atomic event publish cannot be classified safely."""
 
 
 def serialize_outbox_event(event: OutboxEvent) -> bytes:
@@ -297,8 +293,13 @@ class OutboxStore:
                 self.ensure_processing_owned(event, node_uri)
                 self._client.write(path, data)
             self.ensure_processing_owned(event, node_uri)
-        finally:
-            self._rm_if_present(temporary)
+        except Exception:
+            try:
+                self._rm_if_present(temporary)
+            except Exception:
+                logger.warning("Failed to clean up staged outbox file %s", temporary, exc_info=True)
+            raise
+        self._rm_if_present(temporary)
 
     def _remove_processing_file(self, path: str, event: OutboxEvent, node_uri: str) -> bool:
         """Acknowledge by moving a file into the current owner's private directory."""

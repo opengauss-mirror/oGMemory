@@ -3439,6 +3439,61 @@ class AGFSContextFS:
         meta["updated_at"] = now
         self._write_file(meta_path, json.dumps(meta, ensure_ascii=False, indent=2))
 
+    @staticmethod
+    def _matches_archive_snapshot(node: ContextNode, metadata: Mapping, expected_version: int) -> bool:
+        from commit.write_receipts import projection_receipts
+
+        created = node_created_at(node.metadata)
+        if created:
+            same_instance = node_created_at(metadata) == created
+        else:
+            # Legacy AGFS nodes can carry a non-ISO business timestamp.
+            raw = node.metadata.get("_storage_created_at") or node.metadata.get("created_at")
+            current = metadata.get("_storage_created_at") or metadata.get("created_at")
+            same_instance = raw is not None and type(current) is type(raw) and current == raw
+        return (metadata.get("version") == expected_version
+                and same_instance
+                and projection_receipts(metadata) == projection_receipts(node.metadata))
+
+    @contextmanager
+    def memory_archive_guard(self, node: ContextNode, ctx: RequestContext, outbox):
+        """Exclude deletion and projection recovery until registration or rollback."""
+
+        # Even an unbound snapshot may have acquired a receipt since authorization.
+        uri = node.uri
+        with self.memory_identity_lock(uri.rsplit("/", 1)[0], ctx), (
+            outbox.processing_lock(uri, timeout_seconds=5) if outbox is not None else nullcontext()
+        ) as lease:
+            current = self.read_node(uri, ctx)
+            if (not self._matches_archive_snapshot(node, current.metadata, node.metadata["version"])
+                    or current.metadata.get("updated_at") != node.metadata.get("updated_at")):
+                raise ConcurrentModificationError(uri, node.metadata["version"], current.metadata["version"])
+
+            def rollback():
+                if lease is not None:
+                    lease.ensure_owned()
+                self._rollback_memory_archive(current, ctx)
+
+            yield rollback
+
+    def _rollback_memory_archive(self, node: ContextNode, ctx: RequestContext) -> None:
+        """Restore only the original metadata while both archive locks are held."""
+        self._validate_write_access(node.uri, ctx)
+        path = self._uri_to_agfs_path(node.uri)
+        meta = self._read_existing_meta(path)
+        version = node.metadata["version"]
+        expected = version + int(self.dreaming_enabled)
+        if (meta.get("uri") != node.uri or meta.get("context_type") != "MEMORY"
+                or meta.get("status") != NodeStatus.ARCHIVED.value
+                or not self._matches_archive_snapshot(node, meta, expected)
+                or self.is_tombstoned(node.uri, ctx)):
+            raise ConcurrentModificationError(node.uri, expected, meta.get("version", 0))
+        meta.update(status=NodeStatus.ACTIVE.value, version=version, updated_at=node.metadata["updated_at"])
+        meta.pop("archived_at", None)
+        self._write_file(path + self.FILE_META, json.dumps(meta, ensure_ascii=False, indent=2))
+        if self._on_node_change is not None:
+            self._on_node_change(node.uri)
+
     def archive_node_version(self, node: ContextNode, ctx: RequestContext, **receipt) -> None:
         """Archive the observed node version and publish its operation receipt together."""
         self._ensure_accessible(node.uri, ctx)

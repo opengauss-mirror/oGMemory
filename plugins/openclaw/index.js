@@ -2892,7 +2892,7 @@ export default {
 
         // Handle null result from callHttp errors
         if (!result) {
-          console.error(`[og-memory] compose returned null - check CE server logs`);
+          console.error(`[og-memory] compose returned null, sessionKey=${params.sessionKey}, sessionId=${sessionId} - check CE server logs`);
           return {
             messages: params.messages || [],
             estimatedTokens: 0,

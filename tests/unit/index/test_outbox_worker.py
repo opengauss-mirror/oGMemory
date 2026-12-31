@@ -631,14 +631,21 @@ class TestOutboxWorkerRunOnce:
         # Verify try_acquire was called with worker_id
         outbox_store.try_acquire.assert_called_once_with(event, event.uri, "worker-1")
 
-    def test_run_once_with_failures(self):
-        """Test run_once handles failures correctly."""
+    @pytest.mark.parametrize(("initial", "expected"), [(0, 1), (4, 5)])
+    @pytest.mark.parametrize("updates_event", [True, False])
+    def test_run_once_with_failures(self, caplog, initial, expected, updates_event):
+        """Log the scheduled retry even if the store only updates persisted state."""
         vector_index = MockVectorIndex()
         embedder = FailingMockEmbedder()  # Will fail
         worker = OutboxWorker(vector_index, embedder)
 
-        # Mock outbox store
+        # Both AGFS and SQL update the event in place when scheduling a retry.
+        def increment_retry(event, node_uri, next_retry_at):
+            event.retry_count += 1
+
         outbox_store = Mock()
+        if updates_event:
+            outbox_store.increment_retry.side_effect = increment_retry
 
         # Create pending event
         records = [
@@ -651,11 +658,12 @@ class TestOutboxWorkerRunOnce:
             )
         ]
         event = create_upsert_event("ctx://test/users/u1/memories/profile", records)
-        event.retry_count = 0
+        event.retry_count = initial
         outbox_store.list_pending.return_value = [(event.uri, event)]
 
         # Run polling cycle
-        stats = worker.run_once(outbox_store, ["test"])
+        with caplog.at_level("INFO", logger="index.outbox_worker"):
+            stats = worker.run_once(outbox_store, ["test"])
 
         # Verify stats
         assert stats["processed"] == 1
@@ -665,6 +673,8 @@ class TestOutboxWorkerRunOnce:
 
         # Verify event retry was incremented with a scheduled retry time
         outbox_store.increment_retry.assert_called_once_with(event, event.uri, ANY)
+        assert event.retry_count == (expected if updates_event else initial)
+        assert f"Event {event.event_id} scheduled for retry #{expected} in " in caplog.text
 
     def test_run_once_moves_to_dlq_after_max_retry(self):
         """Test run_once moves events to DLQ after max retry."""

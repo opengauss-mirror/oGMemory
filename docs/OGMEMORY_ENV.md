@@ -133,7 +133,7 @@ cache:
 
 抽取选型需有效 `decision` 并显式启用 `memory.extraction.decision_tool_selection_enabled`（环境变量 `OGMEM_EXTRACTION_DECISION_TOOL_SELECTION_ENABLED`，默认 `false`），独立于检索重排。发送的数据见 [决策模型参考](integrations/backends/decision-models_zh.md#抽取模式)。
 
-`decision` 独立于生成式 `llm`，采用显式 opt-in 机制（仅设置环境变量不会启用）。适用于 Jev 协议兼容服务（TypeSafe / Vercel AI Gateway / 自托管 Laya）。详细协议、重排与 Lazy 控制器说明见 [Jev 兼容决策模型参考](integrations/backends/decision-models_zh.md)。
+`decision` 独立于生成式 `llm`，采用显式 opt-in 机制（仅设置环境变量不会启用）。适用于 Jev 协议兼容服务（TypeSafe / Vercel AI Gateway / 自托管 Laya）。详细协议、重排、片段筛选与抽取选型说明见 [Jev 兼容决策模型参考](integrations/backends/decision-models_zh.md)。
 
 | YAML 路径 | 环境变量 | 默认值 | 说明 |
 | --- | --- | --- | --- |
@@ -285,6 +285,7 @@ python -m pytest -q -s tests/integration/test_native_sql_lexical_index.py
 | `retrieval.inverted_index.options.table_name` | — | `lexical_index_opengauss_native` | `opengauss_native` 倒排索引表名 |
 | `retrieval.agfs_fts_ranker` | `OGMEM_RETRIEVAL_AGFS_FTS_RANKER` | `literal` | 仅用于 `vector_free` + `sqlite_fts`：`literal`（回读字面打分）或 `sqlite_bm25` |
 | `retrieval.decision_rerank_enabled` | `OGMEM_RETRIEVAL_DECISION_RERANK_ENABLED` | `false` | 启用 Jev 决策模型对已授权普通记忆候选重排（需有效 `decision` 配置） |
+| `retrieval.passage_selection_enabled` | `OGMEM_RETRIEVAL_PASSAGE_SELECTION_ENABLED` | `false` | 在 Compose 中筛选原文区间，需有效 `decision`，仅支持 `jev-1.14.0` 和 `typesafe-ai/jev-1.14.0`，可独立于重排开启。 |
 | `retrieval.vector_top_k` / `lexical_top_k` | `OGMEM_RETRIEVAL_VECTOR_TOP_K` / `LEXICAL_TOP_K` | `100` / `50` | 向量路与倒排路初始召回上限 |
 | `retrieval.rrf_k` / `semantic_weight` / `lexical_weight` | `OGMEM_RETRIEVAL_RRF_K` / `SEMANTIC_WEIGHT` / `LEXICAL_WEIGHT` | `60` / `1.0` / `1.0` | 加权 RRF 融合平滑常数与双路权重 |
 | `retrieval.max_top_k` / `default_top_k` / `global_search_topk` | `OGMEM_RETRIEVAL_MAX_TOP_K` / `DEFAULT_TOP_K` / `GLOBAL_SEARCH_TOPK` | `50` / `10` / `30` | 查询返回上限、默认 `top_k` 与全局初筛条数 |

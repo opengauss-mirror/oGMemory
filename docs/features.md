@@ -14,7 +14,7 @@ oGMemory 是面向 AI Agent 与企业应用的多租户长期记忆与上下文�
 | --- | --- | --- |
 | [使用准备](#使用准备) | 多租户层级（`ROOT` → 租户 → 用户 → Agent）、API Key 鉴权与请求头规范。 | [架构与设计](architecture/README_zh.md) |
 | [记忆写入](#记忆写入) | 单条/轮次/批量写入与回执去重；YAML 分类体系；4 种抽取模式（`fast`/`eager`/`lazy`/`deterministic`）；卡片格式、两阶段节点处理与 Dreaming 后台维护。 | [架构与设计](architecture/README_zh.md) |
-| [记忆检索](#记忆检索) | `compose`/`query`/`read` 与 MCP 检索；`deterministic` 证据片段与 `owner_scope` 消歧；L0/L1/L2 分层读取；openGauss 原生 BM25 / SQLite FTS5 混合 RRF、`vector_free` 与 JEV 重排。 | [决策模型](integrations/backends/decision-models_zh.md) |
+| [记忆检索](#记忆检索) | `compose`/`query`/`read` 与 MCP 检索；`deterministic` 证据片段与 `owner_scope` 消歧；L0/L1/L2 分层读取；openGauss 原生 BM25 / SQLite FTS5 混合 RRF、`vector_free` 与 JEV 重排、片段筛选。 | [决策模型](integrations/backends/decision-models_zh.md) |
 | [记忆管理与缓存加速](#记忆管理与缓存加速) | 记忆分页盘点、软归档遗忘，以及可选的 AGFS CacheFS（Redis / DynamicProvider）读加速。 | [CacheFS 接入](integrations/backends/cachefs-redis.md) |
 | [上下文管理](#上下文管理) | 滚动压缩、两阶段压缩、大工具结果外置化 v2 与 Artifact 字节级召回、TTL 缓存延迟与自适应 `Read`/`Bash` 过滤。 | [工具结果外置](../features/tool_result_externalization/README.md) |
 | [技能学习与复用](#技能学习与复用) | 轨迹沉淀与 Worked Examples IR、JSON / 20 MiB ZIP 校验与上传、MCP 技能工具与 `ogmem skill` CLI 同步。 | [架构与设计](architecture/README_zh.md) |
@@ -185,7 +185,7 @@ curl -fsS -X POST "$BASE/api/v1/call/restore_dreaming_memory" \
 
 ## 记忆检索
 
-oGMemory 提供语义、词法混合、无向量与决策重排等多种检索路径，并通过 `L0` 摘要 / `L1` 概览 / `L2` 正文分层控制召回成本。
+oGMemory 提供语义、词法混合、无向量等检索路径，可按需启用决策重排与片段筛选，并通过 `L0` 摘要 / `L1` 概览 / `L2` 正文分层控制召回成本。
 
 ### 检索入口对比
 
@@ -253,20 +253,9 @@ retrieval:
     provider: sqlite_fts             # sqlite_fts（进程内临时 FTS5）或 none（直接扫描 AGFS）
 ```
 
-#### 3. JEV 决策模型重排
+#### 3. JEV 节点重排与片段筛选
 
-对高准确率问答场景，可配置 JEV 兼容协议决策模型（官方 Jev、Vercel 网关或自托管 Laya）执行证据重排，详细接入参见 [决策模型配置参考](integrations/backends/decision-models_zh.md)：
-
-```yaml
-decision:
-  provider: jev
-  base_url: "https://ai-gateway.vercel.sh/typesafe"
-  model: "typesafe-ai/jev"           # 密钥通过 OGMEM_DECISION_API_KEY 提供
-  timeout_seconds: 30
-
-retrieval:
-  decision_rerank_enabled: true
-```
+候选顺序不理想时启用节点重排，长记忆夹杂无关内容时启用片段筛选。两项可独立开启，双开时先重排再筛选。参见[配置示例与排查](integrations/backends/decision-models_zh.md)和[设计说明](architecture/decision-retrieval_zh.md)。
 
 ---
 
