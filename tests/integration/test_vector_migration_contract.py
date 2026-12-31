@@ -13,7 +13,7 @@ pytestmark = pytest.mark.integration
 
 
 @pytest.fixture(
-    params=os.environ.get("MIGRATION_CONTRACT_BACKENDS", "opengauss,chroma,milvus").split(",")
+    params=os.environ.get("MIGRATION_CONTRACT_BACKENDS", "opengauss,chroma,milvus,faiss").split(",")
 )
 def vector_target(request, tmp_path):
     backend = request.param
@@ -45,6 +45,9 @@ def vector_target(request, tmp_path):
         cfg.vector_db_dialect = os.environ.get("MIGRATION_TEST_DIALECT", "postgresql")
     elif backend == "chroma":
         pytest.importorskip("chromadb")
+    elif backend == "faiss":
+        pytest.importorskip("faiss")
+        cfg.faiss_persist_directory = str(tmp_path / "faiss")
     elif backend == "milvus":
         pytest.importorskip("pymilvus")
         if not os.environ.get("OGMEM_TEST_MILVUS_URI"):
@@ -182,6 +185,41 @@ def test_vector_backup_restores_original_records_and_embeddings(vector_target, t
         hits = index.search_by_vector([1.0, 0.0, 0.0], broad, 10)
         assert hits[0].metadata["node_id"] == legacy_node_id
     assert index.get_record(original.id, account_id="acme") == stored
+
+
+@pytest.mark.parametrize("vector_target", ["faiss"], indirect=True)
+def test_faiss_restore_reopens_same_store_and_preserves_tenant_keys(vector_target, tmp_path):
+    from dataclasses import replace
+
+    from service.migration.package import PackageError
+    from service.migration.vector_backup import VectorBackup
+
+    index = vector_target()
+    first = record()
+    second = replace(first, text="other document", uri="ctx://other/resources/document",
+                     filters={"account_id": "other", "owner_space": "resource:other"},
+                     metadata={"_embedding": [0., 2., 0.]})
+    index.upsert([first, second])
+    path = tmp_path / "vectors.sqlite"
+    manifest = VectorBackup(index).capture(path)
+    index.close()
+
+    reopened = vector_target()
+    reopened.upsert([replace(first, id="imported"), replace(second, id="imported"),
+                     replace(first, text="updated")])
+    VectorBackup(reopened).restore(path, manifest)
+    assert reopened.count() == 2
+    for row in (first, second):
+        assert reopened.get_record(row.id, account_id=row.filters["account_id"]) == row
+    reopened.close()
+
+    # Reusing the same directory name must not authorize restoring into a new store.
+    (tmp_path / "faiss").rename(tmp_path / "original")
+    replacement = vector_target()
+    replacement.upsert([replace(first, text="replacement")])
+    with pytest.raises(PackageError, match="target differs"):
+        VectorBackup(replacement).restore(path, manifest)
+    assert replacement.get_record(first.id, account_id="acme").text == "replacement"
 
 
 @pytest.mark.parametrize("vector_target", ["milvus"], indirect=True)

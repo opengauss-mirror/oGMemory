@@ -23,6 +23,8 @@ repos:
       - id: check-json
       - id: check-toml
       - id: check-added-large-files
+        # This bundled wheel is checked against its SHA-256 before installation.
+        exclude: '^cli/vendor/faiss_cpu-1\.8\.0\+kunpeng\.1-cp311-cp311-linux_aarch64\.whl$'
       - id: detect-private-key
 
   # 拼写检查（只对改动文件）

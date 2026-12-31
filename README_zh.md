@@ -180,7 +180,7 @@ Agent 循环不是黑盒。它有明确的执行阶段。关键设计选择：**
 
 HTTP REST 由 Flask 提供。Python 应用可以直接调用 `MemoryService`，也可以单独使用 `MemoryWriteAPI` 和 `ReadAPI`。
 
-本地向导默认使用 openGauss 保存记忆和向量索引。主存储可选择 SQL（openGauss、PostgreSQL、MySQL）或 AGFS。向量索引可选 openGauss、PostgreSQL + pgvector、Chroma、Milvus 或内存索引。使用 MySQL 时需另配向量后端。
+本地向导默认使用 openGauss 保存记忆和向量索引。主存储可选择 SQL（openGauss、PostgreSQL、MySQL）或 AGFS。向量索引可选 openGauss、PostgreSQL + pgvector、Chroma、FAISS、Milvus 或内存索引。使用 MySQL 时需另配向量后端。
 
 ### 写入路径
 
@@ -347,6 +347,8 @@ python -m pip install -e .
 ogmem onboard --mode local
 ogmem status
 ```
+
+如需用 AGFS 保存正文并使用[本地 FAISS 索引](docs/integrations/backends/faiss.md)，请先配置 [AGFS](agfs/README.md)，再将上面的向导命令替换为 `ogmem onboard --mode local --vector-db faiss --storage-backend agfs`。
 
 若跳过启动，请运行 `ogmem start local -d`。以下命令使用默认端口，适用于未启用角色控制的本地环境。启用角色控制后，请按 [HTTP 接入指南](docs/integrations/apis/http-rest.md) 为所有请求添加认证和身份信息。
 

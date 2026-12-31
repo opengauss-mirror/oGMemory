@@ -44,8 +44,12 @@ class InstanceMigration:
             return
         attachments = Path(self.asset_root).resolve()
         reserved = [(self.workspace.resolve(), 'migration workspace')]
-        if not self.cfg.agfs_retrieval_enabled and canonical_vector_name(self.cfg.vector_db_type) == 'chroma':
-            reserved.append((Path(self.cfg.chroma_persist_directory).resolve(), 'Chroma storage'))
+        if not self.cfg.agfs_retrieval_enabled:
+            backend = canonical_vector_name(self.cfg.vector_db_type)
+            if backend == 'chroma':
+                reserved.append((Path(self.cfg.chroma_persist_directory).resolve(), 'Chroma storage'))
+            elif backend == 'faiss':
+                reserved.append((Path(self.cfg.faiss_persist_directory).expanduser().resolve(), 'FAISS storage'))
         for path, name in reserved:
             if attachments.is_relative_to(path) or path.is_relative_to(attachments):
                 raise PackageError(f'attachment directory overlaps {name}')

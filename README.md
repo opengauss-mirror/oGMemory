@@ -179,7 +179,7 @@ Set `memory.extraction.mode` to `eager` to prefetch existing memories before ext
 
 Flask serves the REST API. Python applications can call `MemoryService` directly or use `MemoryWriteAPI` and `ReadAPI` independently.
 
-The local setup wizard defaults to openGauss for both memory storage and vector indexing. Primary storage can use SQL (openGauss, PostgreSQL, or MySQL) or AGFS. Vector indexes can use openGauss, PostgreSQL with pgvector, Chroma, Milvus, or an in-memory index. MySQL requires a separate vector backend.
+The local setup wizard defaults to openGauss for both memory storage and vector indexing. Primary storage can use SQL (openGauss, PostgreSQL, or MySQL) or AGFS. Vector indexes can use openGauss, PostgreSQL with pgvector, Chroma, FAISS, Milvus, or an in-memory index. MySQL requires a separate vector backend.
 
 ### Write path
 
@@ -342,6 +342,8 @@ python -m pip install -e .
 ogmem onboard --mode local
 ogmem status
 ```
+
+To store content in AGFS and use a [local FAISS index](docs/integrations/backends/faiss_en.md), set up [AGFS](agfs/README.md) first and replace the onboarding command above with `ogmem onboard --mode local --vector-db faiss --storage-backend agfs`.
 
 If you skipped startup, run `ogmem start local -d`. These commands assume the default port and a local setup with role controls disabled. If role controls are enabled, include authentication and identity headers on all requests as described in the [HTTP guide](docs/integrations/apis/http-rest_en.md).
 

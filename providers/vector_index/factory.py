@@ -94,6 +94,15 @@ def _create_chroma(config) -> VectorIndex:
     )
 
 
+def _create_faiss(config) -> VectorIndex:
+    from providers.vector_index.faiss_index import FaissVectorIndex
+
+    return FaissVectorIndex(
+        persist_directory=config.faiss_persist_directory,
+        dimension=config.embedding_dimension,
+    )
+
+
 def _create_milvus(config) -> VectorIndex:
     from providers.vector_index.milvus_index import MilvusVectorIndex
 
@@ -129,6 +138,11 @@ def _chroma_binding(cfg):
             "chroma_collection_name": cfg.chroma_collection_name}
 
 
+def _faiss_binding(cfg):
+    return {"faiss_directory": str(Path(cfg.faiss_persist_directory).expanduser().resolve())}
+
+
+register_vector_provider("faiss", _create_faiss, migration_binding=_faiss_binding)
 register_vector_provider("milvus", _create_milvus, migration_binding=_milvus_binding)
 register_vector_provider("memory", _create_memory)
 register_vector_provider("opengauss", _create_opengauss, migration_binding=_sql_binding)

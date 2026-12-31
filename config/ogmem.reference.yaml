@@ -68,11 +68,13 @@ embedding:
 
 # ---- Vector Database [all, retrieval.mode=default] ----
 vector_db:
-  type: chroma                   # [local] memory (quickstart) / chroma / opengauss / milvus
+  type: chroma                   # [local] memory (quickstart) / chroma / faiss / opengauss / milvus
                                   # [docker] opengauss / milvus (opengauss recommended for production)
   # --- Chroma (local) ---
   chroma_persist_dir: ".ogmem_data/chroma"  # [local]
   # chroma_collection: "contextengine"
+  # --- FAISS (local/headless, install .[faiss]) ---
+  # faiss_persist_dir: ".ogmem_data/faiss"  # FAISS_PERSIST_DIR, contains index.sqlite3
   # --- Milvus (external service; install .[milvus]) ---
   # Local/headless/Docker: connect to an external Milvus 2.6 service.
   # Selected by vector_db.type: milvus, through the same provider factory.
@@ -213,7 +215,7 @@ storage:
 
 # ---- Paths [local] ----
 paths:
-  data_root: .ogmem_data         # [local] all runtime data (chroma/, agfs/, logs/)
+  data_root: .ogmem_data         # [local] all runtime data (chroma/, faiss/, agfs/, logs/)
 
 # ---- AGFS (internal) [docker] ----
 agfs:

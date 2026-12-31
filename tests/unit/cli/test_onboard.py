@@ -127,7 +127,9 @@ def test_interactive_chroma_agfs_does_not_prompt_for_sql(monkeypatch):
 
 
 
-def test_install_deps_uses_valid_extras_and_reports_failure(monkeypatch):
+@pytest.mark.parametrize("backend", ["chroma", "faiss"])
+def test_install_deps_uses_valid_extras_and_reports_failure(monkeypatch, backend):
+    monkeypatch.setattr("cli.lib.faiss_install._kunpeng_wheel", lambda: None)
     calls = []
 
     class Result:
@@ -143,9 +145,9 @@ def test_install_deps_uses_valid_extras_and_reports_failure(monkeypatch):
     monkeypatch.setattr(onboard, "_print_header", lambda *args: None)
 
     assert onboard._step_install_deps(
-        SimpleNamespace(), {"provider": "mock"}, {"type": "chroma"}
+        SimpleNamespace(), {"provider": "mock"}, {"type": backend}
     ) is False
-    assert calls == [[onboard.sys.executable, "-m", "pip", "install", "-e", ".[chroma]"]]
+    assert calls == [[onboard.sys.executable, "-m", "pip", "install", "-e", f".[{backend}]"]]
 
 
 def test_generate_quickstart_env_uses_shell_quoting(tmp_path):
@@ -285,9 +287,256 @@ def test_docker_interactive_vector_menu_offers_supported_providers(monkeypatch):
 
 
 @pytest.mark.parametrize("mode", ["local", "headless"])
-def test_local_vector_choices_keep_chroma_and_milvus(mode):
+def test_local_vector_choices(mode):
     args = build_parser().parse_args(["onboard", "--mode", mode, "--vector-db", "milvus"])
-    assert onboard._vector_db_choices(args) == ["opengauss", "chroma", "milvus"]
+    assert onboard._vector_db_choices(args) == ["opengauss", "chroma", "milvus", "faiss"]
+
+
+@pytest.mark.parametrize("mode", ["local", "headless"])
+def test_faiss_directory_survives_onboarding_and_can_be_overridden(tmp_path, monkeypatch, mode):
+    from cli.lib.local_config import load_local_config
+    from cli.lib.onboard_config import read_config
+
+    path = tmp_path / "config" / "ogmem.yaml"
+    monkeypatch.setenv("OGMEM_CONFIG", str(path))
+    monkeypatch.setattr("cli.lib.process.find_project_root", lambda: tmp_path)
+    monkeypatch.delenv("FAISS_PERSIST_DIR", raising=False)
+    monkeypatch.setattr(onboard, "_step1_check", lambda args: True)
+    monkeypatch.setattr(onboard, "_step_install_deps", lambda *args: True)
+    monkeypatch.setattr(onboard, "confirm", lambda *args, **kwargs: False)
+
+    def configure(*options):
+        args = build_parser().parse_args([
+            "onboard", "--mode", mode, "--non-interactive", "--storage-backend", "agfs",
+            "--provider", "mock", "--embedding-dimension", "3", *options,
+        ])
+        assert onboard.run(args) == 0
+        return read_config(path)["vector_db"]
+
+    assert configure("--vector-db", "faiss") == {
+        "type": "faiss", "dimension": 3, "faiss_persist_dir": ".ogmem_data/faiss",
+    }
+    monkeypatch.setenv("FAISS_PERSIST_DIR", "another-directory")
+    custom = str(tmp_path / "索引 #1")
+    assert configure("--faiss-persist-dir", custom)["faiss_persist_dir"] == custom
+    assert configure()["faiss_persist_dir"] == custom
+    runtime = load_local_config(tmp_path)
+    assert (runtime.vector_db_type, runtime.faiss_persist_directory) == ("faiss", custom)
+
+
+@pytest.fixture
+def faiss_setup(tmp_path, monkeypatch):
+    root = tmp_path / "project"
+    nested = root / "docs"
+    nested.mkdir(parents=True)
+    (root / "pyproject.toml").touch()
+    monkeypatch.chdir(nested)
+    path = root / "ogmem.yaml"
+    monkeypatch.setenv("OGMEM_CONFIG", str(path))
+    monkeypatch.delenv("OGMEM_RETRIEVAL_MODE", raising=False)
+    monkeypatch.setattr(onboard, "_step1_check", lambda args: True)
+    monkeypatch.setattr("cli.lib.faiss_install.install_faiss", lambda *args, **kw: True)
+    monkeypatch.setattr(
+        onboard, "subprocess", SimpleNamespace(run=lambda *a, **kw: pytest.fail("unexpected installer"))
+    )
+    monkeypatch.setattr(onboard, "confirm", lambda *args, **kwargs: False)
+
+    def configure(dimension=3, *, inherit=False):
+        return onboard.run(build_parser().parse_args([
+            "onboard", "--mode", "headless", "--non-interactive", "--storage-backend", "agfs",
+            "--provider", "mock", "--embedding-dimension", str(dimension),
+            *([] if inherit else ["--vector-db", "faiss", "--faiss-persist-dir", "index"]),
+        ]))
+
+    return path, configure
+
+
+def test_interactive_default_recognizes_existing_faiss(monkeypatch):
+    args = build_parser().parse_args(["onboard", "--mode", "local", "--storage-backend", "agfs"])
+    existing_defaults(args, {"vector_db": {"type": " FaIsS ", "faiss_persist_dir": "original"}})
+
+    def accept_default(prompt, options, default):
+        assert options[default] == "FAISS"
+        return default
+
+    monkeypatch.setattr(onboard, "select", accept_default)
+    selected, _ = onboard._step4_database(args)
+    assert selected == {"type": "faiss", "faiss_persist_dir": "original"}
+
+
+def test_inherited_faiss_runs_installer_and_preserves_index_path(faiss_setup, monkeypatch):
+    from cli.lib.onboard_config import read_config
+
+    path, configure = faiss_setup
+    path.write_text('vector_db:\n  type: " FaIsS "\n  faiss_persist_dir: original\n')
+    installs = []
+    monkeypatch.setattr(
+        "cli.lib.faiss_install.install_faiss", lambda extras, **kw: installs.append(extras) or True
+    )
+    assert configure(inherit=True) == 0
+    assert installs == [[]]
+    assert read_config(path)["vector_db"] == {
+        "type": "faiss", "faiss_persist_dir": "original", "dimension": 3,
+    }
+
+
+def test_native_windows_faiss_is_manual_only(faiss_setup, monkeypatch, capsys):
+    from cli.commands import start
+    from cli.lib import local_runtime
+
+    path, configure = faiss_setup
+    monkeypatch.setattr(local_runtime, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(onboard, "confirm", lambda *a, **kw: pytest.fail("unexpected start prompt"))
+    monkeypatch.setattr(start, "ensure_data_dirs", lambda *a: pytest.fail("unexpected service setup"))
+    assert configure() == 0
+    assert path.is_file()
+    assert "manual FAISS index use only" in capsys.readouterr().out
+
+    monkeypatch.setattr(onboard, "select", lambda *a, **kw: 0)
+    assert onboard.run(build_parser().parse_args(["onboard", "--mode", "local"])) == 0
+    assert "manual FAISS index use only" in capsys.readouterr().out
+    assert start.start_headless(SimpleNamespace(config=str(path))) == 1
+    assert "manual FAISS index use only" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("missing", ["json_each", "json_extract"])
+def test_faiss_missing_sqlite_json_keeps_yaml(faiss_setup, missing, monkeypatch, capsys):
+    import sqlite3
+
+    path, configure = faiss_setup
+    original = b"storage:\n  backend: agfs\n"
+    path.write_bytes(original)
+    connect = sqlite3.connect
+
+    def without_json(*args, **kwargs):
+        db = connect(*args, **kwargs)
+        db.set_authorizer(
+            lambda action, name, arg, *_: sqlite3.SQLITE_DENY
+            if missing in (name, arg) else sqlite3.SQLITE_OK
+        )
+        return db
+
+    monkeypatch.setattr(sqlite3, "connect", without_json)
+    assert configure() == 1
+    assert missing in capsys.readouterr().out
+    assert path.read_bytes() == original
+    assert not (path.parent / "index/index.sqlite3").exists()
+
+
+@pytest.mark.parametrize("inherit", [False, True])
+def test_faiss_onboard_checks_existing_index_relative_to_project(faiss_setup, capsys, inherit):
+    from contextlib import closing
+
+    pytest.importorskip("faiss")
+    from providers.vector_index.faiss_index import FaissVectorIndex
+
+    path, configure = faiss_setup
+    index_dir = str(path.parent / "index")
+    with closing(FaissVectorIndex(index_dir, 3)) as index:
+        original_identity = index.migration_identity()
+    assert configure() == 0
+    if inherit:
+        path.write_bytes(b'vector_db:\n  type: " FaIsS "\n  faiss_persist_dir: index\n  dimension: 3\n')
+    original = path.read_bytes()
+    assert configure(4, inherit=inherit) == 1
+    assert "dimension mismatch" in capsys.readouterr().out
+    assert path.read_bytes() == original
+    assert not (path.parent / "docs" / "index").exists()
+    with closing(FaissVectorIndex(index_dir, 3)) as index:
+        assert index.migration_identity() == original_identity
+
+
+@pytest.mark.parametrize("stage", ["empty-file", "state-table", "empty-schema"])
+def test_faiss_rerun_after_interrupted_first_open(faiss_setup, stage, monkeypatch):
+    import sqlite3
+    import sys
+    from contextlib import closing
+    from types import ModuleType
+
+    from providers.vector_index.faiss_index import _SCHEMA, FaissVectorIndex
+
+    path, configure = faiss_setup
+    assert configure() == 0
+    database = path.parent / "index/index.sqlite3"
+    database.touch(mode=0o600, exist_ok=False)
+    if stage != "empty-file":
+        with closing(sqlite3.connect(database)) as db:
+            db.executescript(_SCHEMA if stage == "empty-schema" else _SCHEMA.partition(";")[0])
+
+    # Preflight must not bind a store to an identity or dimension before startup.
+    assert configure(4, inherit=True) == 0
+    with closing(sqlite3.connect(database)) as db:
+        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if stage == "empty-file":
+            assert not tables
+        else:
+            assert db.execute("SELECT * FROM index_state").fetchone() is None
+            assert ("records" in tables) == (stage == "empty-schema")
+
+    monkeypatch.setitem(sys.modules, "faiss", ModuleType("faiss"))
+    with closing(FaissVectorIndex(str(database.parent), 4)) as index:
+        identity = index.migration_identity()
+    with closing(FaissVectorIndex(str(database.parent), 4)) as reopened:
+        assert reopened.migration_identity() == identity
+    assert configure(3, inherit=True) == 1
+
+
+@pytest.mark.parametrize("invalid", ["file", "corrupt"])
+def test_faiss_onboard_preserves_config_on_storage_error(faiss_setup, invalid):
+    path, configure = faiss_setup
+    original = b"storage:\n  backend: agfs\n"
+    path.write_bytes(original)
+    target = path.parent / "index"
+    if invalid == "corrupt":
+        target.mkdir(mode=0o700)
+        target = target / "index.sqlite3"
+        target.touch(mode=0o600, exist_ok=False)
+    target.write_bytes(b"not a database")
+    assert configure() == 1
+    assert path.read_bytes() == original
+    assert target.read_bytes() == b"not a database"
+
+
+@pytest.mark.parametrize("mode", ["vector_free", "agfs"])
+@pytest.mark.parametrize("inherit", [False, True])
+def test_faiss_onboard_rejects_vector_free_before_install(faiss_setup, mode, monkeypatch, capsys, inherit):
+    path, configure = faiss_setup
+    original = f"storage:\n  backend: agfs\nretrieval:\n  mode: {mode}\n".encode()
+    if inherit:
+        original += b'vector_db:\n  type: " FaIsS "\n  faiss_persist_dir: index\n'
+    path.write_bytes(original)
+    monkeypatch.setattr(onboard, "_step_install_deps", lambda *args: pytest.fail("unexpected install"))
+    assert configure(inherit=inherit) == 1
+    message = capsys.readouterr().out
+    assert "retrieval.mode" in message and "default" in message
+    assert path.read_bytes() == original
+    assert not (path.parent / "index").exists()
+
+
+@pytest.mark.parametrize("encoding", ["gbk", "utf-8"])
+def test_onboard_output_supports_redirected_console_encoding(monkeypatch, encoding):
+    import io
+    import sys
+
+    stream = io.TextIOWrapper(io.BytesIO(), encoding=encoding)
+    monkeypatch.setattr(sys, "stdout", stream)
+    for formatter in (onboard.info, onboard.ok, onboard.fail):
+        print(formatter("保存配置"))
+    stream.flush()
+    output = stream.buffer.getvalue().decode(encoding)
+    assert output.count("保存配置") == 3
+    if encoding == "utf-8":
+        assert all(symbol in output for symbol in "ℹ✓✗")
+
+
+def test_faiss_uses_environment_for_new_local_index(monkeypatch, tmp_path):
+    monkeypatch.setenv("FAISS_PERSIST_DIR", str(tmp_path))
+    args = build_parser().parse_args([
+        "onboard", "--mode", "local", "--vector-db", "faiss", "--storage-backend", "agfs",
+    ])
+    monkeypatch.setattr(onboard, "select", lambda prompt, options, default: options.index("FAISS"))
+    selected, _ = onboard._step4_database(args)
+    assert selected == {"type": "faiss", "faiss_persist_dir": str(tmp_path)}
 
 
 def test_milvus_defaults_survive_wizard_rerun_and_explicit_changes(monkeypatch):
@@ -314,17 +563,19 @@ def test_invalid_milvus_timeout_is_rejected_before_deployment(value):
 
 
 @pytest.mark.parametrize("non_interactive", [False, True])
-def test_docker_rejects_chroma_before_database_prompts(monkeypatch, non_interactive):
-    args = build_parser().parse_args(["onboard", "--mode", "docker", "--vector-db", "chroma"])
+@pytest.mark.parametrize("backend", ["chroma", "faiss"])
+def test_docker_rejects_local_indexes_before_database_prompts(monkeypatch, non_interactive, backend):
+    args = build_parser().parse_args(["onboard", "--mode", "docker", "--vector-db", backend])
     args.non_interactive = non_interactive
     monkeypatch.setattr(onboard, "select", lambda *a, **kw: pytest.fail("unexpected prompt"))
-    with pytest.raises(ValueError, match="Chroma requires local/headless"):
+    with pytest.raises(ValueError, match="requires local/headless"):
         onboard._step4_database(args)
 
 
-def test_docker_environment_rejects_chroma(tmp_path):
+@pytest.mark.parametrize("backend", ["chroma", "faiss"])
+def test_docker_environment_rejects_local_indexes(tmp_path, backend):
     with pytest.raises(ValueError, match="Unsupported Docker vector provider"):
-        generate_quickstart_env({}, {}, vector_config={"type": "chroma"},
+        generate_quickstart_env({}, {}, vector_config={"type": backend},
                                 output_path=tmp_path / "unsupported.env")
     assert not (tmp_path / "unsupported.env").exists()
 

@@ -11,18 +11,27 @@
 """Start and stop one verified local HTTP process per project."""
 from __future__ import annotations
 
-from contextlib import contextmanager
 import json
 import os
-from pathlib import Path
 import signal
 import socket
 import subprocess
 import sys
 import tempfile
 import time
+from contextlib import contextmanager
+from pathlib import Path
 
 from cli.lib.health import check_ogmem
+
+
+def local_service_limitation(vector_type: str | None) -> str | None:
+    if sys.platform == "win32" and str(vector_type).strip().casefold() == "faiss":
+        return (
+            "Native Windows supports manual FAISS index use only. "
+            "Use Linux or WSL to run the local service."
+        )
+    return None
 
 
 def private_write(path: Path, text: str) -> None:
@@ -40,16 +49,32 @@ def private_write(path: Path, text: str) -> None:
 
 @contextmanager
 def runtime_lock(root: Path):
-    import fcntl
     path = root / ".ogmem_data/local.lock"
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a") as stream:
-        fcntl.flock(stream, fcntl.LOCK_EX)
-        yield
+    with path.open("a+b") as stream:
+        if os.name == "nt":
+            import msvcrt
+
+            # Lock the same first byte even if the file is empty or already exists.
+            stream.seek(0)
+            msvcrt.locking(stream.fileno(), msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                stream.seek(0)
+                msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(stream, fcntl.LOCK_EX)
+            yield
 
 
 def process_identity(pid: int, root: Path) -> str | None:
     """Only recognize this project's server process; also detect PID reuse."""
+    if sys.platform == "win32":
+        # The caller's POSIX liveness probe (kill(pid, 0)) is unsafe on Windows.
+        raise RuntimeError("Cannot verify local service PIDs on native Windows. Use Linux or WSL.")
     proc = Path("/proc") / str(pid)
     try:
         stat = (proc / "stat").read_text().rsplit(")", 1)[1].split()

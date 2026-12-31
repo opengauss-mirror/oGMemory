@@ -18,6 +18,7 @@ import os
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 
 from cli.lib.colors import CYAN, GREEN, NC, YELLOW, fail, info, ok, warn
 from cli.lib.prompt import confirm, input_masked, input_validated, select
@@ -141,11 +142,13 @@ def _step3_embedding(args, llm_config: dict) -> dict:
 def _vector_db_choices(args) -> list[str]:
     if getattr(args, "mode", None) == "docker":
         return ["opengauss", "milvus"]
-    return ["opengauss", "chroma", "milvus"]
+    return ["opengauss", "chroma", "milvus", "faiss"]
 
 
 def _step4_database(args) -> tuple[dict, dict]:
     """Configure vector and SQL storage connections."""
+    from providers.vector_index.factory import canonical_vector_name
+
     _print_header(5, "Database Configuration")
 
     docker_mode = getattr(args, "mode", None) == "docker"
@@ -157,20 +160,33 @@ def _step4_database(args) -> tuple[dict, dict]:
 
     # All supported providers use the same configuration path.
     vector_types = _vector_db_choices(args)
-    requested = getattr(args, "vector_db", None) or "opengauss"
-    if docker_mode and requested == "chroma":
+    # Existing YAML values bypass argparse's normalized provider choices.
+    requested = canonical_vector_name(str(getattr(args, "vector_db", None) or "opengauss"))
+    if not requested:
+        raise ValueError("vector_db.type must not be blank")
+    labels = {"opengauss": "openGauss", "chroma": "Chroma", "milvus": "Milvus", "faiss": "FAISS"}
+    if docker_mode and requested not in vector_types:
         raise ValueError(
-            "Docker supports openGauss or external Milvus; Chroma requires local/headless mode"
+            f"Docker supports openGauss or external Milvus. {labels.get(requested, requested)} requires local/headless mode"
         )
     vdb_type = requested
     if interactive:
-        labels = {"opengauss": "openGauss", "chroma": "Chroma", "milvus": "Milvus"}
         vdb_type = vector_types[
             select("Vector database:", [labels[name] for name in vector_types],
                    default=vector_types.index(requested) if requested in vector_types else 0)
         ]
 
     vdb = {"type": vdb_type}
+    if vdb_type == "faiss":
+        from cli.lib.local_config import load_env
+        from cli.lib.process import find_project_root
+
+        vdb["faiss_persist_dir"] = (
+            getattr(args, "faiss_persist_dir", None)
+            or os.environ.get("FAISS_PERSIST_DIR")
+            or load_env(find_project_root()).get("FAISS_PERSIST_DIR")
+            or ".ogmem_data/faiss"
+        )
     if vdb_type == "milvus":
         default_uri = getattr(args, "milvus_uri", None) or os.environ.get("MILVUS_URI") or (
             "http://host.docker.internal:19530" if docker_mode
@@ -320,6 +336,15 @@ def _step_install_deps(args, embedding: dict, vdb: dict) -> bool:
     extras = []
     if embedding.get("provider") == "st":
         extras.append("sentence-transformers")
+    if vdb.get("type") == "faiss":
+        from cli.lib.faiss_install import check_faiss, install_faiss
+
+        use_uv = bool(shutil.which("uv"))
+        if not use_uv and not getattr(args, "non_interactive", False):
+            if not confirm("Install project and FAISS dependencies with pip?", default=True):
+                print(info("Checking the existing FAISS installation"))
+                return check_faiss()
+        return install_faiss(extras, use_uv=use_uv)
     if vdb.get("type") in {"chroma", "milvus"}:
         extras.append(vdb["type"])
 
@@ -454,6 +479,8 @@ vector_db:
 """
     if vdb["type"] == "chroma":
         cfg += "  chroma_persist_dir: .ogmem_data/chroma\n"
+    elif vdb["type"] == "faiss":
+        cfg += f"  faiss_persist_dir: {quote(vdb['faiss_persist_dir'])}\n"
     elif vdb.get("connection_string"):
         cfg += f"  connection_string: {quote(vdb['connection_string'])}\n"
         if vdb.get("dialect"):
@@ -521,7 +548,7 @@ def run(args) -> int:
     config_path = resolve_local_config_path(root)
     try:
         if deployment in {"local", "headless"}:
-            from cli.lib.local_runtime import require_stopped
+            from cli.lib.local_runtime import local_service_limitation, require_stopped
             require_stopped(root)
         existing = read_config(config_path) if deployment in {"local", "headless"} else {}
         existing_defaults(args, existing)
@@ -534,6 +561,10 @@ def run(args) -> int:
         if action == 2:
             return 0
         if action == 0:
+            limitation = local_service_limitation(existing.get("vector_db", {}).get("type"))
+            if limitation:
+                print(warn(limitation))
+                return 0
             if confirm("Start services now?", default=True):
                 from cli.commands.start import start_headless
                 return start_headless(type('Args', (), {
@@ -615,12 +646,22 @@ def run(args) -> int:
             # Validate privately before replacing the saved configuration.
             previous_env = dict(os.environ)
             try:
-                with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml", encoding="utf-8") as staged:
-                    yaml.safe_dump(value, staged)
-                    staged.flush()
-                    candidate = load_local_config(root, staged.name)
+                # Windows must close the staged YAML before the loader reopens it.
+                with tempfile.TemporaryDirectory() as directory:
+                    staged = os.path.join(directory, "ogmem.yaml")
+                    with open(staged, "w", encoding="utf-8") as stream:
+                        yaml.safe_dump(value, stream)
+                    candidate = load_local_config(root, staged)
                 if not 1 <= candidate.http_port <= 65535:
                     raise ValueError("HTTP port must be between 1 and 65535")
+                if candidate.vector_db_type == "faiss":
+                    if candidate.agfs_retrieval_enabled:
+                        raise ValueError(
+                            "FAISS cannot run with retrieval.mode=vector_free. "
+                            "Set retrieval.mode to default before selecting FAISS."
+                        )
+                    if not candidate.faiss_persist_directory.strip():
+                        raise ValueError("FAISS requires a non-empty index directory")
                 if candidate.storage_backend == "sql":
                     schema_dsn = resolve_schema_init_dsn(
                         candidate.sql_connection_string,
@@ -636,6 +677,9 @@ def run(args) -> int:
             finally:
                 os.environ.clear()
                 os.environ.update(previous_env)
+            limitation = local_service_limitation(candidate.vector_db_type)
+            if limitation:
+                print(warn(limitation))
             if not _step_install_deps(args, embedding_config, vdb_config):
                 return 1
             with runtime_lock(root):
@@ -643,11 +687,19 @@ def run(args) -> int:
                 # Recheck after the prompts, before writing or replacing the config.
                 if read_config(config_path) != existing:
                     raise ValueError("Configuration changed during setup; rerun the wizard")
+                if candidate.vector_db_type == "faiss":
+                    from providers.vector_index.faiss_index import FaissVectorIndex
+
+                    # The local service resolves relative index paths from its project root.
+                    directory = root / Path(candidate.faiss_persist_directory).expanduser()
+                    FaissVectorIndex.validate_storage(directory, candidate.opengauss_dimension)
                 saved = save_config(config_path, value)
         except (ValueError, RuntimeError, OSError) as exc:
             print(fail(str(exc)))
             return 1
         print(ok(f"Configuration {'written' if saved else 'unchanged'}: {config_path}"))
+        if limitation:
+            return 0
         if confirm("Start services now?", default=True):
             from cli.commands.start import start_headless
             return start_headless(type('Args', (), {
