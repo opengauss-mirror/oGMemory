@@ -2818,7 +2818,11 @@ class AGFSContextFS:
         reuse_static = False
         stored_meta = existing_meta
         is_session_state = _SESSION_STATE_PATTERN.fullmatch(node.uri)
-        if existing_meta is None and (is_session_state or (self.dreaming_enabled and expected_version != 0)):
+        if existing_meta is None and node.context_type == "MEMORY" and expected_version is None:
+            # An in-place rewrite must preserve the committed identity even without Dreaming.
+            raw = self._read_optional_raw(node_path + self.FILE_META)
+            stored_meta = json.loads(raw) if raw is not None else {}
+        elif existing_meta is None and (is_session_state or (self.dreaming_enabled and expected_version != 0)):
             try:
                 stored_meta = self._read_existing_meta(node_path)
             except json.JSONDecodeError:
@@ -2848,13 +2852,8 @@ class AGFSContextFS:
         # temporary path and publish it with one atomic file rename.
         meta = self._build_node_metadata(
             node, expected_version, existing_meta=stored_meta if isinstance(stored_meta, dict) else None,
+            create_event_id=create_event_id,
         )
-        # Keep the original publication identity across versioned merges.
-        key = MemoryCreatePublication.NODE_EVENT_ID
-        if create_event_id is not None:
-            meta[key] = create_event_id
-        elif existing_meta and key in existing_meta:
-            meta[key] = existing_meta[key]
         if layout is not None:
             meta["session_state_layout"] = layout
         meta_json = json.dumps(meta, ensure_ascii=False, indent=2)
@@ -2885,6 +2884,7 @@ class AGFSContextFS:
         created_at: object = None,
         version: object = None,
         existing_meta: dict | None = None,
+        create_event_id: str | None = None,
     ) -> dict:
         """Build the committed metadata document for a node write."""
 
@@ -2915,6 +2915,12 @@ class AGFSContextFS:
         elif existing_meta and existing_meta.get("status") == NodeStatus.ACTIVE.value:
             if existing_meta.get("_storage_created_at"):
                 meta["_storage_created_at"] = existing_meta["_storage_created_at"]
+
+        key = MemoryCreatePublication.NODE_EVENT_ID
+        if create_event_id is not None:
+            meta[key] = create_event_id
+        elif expected_version != 0 and existing_meta and key in existing_meta:
+            meta[key] = existing_meta[key]
 
         # Add any additional metadata (excluding internal _relations)
         extra_meta = {

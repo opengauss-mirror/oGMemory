@@ -113,6 +113,30 @@ def test_recover_create_by_original_event_id_after_versioned_merge():
     assert restored.get_event_status(node.uri, event.event_id) == "PENDING"
 
 
+@pytest.mark.parametrize("dreaming", [False, True])
+def test_in_place_memory_rewrite_keeps_original_create_recoverable(dreaming):
+    client, fs, _ = make_runtime()
+    fs.dreaming_enabled = dreaming
+    store = OutboxStore(client, fs, invalidate_lexical_scopes=Mock())
+    ctx = request_context()
+    api = MemoryWriteAPI(fs, NoModel(), store, directory_summary_enabled=False)
+    uri = api.write_memory(memory("receiver"), ctx)["target_uri"]
+    ((_, event),) = store.list_pending(ctx.account_id)
+    path = fs._uri_to_agfs_path(uri)
+    node = fs.read_node(uri, ctx)
+    assert "_memory_create_event_id" not in node.metadata
+    fs.write_node(node, ctx)
+    assert json.loads(client.read(path + ".meta.json"))["_memory_create_event_id"] == event.event_id
+    client.rm(path + f".outbox/{event.event_id}.json")
+    restarted = AGFSContextFS(client, dreaming_enabled=dreaming)
+    restored = OutboxStore(client, restarted, invalidate_lexical_scopes=Mock())
+    restored.list_pending(ctx.account_id)
+    assert restored.get_event_status(uri, event.event_id) == "PENDING"
+    worker = OutboxWorker(InMemoryVectorIndex(16), MockEmbedder(16), fs=restarted)
+    assert worker.run_once(restored, [ctx.account_id])["succeeded"] == 1
+    assert worker.run_once(restored, [ctx.account_id])["processed"] == 0
+
+
 def test_unpublished_create_is_invisible_to_pollers():
     client, fs, store = make_runtime()
     ctx = request_context()
