@@ -77,3 +77,27 @@ def test_sql_batch_only_loads_visible_owners(visible):
         assert results[TEAM, None].owner_space == "agent:shared"
     else:
         assert isinstance(results[TEAM, None], AccessDeniedError)
+
+
+def test_agfs_sql_catalog_search_respects_current_agent_grants():
+    from fs.agfs_adapter.space_bridge import AGFSSpaceBridge
+
+    fs = Mock(spec=AGFSSpaceBridge, dreaming_enabled=False)
+    fs.exists.return_value = True
+    reader = ContextReader(fs, storage_backend="agfs")
+    ctx = RequestContext("T", "Lin", "", "session", "trace", visible_owner_spaces=VISIBLE)
+
+    assert reader.is_visible(TEAM, ctx)
+    fs.exists.assert_called_once_with(TEAM, ctx)
+    fs.exists.reset_mock()
+    for uri in (
+        "ctx://T/agents/shared-other/memories/patterns/report",
+        "ctx://U/agents/shared/memories/patterns/report",
+        "ctx://T/users/Zhou/memories/preferences/report",
+    ):
+        assert not reader.is_visible(uri, ctx)
+    # Reuse the reader after scope narrowing or revocation.
+    for agent, visible in (("other", VISIBLE), ("", ("user:Lin",)), ("", ())):
+        narrowed = RequestContext("T", "Lin", agent, "session", "trace", visible_owner_spaces=visible)
+        assert not reader.is_visible(TEAM, narrowed)
+    fs.exists.assert_not_called()

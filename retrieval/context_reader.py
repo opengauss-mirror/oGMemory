@@ -378,11 +378,19 @@ class ContextReader:
                     return
             raise AccessDeniedError(uri, ctx.account_id, "owner_space mismatch")
 
-        # AGFS and unscoped SQL use the current owner. No selected Agent
-        # means only the personal scope is available for ordinary memories.
+        # Keep personal reads scoped to the current user outside SQL.
         if uri.startswith(f"{prefix}users/"):
             if not uri.startswith(f"{prefix}users/{ctx.user_id}/"):
                 raise AccessDeniedError(uri, ctx.account_id, "owner_space mismatch")
         elif uri.startswith(f"{prefix}agents/"):
-            if not ctx.agent_id or not uri.startswith(f"{prefix}agents/{ctx.agent_id}/"):
-                raise AccessDeniedError(uri, ctx.account_id, "owner_space mismatch")
+            if ctx.agent_id and uri.startswith(f"{prefix}agents/{ctx.agent_id}/"):
+                return
+            if self._storage_backend == "agfs" and not ctx.agent_id and ctx.visible_owner_spaces:
+                # Only the SQL catalog bridge can authorize a multi-Agent read.
+                from fs.agfs_adapter.space_bridge import AGFSSpaceBridge
+
+                if isinstance(self._fs, AGFSSpaceBridge):
+                    owner, sep, _ = uri.removeprefix(f"{prefix}agents/").partition("/")
+                    if sep and owner and f"agent:{owner}" in ctx.visible_owner_spaces:
+                        return
+            raise AccessDeniedError(uri, ctx.account_id, "owner_space mismatch")
