@@ -36,6 +36,7 @@ ogmem onboard --mode plugin --agent my-agent --non-interactive \
 | `claude-code` / `claude` / `claude_hooks` | `claude.settings.patch.json` | 合并 `env` 字段到项目或用户的 Claude settings；见 [Claude Code](claude-code.md) |
 | `codex` | `codex-plugin.json` | `~/.ogmemory/codex-plugin.json` 或 `OG_MEMORY_CODEX_CONFIG`；见 [Codex](codex.md) |
 | `zcode` | `zcode-plugin.json` | `~/.ogmemory/zcode-plugin.json` 或 `OG_MEMORY_ZCODE_CONFIG`，搭配原生 Hook 插件；见 [ZCode](zcode.md) |
+| `antigravity` | `antigravity-plugin.json` | `~/.ogmemory/antigravity-plugin.json` 或 `OG_MEMORY_ANTIGRAVITY_CONFIG` · [Antigravity](antigravity.md) |
 | `opencode` | `opencode.config.patch.json`、`ogmemory-config.json` | 追加插件声明，并配置 `~/.config/opencode/ogmemory-config.json`；见 [OpenCode](opencode.md) |
 | `deepseek-harness` / `dsh` | `ogmemory.env.sh`、`ogmemory.env.ps1` | 在启动对应 DSH profile 的进程环境加载；见 [DSH](deepseek-harness.md) |
 | `hermes` | `hermes.config.patch.yaml`、`ogmemory.env.sh`、`ogmemory.env.ps1` | 合并 `memory.provider` 配置并加载环境变量；见 [Hermes](hermes.md) |
@@ -54,7 +55,7 @@ ogmem onboard --mode plugin --agent my-agent --non-interactive \
 - `--ogmem-api-key` / `--ogmem-api-key-env`：服务鉴权二选一（`--api-key` 是后端模型密钥，不用于插件接入）。
 - `--account-id`、`--user-id`、`--agent-id`：使用服务端授权的身份（未指定时默认 `acct-demo`、`u-alice`、适配器名，仅用于本地开发）。
 - `--output-dir`：默认 `./ogmem-client-config/<adapter>/`。重复导出相同内容可直接复用；已有不同内容时拒绝覆盖以防误删。
-- **HTTPS 强制检查**：`opencode`、`deepseek-harness`、`zcode` 和 `agent-plugins` 要求非 loopback 远端地址必须使用 HTTPS，生成器会在导出时直接校验。
+- **HTTPS 强制检查**：`opencode`、`deepseek-harness`、`antigravity`、`zcode` 和 `agent-plugins` 要求非 loopback 远端地址必须使用 HTTPS，生成器会在导出时直接校验。
 - 导出文件在 POSIX 下以 `0600` 权限创建（目录 `0700`），默认导出目录已加入 `.gitignore`。HTTP MCP 须开启角色控制并提供租户密钥，未提供时会写入 `<OGMEM_TENANT_API_KEY>` 占位符。
 
 ## 4. 应用与验证
@@ -64,4 +65,4 @@ ogmem onboard --mode plugin --agent my-agent --non-interactive \
 1. 在 Agent 机器安装/加载对应插件，按导出 `README.md` 合并配置并保留现有模型、网关和其他插件设置。
 2. OpenClaw 的 `contextEngine` 槽位与 Hermes 的 `memory.provider` 均为独占归属，应用前请核对现有值。
 3. 按现有方式重载 Agent（Plugin 模式无专用 `ogmem start/stop`，不会修改 `config/ogmem.yaml`）。
-4. 原生插件须检查 `/api/v1/health` 与一次完整跨会话召回/写回；MCP 须验证初始化、鉴权、工具列表与一次实际查询。
+4. 原生插件须检查 `/api/v1/health` 和召回。支持写回的插件还须验证跨会话写入与召回。MCP 须验证初始化、鉴权、工具列表与一次实际查询。

@@ -57,6 +57,8 @@ def test_export_needs_no_backend_and_preserves_active_files(tmp_path, monkeypatc
                     "--mcp-url", "https://mcp.example:9443/team/mcp",
                     "--ogmem-api-key", "tenant-secret", "--account-id", "acct-test",
                     "--user-id", "user-test", "--agent-id", "agent-test")
+    if agent == "antigravity":
+        args.mcp_url = None
     assert onboard.run(args) == 0
     assert "tenant-secret" not in capsys.readouterr().out
     for path in ("config/ogmem.yaml", ".claude/settings.json", "openclaw.plugin.json"):
@@ -86,7 +88,7 @@ def test_openclaw_custom_port_and_manifest_compatibility(tmp_path):
             assert value in schema["properties"][key]["enum"]
 
 
-@pytest.mark.parametrize("agent", ["mcp", "cursor", "a-new-agent"])
+@pytest.mark.parametrize("agent", ["mcp", "cursor", "a-new-agent", "antigravity"])
 def test_mcp_preserves_separate_endpoint_and_auth(tmp_path, agent):
     args = args_for(tmp_path, agent, "--ogmem-url", "https://api.example:18090",
                     "--mcp-url", "https://memory.example:18091/proxy/mcp/",
@@ -174,7 +176,7 @@ def test_invalid_api_url_is_rejected_without_writing(tmp_path, url, capsys):
     assert not (tmp_path / "export").exists()
 
 
-@pytest.mark.parametrize("agent", ["opencode", "deepseek-harness"])
+@pytest.mark.parametrize("agent", ["opencode", "deepseek-harness", "antigravity"])
 def test_existing_adapter_url_restrictions_are_respected(tmp_path, agent):
     assert onboard.run(args_for(tmp_path, agent, "--ogmem-url", "http://memory.example")) == 1
     assert not (tmp_path / "export").exists()
@@ -350,3 +352,70 @@ print(json.dumps(module._load_settings()))
 def test_noninteractive_default_mode_never_prompts(monkeypatch):
     monkeypatch.setattr(onboard, "select", forbid)
     assert onboard._step5_target(SimpleNamespace(mode=None, non_interactive=True)) == "local"
+
+
+@pytest.mark.parametrize("url", ["http://[::1]:8090", "https://memory.example/team"])
+def test_antigravity_private_export(tmp_path, url, capsys):
+    args = args_for(tmp_path, "antigravity", "--ogmem-url", url, "--ogmem-api-key", "example-key")
+    assert onboard.run(args) == 0
+    export = tmp_path / "export"
+    assert json.loads((export / "antigravity-plugin.json").read_text(encoding="utf-8")) == {
+        "url": url, "api_key": "example-key", "account_id": "acct-demo",
+        "user_id": "u-alice", "agent_id": "antigravity",
+    }
+    instructions = (export / "README.md").read_text(encoding="utf-8")
+    assert "example-key" not in instructions + capsys.readouterr().out
+    for part in ("Node.js 22+", "agy plugin install", "needs review", "--query"):
+        assert part in instructions
+
+
+@pytest.mark.parametrize("url", ["http://localhost:", "https://memory.example/a/../api/./v1"])
+def test_antigravity_rejects_ambiguous_endpoint(tmp_path, url):
+    assert onboard.run(args_for(tmp_path, "antigravity", "--ogmem-url", url)) == 1
+    assert not (tmp_path / "export").exists()
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="Node.js unavailable")
+@pytest.mark.parametrize("url,key", [("http://[::1]:8090", ""), ("https://memory.example/team", "test-key")])
+def test_antigravity_hook_reads_export(tmp_path, url, key):
+    flags = ["--ogmem-url", url, "--account-id", "ac", "--agent-id", "ag", "--user-id", "us"]
+    if key:
+        flags.extend(["--ogmem-api-key", key])
+    assert onboard.run(args_for(tmp_path, "antigravity", *flags)) == 0
+    assert "raw recall" in (tmp_path / "export/README.md").read_text()
+    hook = ROOT / "plugins/antigravity/scripts/ogmemory_antigravity_hook.mjs"
+    config = tmp_path / "export/antigravity-plugin.json"
+    code = f'import {{loadConfig}} from "{hook.as_uri()}"; console.log(JSON.stringify(loadConfig()))'
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("OG_", "OGMEM_"))}
+    env["OG_MEMORY_ANTIGRAVITY_CONFIG"] = str(config)
+    result = subprocess.run(["node", "--input-type=module", "-e", code],
+                            env=env, text=True, capture_output=True, check=True, timeout=10)
+    loaded = json.loads(result.stdout)
+    assert loaded["api_key"] == key
+    assert loaded["url"] == url
+    assert loaded["account_id"] == "ac"
+    assert loaded["agent_id"] == "ag"
+    assert loaded["user_id"] == "us"
+
+
+@pytest.mark.parametrize("flag", ["--account-id", "--user-id", "--agent-id", "--ogmem-api-key"])
+def test_antigravity_rejects_unusable_header(tmp_path, capsys, flag):
+    assert onboard.run(args_for(tmp_path, "antigravity", flag, "示例")) == 1
+    assert "ASCII" in capsys.readouterr().out
+    assert not (tmp_path / "export").exists()
+
+
+def test_antigravity_explicit_mcp_keeps_legacy_defaults(tmp_path):
+    url = "https://memory.example/mcp"
+    assert onboard.run(args_for(tmp_path, "antigravity", "--mcp-url", url)) == 0
+    export = tmp_path / "export"
+    server = json.loads((export / "mcp.config.json").read_text())["mcpServers"]["ogmemory"]
+    assert server["url"] == url and server["headers"]["X-Agent-ID"] == "mcp"
+    assert not (export / "antigravity-plugin.json").exists()
+
+
+@pytest.mark.parametrize("agent", ["codex", "antigravity", "zcode"])
+def test_native_connection_fields(agent):
+    expected = dict(url="http://localhost:8000", api_key="sample", account_id="a", user_id="u", agent_id="g")
+    files = plugin_config.build_artifacts(agent, plugin_config.Connection(**expected))
+    assert json.loads(files[f"{agent}-plugin.json"]) == expected

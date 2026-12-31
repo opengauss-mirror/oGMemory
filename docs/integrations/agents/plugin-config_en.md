@@ -36,6 +36,7 @@ Omit `--non-interactive` to launch the interactive wizard. Explicit flags take p
 | `claude-code` / `claude` / `claude_hooks` | `claude.settings.patch.json` | Merge `env` block into project or user Claude settings; see [Claude Code](claude-code_en.md) |
 | `codex` | `codex-plugin.json` | `~/.ogmemory/codex-plugin.json` or `OG_MEMORY_CODEX_CONFIG`; see [Codex](codex_en.md) |
 | `zcode` | `zcode-plugin.json` | `~/.ogmemory/zcode-plugin.json` or `OG_MEMORY_ZCODE_CONFIG`; see [ZCode](zcode_en.md) |
+| `antigravity` | `antigravity-plugin.json` | `~/.ogmemory/antigravity-plugin.json` or `OG_MEMORY_ANTIGRAVITY_CONFIG` · [Antigravity](antigravity_en.md) |
 | `opencode` | `opencode.config.patch.json`, `ogmemory-config.json` | Append plugin declaration and copy config to `~/.config/opencode/ogmemory-config.json`; see [OpenCode](opencode.md) |
 | `deepseek-harness` / `dsh` | `ogmemory.env.sh`, `ogmemory.env.ps1` | Source in the shell launching the target DSH profile; see [DSH](deepseek-harness.md) |
 | `hermes` | `hermes.config.patch.yaml`, `ogmemory.env.sh`, `ogmemory.env.ps1` | Merge `memory.provider` and source env script; see [Hermes](hermes.md) |
@@ -54,7 +55,7 @@ Every export includes a `README.md` detailing plugin acquisition, merging, and v
 - `--ogmem-api-key` / `--ogmem-api-key-env`: Service authentication key (separate from backend LLM `--api-key`).
 - `--account-id`, `--user-id`, `--agent-id`: Server-authorized identity (defaults to `acct-demo`, `u-alice`, and adapter name for local dev).
 - `--output-dir`: Defaults to `./ogmem-client-config/<adapter>/`. Re-running with identical content succeeds idempotently; differing existing files fail closed without overwriting.
-- **HTTPS enforcement**: `opencode`, `deepseek-harness`, `zcode`, and `agent-plugins` reject non-loopback `http://` endpoints during export.
+- **HTTPS enforcement**: `opencode`, `deepseek-harness`, `antigravity`, `zcode`, and `agent-plugins` reject non-loopback `http://` endpoints during export.
 - Files are written with `0600` permissions on POSIX (`0700` directory) and the default output directory is gitignored. Missing MCP keys emit `<OGMEM_TENANT_API_KEY>` placeholders that must be replaced before use.
 
 ## 4. Apply & Verify
@@ -62,4 +63,4 @@ Every export includes a `README.md` detailing plugin acquisition, merging, and v
 1. Install/load the plugin on the Agent host and merge the generated config while preserving unrelated model, gateway, and plugin settings.
 2. OpenClaw's `contextEngine` slot and Hermes's `memory.provider` are exclusive—check existing owners before replacing them.
 3. Reload the Agent via its normal process manager (plugin export does not modify `config/ogmem.yaml` or start/stop Agents).
-4. Verify `/api/v1/health` and a full cross-session save/recall turn for native adapters, or MCP initialization, auth, tool discovery, and a live query for MCP exports.
+4. Verify `/api/v1/health` and recall for native adapters. For adapters with writeback, also verify a full cross-session save/recall turn. Verify MCP initialization, auth, tool discovery, and a live query for MCP exports.

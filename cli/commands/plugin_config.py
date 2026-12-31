@@ -28,7 +28,7 @@ from urllib.parse import urlsplit
 from cli.lib.colors import fail, info, ok
 from cli.lib.prompt import input_masked, input_validated, select
 
-NATIVE_AGENTS = ("openclaw", "claude-code", "codex", "zcode", "opencode", "deepseek-harness", "hermes", "deepagents")
+NATIVE_AGENTS = ("openclaw", "claude-code", "codex", "zcode", "antigravity", "opencode", "deepseek-harness", "hermes", "deepagents")
 ALIASES = {"claude": "claude-code", "claude_hooks": "claude-code", "dsh": "deepseek-harness", "deepagent": "deepagents"}
 
 
@@ -87,6 +87,13 @@ def _environment_files(values: dict[str, str]) -> dict[str, str]:
         for name, value in values.items()
     )
     return {"ogmemory.env.sh": shell, "ogmemory.env.ps1": powershell}
+
+
+def _connection_json(c: Connection) -> str:
+    return _json({
+        "url": c.url, "api_key": c.api_key, "account_id": c.account_id,
+        "user_id": c.user_id, "agent_id": c.agent_id,
+    })
 
 
 def build_artifacts(adapter: str, connection: Connection) -> dict[str, str]:
@@ -155,10 +162,7 @@ def build_artifacts(adapter: str, connection: Connection) -> dict[str, str]:
             "3. Review/trust its hooks and open a new session. Hook scripts require Python 3.\n"
         )
     elif adapter == "codex":
-        files = {"codex-plugin.json": _json({
-            "url": c.url, "api_key": c.api_key, "account_id": c.account_id,
-            "user_id": c.user_id, "agent_id": c.agent_id,
-        })}
+        files = {"codex-plugin.json": _connection_json(c)}
         steps = (
             "1. Copy codex-plugin.json to ~/.ogmemory/codex-plugin.json, "
             "or set OG_MEMORY_CODEX_CONFIG to its path on the Agent machine.\n"
@@ -171,12 +175,29 @@ def build_artifacts(adapter: str, connection: Connection) -> dict[str, str]:
             "remove ogmemory' before running the two commands above.\n"
             "3. Refresh Codex and trust its hooks in /hooks. Hook scripts require Python 3.\n"
         )
+    elif adapter == "antigravity":
+        _require_https_outside_loopback(c.url, "Antigravity plugin")
+        endpoint = urlsplit(c.url)
+        if endpoint.netloc.endswith(":") or any(
+            part.lower().replace("%2e", ".") in {".", ".."} for part in endpoint.path.split("/")
+        ):
+            raise ValueError("Antigravity URL must omit empty ports and relative path segments")
+        if c.api_key != c.api_key.strip() or not (c.account_id + c.user_id + c.agent_id + c.api_key).isascii():
+            raise ValueError("Antigravity HTTP identity and API key must use ASCII without surrounding whitespace")
+        files = {"antigravity-plugin.json": _connection_json(c)}
+        steps = (
+            "1. Install Node.js 22+ and make node available to Antigravity.\n"
+            "2. Copy antigravity-plugin.json to ~/.ogmemory/antigravity-plugin.json or set "
+            "OG_MEMORY_ANTIGRAVITY_CONFIG to its private absolute path.\n"
+            "3. From the repository root run agy plugin install ./plugins/antigravity. "
+            "Review the hooks if marked needs review, then enable the plugin.\n"
+            "4. Test with node ./plugins/antigravity/scripts/ogmemory_antigravity_hook.mjs "
+            '--query "project conventions" and open a fresh conversation.\n'
+            "The terminal displays raw recall text. Avoid logging sensitive output.\n"
+        )
     elif adapter == "zcode":
         _require_https_outside_loopback(c.url, "ZCode plugin")
-        files = {"zcode-plugin.json": _json({
-            "url": c.url, "api_key": c.api_key, "account_id": c.account_id,
-            "user_id": c.user_id, "agent_id": c.agent_id,
-        })}
+        files = {"zcode-plugin.json": _connection_json(c)}
         steps = (
             "1. Copy zcode-plugin.json to ~/.ogmemory/zcode-plugin.json or set "
             "OG_MEMORY_ZCODE_CONFIG to its private path.\n"
@@ -308,6 +329,8 @@ def build_artifacts(adapter: str, connection: Connection) -> dict[str, str]:
             "Check MCP connection/authentication and tool listing from the Agent. "
             "A REST health check alone does not verify MCP.\n"
             if adapter in {"mcp", "agent-plugins"} else
+            "Check recall against existing memories. This release does not write conversations back.\n"
+            if adapter == "antigravity" else
             "Check /api/v1/health on the configured oGMemory API from the Agent machine, "
             "then complete a test conversation and verify its recall/writeback in a new session. "
             "A reachable server alone does not prove the plugin is installed or active.\n"
@@ -341,6 +364,8 @@ def run(args) -> int:
     requested = requested.strip().lower()
     agent = ALIASES.get(requested, requested)
     adapter = agent if agent in (*NATIVE_AGENTS, "agent-plugins") else "mcp"
+    if agent == "antigravity" and getattr(args, "mcp_url", None) is not None:
+        adapter = "mcp"
     uses_mcp = adapter in {"mcp", "agent-plugins"}
 
     try:

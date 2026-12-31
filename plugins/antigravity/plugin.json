@@ -1,0 +1,13 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "ogmemory",
+  "displayName": "oGMemory",
+  "description": "Automatic cross-session memory recall and session start trace for Antigravity via oGMemory.",
+  "version": "0.1.0",
+  "author": {
+    "name": "openGauss oGMemory",
+    "url": "https://gitcode.com/opengauss/oGMemory"
+  },
+  "repository": "https://gitcode.com/opengauss/oGMemory",
+  "logo": "./assets/logo.svg"
+}
