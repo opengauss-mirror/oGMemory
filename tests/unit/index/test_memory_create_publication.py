@@ -310,3 +310,28 @@ def test_lexical_queue_listing_failure_cannot_certify_readiness(status):
     assert store.projection_is_quiescent(account_id=ctx.account_id) is True
     with patch.object(client, "ls", unavailable), pytest.raises(AGFSClientError):
         store.projection_is_quiescent(account_id=ctx.account_id)
+
+
+@pytest.mark.parametrize("failure", [403, 500, "json", "utf8"])
+def test_in_place_rewrite_cannot_discard_unreadable_creation_metadata(failure):
+    client, fs, store = make_runtime()
+    ctx = request_context()
+    api = MemoryWriteAPI(fs, NoModel(), store, directory_summary_enabled=False)
+    uri = api.write_memory(memory("receiver"), ctx)["target_uri"]
+    node = fs.read_node(uri, ctx)
+    path = fs._uri_to_agfs_path(uri) + ".meta.json"
+    read = client.read
+    original = read(path)
+
+    def unreadable(target):
+        if target != path:
+            return read(target)
+        if isinstance(failure, int):
+            client._reject(failure, "resource not found")
+        return b"{" if failure == "json" else b"\xff"
+
+    error = {"json": json.JSONDecodeError, "utf8": UnicodeDecodeError}.get(failure, AGFSClientError)
+    with patch.object(client, "read", unreadable), pytest.raises(error):
+        fs.write_node(replace(node, content="Uncommitted."), ctx)
+    assert read(path) == original
+    assert fs.read_node(uri, ctx).content == node.content

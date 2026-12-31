@@ -166,7 +166,7 @@ class MemoryCreatePublication:
     NODE_EVENT_ID = "_memory_create_event_id"
 
     def staged_event(self, node: ContextNode) -> OutboxEvent:
-        from commit.code_resource_events import build_write_records
+        from index.index_record_builder import build_write_records
 
         return replace(self.event, payload={
             **self.event.payload, "records": build_write_records(node), self.STAGED: True,
@@ -923,11 +923,14 @@ class AGFSContextFS:
         """
         self._client.write(path, content.encode('utf-8'))
 
-    def _read_file(self, path: str) -> str:
+    def _read_file(
+        self, path: str, *, is_missing: Callable[[Exception], bool] = _is_not_found_error,
+    ) -> str:
         """Read content from a file.
 
         Args:
             path: File path to read
+            is_missing: Classify missing paths before translating client errors.
 
         Returns:
             File content as string
@@ -939,7 +942,7 @@ class AGFSContextFS:
             content = self._client.read(path)
             return content.decode('utf-8')
         except AGFSClientError as e:
-            if _is_not_found_error(e):
+            if is_missing(e):
                 raise NodeNotFoundError(path)
             raise
 
@@ -1958,7 +1961,7 @@ class AGFSContextFS:
 
     @classmethod
     def _canonical_node_index_records(cls, node: ContextNode) -> str:
-        from commit.code_resource_events import build_write_records
+        from index.index_record_builder import build_write_records
 
         return cls._canonical_index_records(build_write_records(node))
 
@@ -2667,10 +2670,12 @@ class AGFSContextFS:
         return renewed_at if renewed_at.tzinfo is not None else None
 
     def _read_existing_meta(self, node_path: str) -> dict:
+        """Only confirmed absence allows a write to proceed without prior metadata."""
         try:
-            return json.loads(self._read_file(node_path + self.FILE_META))
-        except NodeNotFoundError:
+            raw = self._read_file(node_path + self.FILE_META, is_missing=is_agfs_path_missing)
+        except (NodeNotFoundError, FileNotFoundError):
             return {}
+        return json.loads(raw.removeprefix("\ufeff"))
 
     def _read_node_version(self, node_path: str) -> int:
         return self._read_existing_meta(node_path).get("version", 0)
@@ -2818,14 +2823,16 @@ class AGFSContextFS:
         reuse_static = False
         stored_meta = existing_meta
         is_session_state = _SESSION_STATE_PATTERN.fullmatch(node.uri)
-        if existing_meta is None and node.context_type == "MEMORY" and expected_version is None:
-            # An in-place rewrite must preserve the committed identity even without Dreaming.
-            raw = self._read_optional_raw(node_path + self.FILE_META)
-            stored_meta = json.loads(raw) if raw is not None else {}
-        elif existing_meta is None and (is_session_state or (self.dreaming_enabled and expected_version != 0)):
+        memory_rewrite = node.context_type == "MEMORY" and expected_version is None
+        if existing_meta is None and (
+            memory_rewrite or is_session_state or (self.dreaming_enabled and expected_version != 0)
+        ):
             try:
                 stored_meta = self._read_existing_meta(node_path)
             except json.JSONDecodeError:
+                if memory_rewrite:
+                    # A rewrite cannot discard the original creation event ID.
+                    raise
                 stored_meta = {}
         if is_session_state:
             reuse_static = (layout is not None and mutation_lease is not None

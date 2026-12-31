@@ -241,6 +241,21 @@ def build_index_records(node: ContextNode) -> list[IndexRecord]:
     return records
 
 
+def build_write_records(node: ContextNode) -> list[dict]:
+    """Project the node into the worker-visible records of an UPSERT."""
+    return [
+        {
+            "id": record.id,
+            "uri": record.uri,
+            "level": record.level,
+            "text": record.text,
+            "filters": record.filters,
+            "metadata": record.metadata,
+        }
+        for record in build_index_records(node)
+    ]
+
+
 def build_agfs_lexical_records(node: ContextNode) -> list[IndexRecord]:
     """Project a leaf overview alongside its abstract for AGFS lexical recall."""
     records = build_index_records(node)
