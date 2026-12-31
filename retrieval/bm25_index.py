@@ -16,6 +16,7 @@ Uses rank_bm25 library with English tokenization (NLTK).
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import math
@@ -574,6 +575,26 @@ class Bm25Index:
         """Number of BM25 builds, useful for lifecycle diagnostics/tests."""
         with self._lock:
             return self._rebuild_count
+
+    def snapshot(self) -> dict:
+        """Materialize and detach the state used by lexical search under the index lock."""
+        with self._lock:
+            self._ensure_built()
+            return copy.deepcopy(self._snapshot_locked())
+
+    def _snapshot_locked(self) -> dict:
+        """Borrow the materialized search state only while holding the index lock."""
+        model = self._bm25
+        return {
+            "rebuild_count": self._rebuild_count, "dirty": self._dirty,
+            "ids": self._ids, "metas": self._metas, "texts": self._texts,
+            "fields": self._fields, "tokenized": self._tokenized,
+            "scoring": None if model is None else {
+                "corpus_size": model.corpus_size, "avgdl": model.avgdl,
+                "doc_len": model.doc_len, "idf": model.idf, "doc_freqs": model.doc_freqs,
+                "k1": model.k1, "b": model.b, "epsilon": model.epsilon,
+            },
+        }
 
 
 def _matches_filters(metadata: dict, filters: dict) -> bool:
