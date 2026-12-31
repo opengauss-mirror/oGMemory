@@ -32,7 +32,7 @@ from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar, copy_context
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import PurePosixPath
 from threading import Event, Thread
@@ -151,6 +151,28 @@ class _ResourceMutationLease:
             raise AGFSWriteCompletionUnconfirmedError(
                 f"lost AGFS code-resource mutation lock for {self.uri}"
             )
+
+
+@dataclass(frozen=True)
+class MemoryCreatePublication:
+    """Publish the same staged event to the node and the lexical queue under one lease."""
+
+    event: OutboxEvent
+    lease: _ResourceMutationLease
+    track: Callable[[str, bytes], None]
+
+    def staged_event(self, node: ContextNode) -> OutboxEvent:
+        from commit.outbox_store import STAGED_MEMORY_CREATED_AT
+        from index.index_record_builder import creation_metadata
+
+        creation = creation_metadata(node)
+        records = [
+            {**record, "metadata": {**record["metadata"], **creation}}
+            for record in self.event.payload["records"]
+        ]
+        return replace(self.event, payload={
+            **self.event.payload, "records": records, STAGED_MEMORY_CREATED_AT: creation.get("node_created_at", ""),
+        })
 
 
 RESOURCE_LOCK_SUFFIX = ".resource-mutation-lock"
@@ -1965,16 +1987,19 @@ class AGFSContextFS:
             raise ValueError(
                 "AGFS atomic node/Outbox writes are limited to code RESOURCE nodes"
             )
+        return self._validate_node_write_event(node, event)
+
+    def _validate_node_write_event(self, node: ContextNode, event: OutboxEvent) -> str:
         if (
             event.event_type != EventType.UPSERT_CONTEXT.value
             or event.uri != node.uri
             or event.status != "PENDING"
         ):
-            raise ValueError("invalid code RESOURCE UPSERT event")
+            raise ValueError("invalid pending node UPSERT event")
         event_records = self._canonical_index_records(event.payload.get("records"))
         node_records = self._canonical_node_index_records(node)
         if event_records != node_records:
-            raise ValueError("UPSERT event records do not match the code RESOURCE node")
+            raise ValueError("UPSERT event records do not match the node")
         return event_records
 
     @staticmethod
@@ -2048,7 +2073,6 @@ class AGFSContextFS:
                     node,
                     ctx,
                     event,
-                    event_records,
                     expected_version,
                     lease,
                 )
@@ -2161,7 +2185,6 @@ class AGFSContextFS:
         node: ContextNode,
         ctx: RequestContext,
         event: OutboxEvent,
-        event_records: str,
         expected_version: int,
         lease: _ResourceMutationLease,
     ) -> None:
@@ -2183,17 +2206,18 @@ class AGFSContextFS:
             self._mkdir_p(staging_node_path)
             self._write_node_files(staging_node_path, node, expected_version)
             self._mkdir_p(staging_outbox_path)
-            self._client.write(staging_event_path, serialize_outbox_event(event))
+            raw = serialize_outbox_event(event)
+            self._client.write(staging_event_path, raw)
             lease.ensure_owned()
             try:
                 self._client.mv(staging_path, final_node_path.rstrip("/"))
             except Exception as exc:
                 try:
-                    outcome = self._inspect_new_code_resource_publish(
+                    outcome = self._inspect_new_node_publish(
                         node,
                         ctx,
                         event,
-                        event_records,
+                        raw,
                     )
                 except Exception as inspect_exc:
                     raise RuntimeError(
@@ -2210,16 +2234,14 @@ class AGFSContextFS:
         finally:
             self._remove_tree_if_present(staging_path)
 
-    def _inspect_new_code_resource_publish(
+    def _inspect_new_node_publish(
         self,
         node: ContextNode,
         ctx: RequestContext,
         event: OutboxEvent,
-        event_records: str,
+        expected_raw: bytes,
     ) -> str:
         """Classify an ambiguous final directory move without guessing."""
-
-        from commit.outbox_store import serialize_outbox_event
 
         final_node_path = self._uri_to_agfs_path(node.uri)
         meta_raw = self._read_optional_raw(final_node_path + self.FILE_META)
@@ -2230,13 +2252,13 @@ class AGFSContextFS:
             return "ABSENT"
         if meta_raw is None or event_raw is None:
             return "UNKNOWN"
-        if event_raw != serialize_outbox_event(event):
+        if event_raw != expected_raw:
             return "UNKNOWN"
         try:
             committed = self.read_node(node.uri, ctx)
         except Exception:
             return "UNKNOWN"
-        if self._canonical_node_index_records(committed) != event_records:
+        if self._canonical_node_index_records(committed) != self._canonical_index_records(event.payload["records"]):
             return "UNKNOWN"
         return "COMMITTED"
 
@@ -2333,28 +2355,33 @@ class AGFSContextFS:
         raise RuntimeError(f"invalid AGFS file payload: {path}")
 
     def create_memory_with_outbox(
-        self, node: ContextNode, ctx: RequestContext, event: OutboxEvent, *, lease, before_publish,
+        self, node: ContextNode, ctx: RequestContext, publication: MemoryCreatePublication,
     ) -> None:
         """Only a new memory can publish all node files and a pending event by directory move."""
+        event = publication.event
         if (node.context_type != "MEMORY" or node.metadata.get("_expected_version") != 0
-                or event.uri != node.uri or event.event_type != EventType.UPSERT_CONTEXT.value
-                or event.status != "PENDING" or str(uuid.UUID(event.event_id)) != event.event_id):
+                or str(uuid.UUID(event.event_id)) != event.event_id):
             raise ValueError("expected a new memory and its pending UPSERT")
-        self._write_node(node, ctx, create_event=event, lease=lease, before_publish=before_publish)
+        self._validate_node_write_event(node, event)
+        self._write_node(node, ctx, publication=publication)
 
     def write_node(self, node: ContextNode, ctx: RequestContext) -> None:
         self._write_node(node, ctx)
 
     def _write_node(
-        self, node: ContextNode, ctx: RequestContext, *, create_event=None, lease=None, before_publish=None,
+        self, node: ContextNode, ctx: RequestContext, *, publication: MemoryCreatePublication | None = None,
     ) -> None:
-        """Write a node to AGFS with atomic 4-step write order.
+        """Write AGFS node files in the order required by RepairJob.
 
-        Write order (strictly enforced, Repair Job depends on this):
         ① content.md (largest file, write first)
         ② .relations.json
         ③ .abstract.md, .overview.md (parallel safe)
-        ④ .meta.json (commit point: status=ACTIVE)
+        ④ .meta.json (status=ACTIVE)
+
+        A create with expected version 0 commits on the final directory move.
+        With a memory publication, that move publishes the node and its Outbox event
+        together. A versioned merge commits by replacing .meta.json before
+        the caller registers the event.
 
         Args:
             node: ContextNode to write
@@ -2394,16 +2421,16 @@ class AGFSContextFS:
             final_path = PurePosixPath(final_node_path.rstrip("/"))
             parent_path = str(final_path.parent) + "/"
             self._mkdir_p(parent_path)
-            if create_event is not None:
-                parent_path = lease.outbox_directory + "/"
+            if publication is not None:
+                parent_path = publication.lease.outbox_directory + "/"
             staging_path = f"{parent_path}.{final_path.name}.create-{uuid.uuid4().hex}/"
             node_path = staging_path
         else:
             node_path = final_node_path
 
         try:
-            if create_event is not None:
-                lease.ensure_owned()
+            if publication is not None:
+                publication.lease.ensure_owned()
                 self._client.mkdir(node_path.rstrip("/"))
             else:
                 self._mkdir_p(node_path)
@@ -2413,23 +2440,17 @@ class AGFSContextFS:
             else:
                 staged_meta = self._write_node_files(node_path, node, expected_version)
             if create_only:
-                if create_event is not None:
+                if publication is not None:
                     from commit.outbox_store import serialize_outbox_event
 
-                    if self.dreaming_enabled:
-                        from index.index_record_builder import creation_metadata
-
-                        # Both copies of the event and the move confirmation must
-                        # use the identity assigned while staging the node.
-                        node = replace(node, metadata=self._context_metadata(staged_meta))
-                        creation = creation_metadata(node)
-                        for record in create_event.payload["records"]:
-                            record["metadata"].update(creation)
+                    staged = replace(node, metadata=self._context_metadata(staged_meta))
+                    event = publication.staged_event(staged)
+                    raw = serialize_outbox_event(event)
                     directory = node_path + self.DIR_OUTBOX
                     self._client.mkdir(directory)
-                    self._client.write(f"{directory}/{create_event.event_id}.json", serialize_outbox_event(create_event))
-                    before_publish()
-                    lease.ensure_owned()
+                    self._client.write(f"{directory}/{event.event_id}.json", raw)
+                    publication.track(event.event_id, raw)
+                    publication.lease.ensure_owned()
                 try:
                     self._client.mv(
                         node_path.rstrip("/"), final_node_path.rstrip("/")
@@ -2443,11 +2464,11 @@ class AGFSContextFS:
                         raise _settled_agfs_rejection(
                             ConcurrentModificationError(node.uri, 0, existing.get("version", 1))
                         ) from exc
-                    if create_event is None:
+                    if publication is None:
                         raise
                     try:
-                        outcome = self._inspect_new_code_resource_publish(
-                            node, ctx, create_event, self._canonical_node_index_records(node),
+                        outcome = self._inspect_new_node_publish(
+                            node, ctx, event, raw,
                         )
                     except Exception as inspect_exc:
                         raise AGFSWriteCompletionUnconfirmedError("memory publication unconfirmed") from inspect_exc

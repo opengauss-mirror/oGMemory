@@ -39,6 +39,8 @@ from core.models import ContextNode, IndexRecord, OutboxEvent, RequestContext
 from core.operation_deadline import check_deadline, operation_deadline_expired, remaining_seconds
 from fs.agfs_adapter.client import is_agfs_path_missing, is_transient_agfs_error
 
+STAGED_MEMORY_CREATED_AT = "staged_memory_created_at"
+
 logger = get_logger(__name__)
 _AGENT_PROCESSING_LEASE = ContextVar("agent_processing_lease", default=None)
 _PROCESSING_LEASES = ContextVar("outbox_processing_leases", default=None)
@@ -192,18 +194,24 @@ class OutboxStore:
 
     def _unpublished_memory_create(self, uri: str, data: dict) -> bool:
         """Under the URI lease, reject a lexical entry left by an interrupted create."""
-        records = data["payload"].get("records", [])
-        if not records or records[0]["filters"].get("context_type") != "MEMORY":
-            return False
-        identity = records[0]["metadata"]
-        if identity.get("canonical_revision") != 1:
-            return False
+        payload = data["payload"]
+        staged = payload.get(STAGED_MEMORY_CREATED_AT)
+        if staged is None:
+            # Legacy entries identified creates only through the first index record.
+            records = payload.get("records", [])
+            if not records or records[0]["filters"].get("context_type") != "MEMORY":
+                return False
+            identity = records[0]["metadata"]
+            if identity.get("canonical_revision") != 1:
+                return False
         try:
             meta = json.loads(self._client.read(self._uri_to_agfs_path(uri) + ".meta.json"))
         except Exception as exc:
             if is_agfs_path_missing(exc):
                 return True
             raise
+        if staged is not None:
+            return staged != normalize_creation_time(meta.get("_storage_created_at") or meta.get("created_at"))
         created = identity.get("node_created_at")
         # Older events used the logical creation time even for dreaming nodes.
         return bool(created and created not in (
@@ -350,14 +358,15 @@ class OutboxStore:
 
     def publish_memory_create(self, node: ContextNode, ctx: RequestContext, event: OutboxEvent, create) -> None:
         """Fence lexical readiness before publishing the node and its live event together."""
+        from fs.agfs_adapter.agfs_context_fs import MemoryCreatePublication
+
+        def track(event_id: str, raw: bytes) -> None:
+            if self._invalidate_lexical_scopes is not None:
+                self._publish_event_file(self._lexical_queue(ctx.account_id), event_id, raw)
+
         self._check_agent_lease()
         with self.processing_lock(node.uri, timeout_seconds=5) as lease:
-            def track():
-                if self._invalidate_lexical_scopes is not None:
-                    self._publish_event_file(self._lexical_queue(ctx.account_id), event.event_id,
-                                             serialize_outbox_event(event))
-
-            create(node, ctx, event, lease=lease, before_publish=track)
+            create(node, ctx, MemoryCreatePublication(event, lease, track))
 
     def register_write(
         self,

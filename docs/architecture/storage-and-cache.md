@@ -2,7 +2,7 @@
 
 [架构设计总览](README_zh.md) · [文档中心](../README_zh.md)
 
-本文描述 oGMemory 的 `ContextFS` 双存储抽象、AGFS 目录规范 v1（含 4 步原子写序与 `RepairJob` 恢复契约）、统一 `cache_runtime` 与 AGFS CacheFS 缓存设计，以及离线记忆迁移与目标备份恢复架构。
+本文描述 oGMemory 的 `ContextFS` 双存储抽象、AGFS 目录规范 v1（含节点写序、提交点与 `RepairJob` 恢复契约）、统一 `cache_runtime` 与 AGFS CacheFS 缓存设计，以及离线记忆迁移与目标备份恢复架构。
 
 ---
 
@@ -38,7 +38,7 @@ OpenAI 文本嵌入和 JSON 响应的本地缓存按租户分区。混合租户�
 
 ## 2. AGFS 目录规范 v1 与原子写序契约
 
-每个 `ContextNode` 在 AGFS 中对应一个目录，包含 L2 正文、L0/L1 摘要、关系边、提交点元数据与 Outbox 事件目录：
+每个 `ContextNode` 在 AGFS 中对应一个目录，包含 L2 正文、L0/L1 摘要、关系边、节点元数据与 Outbox 事件目录：
 
 ```text
 /accounts/{account}/users/{user}/memories/{category}/{slug}/
@@ -46,7 +46,7 @@ OpenAI 文本嵌入和 JSON 响应的本地缓存按租户分区。混合租户�
 ├── .relations.json     # 出边关系列表（JSON Array）
 ├── .abstract.md        # L0：≤100 字符摘要（供向量/词法召回）
 ├── .overview.md        # L1：结构化概览
-├── .meta.json          # 元数据与 NodeStatus（★ 提交点）
+├── .meta.json          # 元数据与 NodeStatus
 └── .outbox/            # 待投影 Outbox 事件
     ├── {event_id}.json
     └── dlq/            # 超最大重试死信队列
@@ -72,12 +72,12 @@ OpenAI 文本嵌入和 JSON 响应的本地缓存按租户分区。混合租户�
 | `status` | 含义 | 检索可见 |
 | --- | --- | :---: |
 | `PENDING` | 写入尚未完成（步骤 ①–③ 已落盘，步骤 ④ 未提交） | 否 |
-| `ACTIVE` | 已原子提交，可供读取与检索 | 是 |
+| `ACTIVE` | 正式路径下的节点可读，索引异步更新 | 索引更新后 |
 | `BROKEN` | `RepairJob` 检测到残缺损坏，需人工介入 | 否 |
 
 > **可见性不变式**：`ContextFS.exists()` 仅在 `.meta.json` 存在且 `status == "ACTIVE"` 时返回 `True`；`PENDING` 与 `BROKEN` 节点不对上层暴露。
 
-### 四步原子写序与 `RepairJob` 恢复分支
+### 节点写序、提交点与 `RepairJob` 恢复分支
 
 写入必须严格遵守以下顺序（`index/repair_job.py` 与 `tests/contract/test_agfs_write_order.py` 依赖该契约）：
 
@@ -88,10 +88,17 @@ Step ②: 写 .relations.json
    ↓
 Step ③: 写 .abstract.md + .overview.md（可并行）
    ↓
-Step ④: 写 .meta.json（status=ACTIVE） ★ 提交点
-   ↓
-Step ⑤: 登记 OutboxEvent 至 .outbox/{event_id}.json
+Step ④: 写 .meta.json（status=ACTIVE）
 ```
+
+对于无 `write_operation_id`、未要求严格登记的普通 AGFS 记忆写入，提交点取决于操作类型。
+
+- **新建**（`_expected_version == 0`）在暂存目录中完成四步写入，再写入 `.outbox/{event_id}.json`。启用词法跟踪时，在移动目录前登记词法队列条目，防止过早报告索引就绪。只有将暂存目录移动到正式路径后，正文和待处理事件才同时可见。暂存目录内的 `ACTIVE` 不能证明新建已提交。
+- **合并**通过原子替换正式路径的 `.meta.json` 提交新版本，随后登记索引事件。遇到明确可重试的暂时故障时，仅在请求未过期时使用原事件 ID 最多补偿一次。
+
+新建事件的 `payload.staged_memory_created_at` 记录暂存节点的创建时间。词法对账在节点事件缺失时用它核对正式节点，即使索引记录为空也能识别未发布的新建。旧事件缺少该字段时，仍按原有索引记录判断。
+
+下表描述 `RepairJob` 对正式节点目录的处理。
 
 | 故障中断点 | `RepairJob` 检测条件 | 自动恢复动作 |
 | --- | --- | --- |
