@@ -1,5 +1,6 @@
 """The LoCoMo runner must not see gold, stale BM25 scoring state, or cross-batch runs."""
 
+import hashlib
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock
@@ -9,8 +10,6 @@ import pytest
 from benchmarks.swebench.prepare import save_json
 from benchmarks.trace_feedback import locomo
 from benchmarks.trace_feedback.records import checked, ref
-
-SPEC = locomo.ComparisonSpec(batch="batch", comparison="test", baseline_build="base", candidate_build="head")
 
 
 def _sample():
@@ -30,41 +29,59 @@ def _sample():
     }
 
 
+def _spec(path, *, baseline_build="base", candidate_build="head"):
+    return locomo.ComparisonSpec(
+        batch="batch", comparison="test", baseline_build=baseline_build,
+        candidate_build=candidate_build, dataset_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+    )
+
+
 def test_scoring_excludes_unknown_evidence_and_keeps_all_queries(tmp_path, monkeypatch):
     path = tmp_path / "sample.json"
     save_json(path, [_sample()])
+    spec = _spec(path)
     out = tmp_path / "vx"
     current = Mock(return_value="head")
     monkeypatch.setattr(locomo, "build_hash", current)
     with pytest.raises(ValueError, match="build"):
-        locomo.register(path, out, SPEC, "baseline")
+        locomo.register(path, out, spec, "baseline")
     with pytest.raises(ValueError, match="build"):
-        replace(SPEC, baseline_build="head")
-    for role, build in SPEC.builds.items():
+        replace(spec, baseline_build="head")
+    with pytest.raises(ValueError, match="dataset"):
+        locomo.register(path, out, replace(spec, dataset_sha256="wrong-dataset"), "candidate")
+    for role, build in spec.builds.items():
         current.return_value = build
-        locomo.register(path, out, SPEC, role)
+        locomo.register(path, out, spec, role)
     with pytest.raises(ValueError, match="build"):
-        locomo.evaluate(path, out, SPEC, "baseline")
-    for role, build in SPEC.builds.items():
+        locomo.evaluate(path, out, spec, "baseline")
+    # Replacing the input file with a 2-question subset must be rejected at evaluate and report.
+    subset = tmp_path / "subset.json"
+    save_json(subset, [{**_sample(), "qa": _sample()["qa"][:2]}])
+    current.return_value = "head"
+    with pytest.raises(ValueError, match="dataset"):
+        locomo.evaluate(subset, out, spec, "candidate")
+    for role, build in spec.builds.items():
         current.return_value = build
-        locomo.evaluate(path, out, SPEC, role)
+        locomo.evaluate(path, out, spec, role)
+    with pytest.raises(ValueError, match="dataset"):
+        locomo.report(out, replace(spec, dataset_sha256="wrong-dataset"))
     with pytest.raises(ValueError, match="build"):
-        locomo.report(out, replace(SPEC, baseline_build="other"))
+        locomo.report(out, replace(spec, baseline_build="other"))
     with pytest.raises(ValueError, match="wrong batch"):
-        locomo.report(out, replace(SPEC, batch="other"))
+        locomo.report(out, replace(spec, batch="other"))
     with monkeypatch.context() as mp:
         mp.setattr(locomo, "protocol", lambda: ref("VX-2", "different"))
         with pytest.raises(ValueError, match="protocol"):
-            locomo.report(out, SPEC)
+            locomo.report(out, spec)
     current.return_value = "other"
     with pytest.raises(ValueError, match="current build"):
-        locomo.report(out, SPEC, verify_current_build=True)
+        locomo.report(out, spec, verify_current_build=True)
     current.return_value = "head"
-    summary = locomo.report(out, SPEC, verify_current_build=True)["sides"]["baseline"]
+    summary = locomo.report(out, spec, verify_current_build=True)["sides"]["baseline"]
     rows = checked(out / "baseline/questions.json")["data"]["rows"]
     save_json(out / "candidate/run.json", checked(out / "baseline/run.json"))
     with pytest.raises(ValueError, match="unbound"):
-        locomo.report(out, SPEC)
+        locomo.report(out, spec)
     assert len(rows) == 4
     assert [r["retrieved"] for r in rows] == [["D1:1"], ["D1:1"], ["D1:1"], []]
     assert summary["factual"]["scored"] == 2
@@ -74,31 +91,64 @@ def test_scoring_excludes_unknown_evidence_and_keeps_all_queries(tmp_path, monke
     assert summary["factual"]["unscored"] == 1
 
 
-@pytest.mark.parametrize("fault", ["idf", "skip", "error", "empty"])
+@pytest.mark.parametrize("fault", ["idf", "skip", "error", "empty", "short_scores", "nan_score", "post_score_error"])
 def test_zero_hit_query_requires_successful_read(tmp_path, monkeypatch, fault):
     path = tmp_path / "sample.json"
     sample = _sample()
     if fault == "empty":
         sample["qa"][-1]["question"] = "X?"
     save_json(path, [sample])
-    index = locomo.Bm25Index()
+    active = False
+
+    class FaultyBm25Index(locomo.Bm25Index):
+        def bulk_upsert(self, documents):
+            super().bulk_upsert(documents)
+            with self._lock:
+                self._ensure_built()
+            raw_scores = self._bm25.get_scores
+            raw_search = self.search
+
+            def wrapped_scores(tokens):
+                if active:
+                    if fault == "error":
+                        raise RuntimeError("failed scoring")
+                    if fault == "short_scores":
+                        return raw_scores(tokens)[:-1]
+                    if fault == "nan_score":
+                        return [float("nan"), *raw_scores(tokens)[1:]]
+                return raw_scores(tokens)
+
+            def wrapped_search(*args, **kwargs):
+                hits = raw_search(*args, **kwargs)
+                if active and fault == "post_score_error":
+                    raise RuntimeError("post-score search failure")
+                return hits
+
+            # Wrap BEFORE _observe_searches installs checked_scores / checked_search.
+            self._bm25.get_scores = wrapped_scores
+            self.search = wrapped_search
+
+    index = FaultyBm25Index()
     monkeypatch.setattr(locomo, "Bm25Index", lambda: index)
     query = locomo.mcp_tools.query_memory
 
     def tamper(service, **kwargs):
+        nonlocal active
         if kwargs["query"] != "unmatchedterm":
             return query(service, **kwargs)
         if fault == "skip":
             return {"hits": []}
-        with monkeypatch.context() as mp:
-            if fault == "idf":
-                mp.setitem(index._bm25.idf, "holiday", 99.0)
-            else:
-                mp.setattr(index._bm25, "get_scores", Mock(side_effect=RuntimeError("failed search")))
-            return query(service, **kwargs)
+        active = True
+        try:
+            with monkeypatch.context() as mp:
+                if fault == "idf":
+                    mp.setitem(index._bm25.idf, "holiday", 99.0)
+                return query(service, **kwargs)
+        finally:
+            active = False
 
     monkeypatch.setattr(locomo.mcp_tools, "query_memory", tamper)
-    spec = replace(SPEC, candidate_build=locomo.build_hash())
+    spec = _spec(path, candidate_build=locomo.build_hash())
     with pytest.raises(ValueError, match="BM25 scoring incomplete: c1/3"):
         locomo.collect(path, spec, "candidate", execute=True)
 
@@ -131,11 +181,12 @@ def test_compare_rejects_different_questions_and_reports_swapped_ranks():
 def test_vx2_evidence_receipts_verify_frozen_batch():
     root = Path(locomo.__file__).parent / "vx2_evidence"
     spec = locomo.ComparisonSpec(
-        batch="p0-master-822-r3", comparison="master-vs-p0",
-        baseline_build="4add0ac5e97af2ad5aab50e5cd0ccbda42de0f96dbb24e129fd4fb398b662b81",
-        candidate_build="042796a1e60262c23711afd1a5036fde5b6d6a2b63be5f9361cbc8cff714ade0",
+        batch="p0-master-822-r4", comparison="master-vs-p0",
+        baseline_build="a0bf57132bc3cea45342b0c3a393832be57f27bacc1d97ba5fe9337d92853f13",
+        candidate_build="3573766626cc3669e0c5bb0dbde0c0f7069593916cc95a17ea09612ff7a11aec",
+        dataset_sha256="79fa87e90f04081343b8c8debecb80a9a6842b76a7aa537dc9fdf651ea698ff4",
     )
-    runner_hash = "8ade77a6f9315768323b17f0073a33f5584723aebadb77dc7db057537e991cb1"
+    runner_hash = "208953290ed642c6feee9b336d22219276217c6775c8afa866e597b2aaee82d0"
     plan, sides = locomo.registration(root, spec, expected_protocol=ref("VX-2", runner_hash))
     report = checked(root / "report.json")["data"]
     assert report["passed"] is True and report["plan"] == plan

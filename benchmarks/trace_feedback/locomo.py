@@ -56,8 +56,8 @@ def _canonical_bm25_snapshot(raw):
     return state
 
 
-def _locked_bm25_view(index):
-    """Borrow the current fields only while the caller holds the index lock."""
+def _legacy_locked_bm25_view(index):
+    """Compat adapter for legacy baseline builds lacking Bm25Index.snapshot()."""
     return _canonical_bm25_snapshot(dict(
         rebuild_count=index._rebuild_count, dirty=index._dirty, ids=index._ids,
         metas=index._metas, texts=index._texts, fields=index._fields, tokenized=index._tokenized,
@@ -70,19 +70,25 @@ def _bm25_snapshot(index):
         return _canonical_bm25_snapshot(index.snapshot())
     with index._lock:
         index._ensure_built()
-        return copy.deepcopy(_locked_bm25_view(index))
+        return copy.deepcopy(_legacy_locked_bm25_view(index))
 
 
 def _observe_searches(index):
+    has_snapshot = callable(getattr(index, "snapshot", None))
     expected = _bm25_snapshot(index)
     if index._bm25 is None:
         raise ValueError("empty LoCoMo scoring index")
     score, search = index._bm25.get_scores, index.search
     reads, current = [], local()
 
+    def current_view():
+        if has_snapshot:
+            return _canonical_bm25_snapshot(index.snapshot())
+        # Legacy baseline lacks snapshot() and holds a non-reentrant lock here.
+        return _legacy_locked_bm25_view(index)
+
     def checked_scores(tokens):
-        # search holds the non-reentrant index lock here, including on the legacy baseline.
-        if not tokens or _locked_bm25_view(index) != expected:
+        if not tokens or current_view() != expected:
             raise ValueError("LoCoMo read view changed")
         scores = score(tokens)
         current.scored = len(scores) == len(expected["ids"]) and all(map(isfinite, scores))
@@ -110,12 +116,15 @@ class ComparisonSpec:
     comparison: str
     baseline_build: str
     candidate_build: str
+    dataset_sha256: str
 
     def __post_init__(self):
         if not self.batch.strip() or not self.comparison.strip():
             raise ValueError("batch and comparison are required")
         if not all(self.builds.values()) or self.baseline_build == self.candidate_build:
             raise ValueError("two distinct builds are required")
+        if not self.dataset_sha256.strip():
+            raise ValueError("dataset_sha256 is required")
 
     @property
     def builds(self):
@@ -124,6 +133,10 @@ class ComparisonSpec:
     def check_build(self, role, actual):
         if role not in ROLES or actual != self.builds[role]:
             raise ValueError(f"{role} build mismatch")
+
+    def check_dataset(self, actual):
+        if actual != self.dataset_sha256:
+            raise ValueError("dataset sha256 mismatch")
 
 
 @dataclass
@@ -212,6 +225,8 @@ def collect(path, spec, role, *, execute):
     actual_build = build_hash()
     spec.check_build(role, actual_build)
     raw = path.read_bytes()
+    actual_dataset = hashlib.sha256(raw).hexdigest()
+    spec.check_dataset(actual_dataset)
     data = json.loads(raw)
     memory, indexes, rows = {}, {}, []
     turns = 0
@@ -255,7 +270,7 @@ def collect(path, spec, role, *, execute):
     record = dict(
         batch=spec.batch, comparison=spec.comparison, role=role, group="A",
         build=actual_build, expected_builds=spec.builds,
-        coverage=dict(dataset=hashlib.sha256(raw).hexdigest(), conversations=len(data), turns=turns,
+        coverage=dict(dataset=actual_dataset, conversations=len(data), turns=turns,
                       queries=sum(len(sample["qa"]) for sample in data)),
         policy=ref("event-lexical", policy), switches=switches, feedback=ref("disabled", switches),
         algorithm=dict(tokenizer="regex-porter-v1", nltk=version("nltk"), bm25=version("rank-bm25")),
@@ -280,6 +295,7 @@ def registration(out, spec, *, expected_protocol):
     for role, side in sides.items():
         row = side["data"]
         spec.check_build(role, row["build"])
+        spec.check_dataset(row["coverage"]["dataset"])
         if row["expected_builds"] != spec.builds:
             raise ValueError("unexpected build pair")
         if row["protocol"] != expected_protocol:
@@ -341,9 +357,11 @@ if __name__ == "__main__":
     parser.add_argument("--verify-current-build", action="store_true")
     parser.add_argument("--baseline-build", required=True)
     parser.add_argument("--candidate-build", required=True)
+    parser.add_argument("--dataset-sha256", required=True)
     args = parser.parse_args()
     spec = ComparisonSpec(batch=args.batch, comparison=args.comparison,
-                          baseline_build=args.baseline_build, candidate_build=args.candidate_build)
+                          baseline_build=args.baseline_build, candidate_build=args.candidate_build,
+                          dataset_sha256=args.dataset_sha256)
     if args.action == "report":
         summary = report(args.out, spec, verify_current_build=args.verify_current_build)
         print(summary)
