@@ -20,7 +20,7 @@ from functools import partial
 
 from core.dreaming_access import ACCESS_KEY
 from core.errors import AccessDeniedError, NodeBrokenError, NodeNotFoundError, ValidationError
-from core.interfaces import BatchNodeReader, BatchVisibilityReader, ContextFS
+from core.interfaces import BatchNodeReader, BatchVisibilityReader, ContextFS, VisibleAgentReader
 from core.models import RequestContext, RetrievedBlock
 from core.uri_parser import strip_l2_suffix
 from retrieval.identity import canonical_uri
@@ -378,11 +378,18 @@ class ContextReader:
                     return
             raise AccessDeniedError(uri, ctx.account_id, "owner_space mismatch")
 
-        # AGFS and unscoped SQL use the current owner. No selected Agent
-        # means only the personal scope is available for ordinary memories.
+        # Keep personal reads scoped to the current user outside SQL.
         if uri.startswith(f"{prefix}users/"):
             if not uri.startswith(f"{prefix}users/{ctx.user_id}/"):
                 raise AccessDeniedError(uri, ctx.account_id, "owner_space mismatch")
         elif uri.startswith(f"{prefix}agents/"):
-            if not ctx.agent_id or not uri.startswith(f"{prefix}agents/{ctx.agent_id}/"):
-                raise AccessDeniedError(uri, ctx.account_id, "owner_space mismatch")
+            if ctx.agent_id and uri.startswith(f"{prefix}agents/{ctx.agent_id}/"):
+                return
+            if self._storage_backend == "agfs" and not ctx.agent_id and ctx.visible_owner_spaces:
+                owner, sep, _ = uri.removeprefix(f"{prefix}agents/").partition("/")
+                if (sep and owner and f"agent:{owner}" in ctx.visible_owner_spaces
+                        and isinstance(self._fs, VisibleAgentReader)):
+                    can_read = self._fs._can_read_visible_agent
+                    if callable(can_read) and can_read(uri, ctx) is True:
+                        return
+            raise AccessDeniedError(uri, ctx.account_id, "owner_space mismatch")
