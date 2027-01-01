@@ -10,6 +10,7 @@ from datetime import datetime
 
 from core.models import RequestContext, Role
 from memorybot.models import BotError
+from memorybot.scheduling import as_utc
 
 request_authorization: ContextVar[dict | None] = ContextVar("memorybot_authorization", default=None)
 
@@ -25,6 +26,16 @@ def generation(value):
     if isinstance(value, str):
         value = datetime.fromisoformat(value.replace("Z", "+00:00"))
     return value.isoformat() if value is not None else None
+
+
+def same_generation(current, expected):
+    """Compare registration instants without changing stored authorization snapshots."""
+    if not isinstance(current, (datetime, str)) or not isinstance(expected, (datetime, str)):
+        return False
+    try:
+        return as_utc(current) == as_utc(expected)
+    except (ValueError, OverflowError):
+        return False
 
 
 def _fingerprint(key):
@@ -94,7 +105,7 @@ def validate_task_authorization(memory, task):
     expected = frozen.get("target_user_created_at")
     if expected:
         record = _user(memory, task["account_id"], task["user_id"])
-        if generation(record.get("created_at")) != expected:
+        if not same_generation(record.get("created_at"), expected):
             raise BotError("PERMISSION_DENIED", "执行用户已重新创建，请重新配置会话身份", 403)
     ref = frozen.get("actor_ref")
     if not ref:
@@ -102,7 +113,7 @@ def validate_task_authorization(memory, task):
     kind = ref["kind"]
     if kind == "registered_user":
         actor = _user(memory, ref["account_id"], ref["user_id"])
-        valid = generation(actor.get("created_at")) == ref.get("created_at")
+        valid = same_generation(actor.get("created_at"), ref.get("created_at"))
         if ref.get("delegated"):
             valid = valid and actor.get("role", "").lower() == "admin" and ref["account_id"] == task["account_id"]
     else:
