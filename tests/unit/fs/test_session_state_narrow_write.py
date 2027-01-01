@@ -5,6 +5,7 @@ from commit.outbox_scope import capture_outbox_events
 import json
 
 import pytest
+from pyagfs.exceptions import AGFSClientError
 
 from core.models import RequestContext
 from core.write_contract import OUTCOMES_KEY, projection_outcome
@@ -183,3 +184,22 @@ def test_saved_candidates_replay_and_finish_through_canonical_state():
     assert receipt["outbox_events"] == []
     assert receipt["outbox_tracking_complete"] is True
     assert fs.read_node(uri, ctx).metadata["session_state_layout"]["version"] == 1
+
+
+@pytest.mark.parametrize("status", [403, 500])
+def test_session_state_does_not_treat_metadata_read_errors_as_absence(monkeypatch, status):
+    client, fs, ctx, manager, _, uri = state_stack()
+    assert manager.save_session_state(ctx.session_id, ctx)
+    node = fs.read_node(uri, ctx)
+    path = fs._uri_to_agfs_path(uri) + fs.FILE_META
+    original = client.read(path)
+
+    def reject_metadata(target):
+        if target == path:
+            client._reject(status, "resource not found")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(client, "before_read", reject_metadata)
+        with pytest.raises(AGFSClientError):
+            fs.write_node(node, ctx)
+    assert client.read(path) == original

@@ -8,7 +8,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from commit.outbox_store import OutboxStore
+from commit.outbox_store import OutboxPublishOutcomeUnknownError, OutboxStore
 from core.models import ContextNode, OutboxEvent, RequestContext
 
 
@@ -89,7 +89,7 @@ def test_register_directory_writes_event_to_parent_outbox_even_if_mkdir_fails(st
 
 def test_write_event_fails_closed_when_atomic_move_fails(store):
     store._client.mv.side_effect = RuntimeError("move failed")
-    store._client.read.side_effect = RuntimeError("No such file")
+    store._client.read.side_effect = FileNotFoundError("No such file")
     event = OutboxEvent(
         event_id="evt-1",
         event_type="UPSERT_CONTEXT",
@@ -105,6 +105,15 @@ def test_write_event_fails_closed_when_atomic_move_fails(store):
     temp_path = store._client.write.call_args_list[0].args[0]
     assert temp_path.endswith(".tmp_evt-1.json")
     store._client.rm.assert_called_once_with(temp_path)
+
+
+def test_untyped_readback_error_cannot_prove_absence(store, node):
+    store._client.mv.side_effect = RuntimeError("move failed")
+    store._client.read.side_effect = RuntimeError("No such file")
+    with pytest.raises(OutboxPublishOutcomeUnknownError):
+        store.persist_event(store.build_write_event(node))
+    store._client.write.assert_called_once()
+    store._client.rm.assert_called_once()
 
 
 def test_write_event_accepts_lost_move_response_when_exact_event_is_visible(store):

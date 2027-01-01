@@ -32,7 +32,7 @@ from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar, copy_context
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import PurePosixPath
 from threading import Event, Thread
@@ -68,6 +68,7 @@ from fs.agfs_adapter.client import (
     confirmed_rejection,
     enable_registration_fence,
     ensure_agfs_directory,
+    is_agfs_path_missing,
     is_not_found_error as _is_not_found_error,
     publish_staged_file,
     rejection_status,
@@ -150,6 +151,26 @@ class _ResourceMutationLease:
             raise AGFSWriteCompletionUnconfirmedError(
                 f"lost AGFS code-resource mutation lock for {self.uri}"
             )
+
+
+@dataclass(frozen=True)
+class MemoryCreatePublication:
+    """Publish the same staged event to the node and the lexical queue under one lease."""
+
+    event: OutboxEvent
+    lease: _ResourceMutationLease
+    track: Callable[[str, bytes], None]
+
+    # The event already carries its ID. Only the node needs a copy.
+    STAGED = "staged_memory_create"
+    NODE_EVENT_ID = "_memory_create_event_id"
+
+    def staged_event(self, node: ContextNode) -> OutboxEvent:
+        from index.index_record_builder import build_write_records
+
+        return replace(self.event, payload={
+            **self.event.payload, "records": build_write_records(node), self.STAGED: True,
+        })
 
 
 RESOURCE_LOCK_SUFFIX = ".resource-mutation-lock"
@@ -668,6 +689,7 @@ class AGFSContextFS:
     _DELETE_TOMBSTONE_PENDING = "PENDING"
     _DELETE_TOMBSTONE_ACKNOWLEDGING = "ACKNOWLEDGING"
     _STRUCTURAL_META_FIELDS = {
+        MemoryCreatePublication.NODE_EVENT_ID,
         "uri",
         "context_type",
         "category",
@@ -1936,20 +1958,9 @@ class AGFSContextFS:
 
     @classmethod
     def _canonical_node_index_records(cls, node: ContextNode) -> str:
-        from index.index_record_builder import build_index_records
+        from index.index_record_builder import build_write_records
 
-        records = [
-            {
-                "id": record.id,
-                "uri": record.uri,
-                "level": record.level,
-                "text": record.text,
-                "filters": record.filters,
-                "metadata": record.metadata,
-            }
-            for record in build_index_records(node)
-        ]
-        return cls._canonical_index_records(records)
+        return cls._canonical_index_records(build_write_records(node))
 
     def _validate_code_resource_write_event(
         self,
@@ -1964,16 +1975,19 @@ class AGFSContextFS:
             raise ValueError(
                 "AGFS atomic node/Outbox writes are limited to code RESOURCE nodes"
             )
+        return self._validate_node_write_event(node, event)
+
+    def _validate_node_write_event(self, node: ContextNode, event: OutboxEvent) -> str:
         if (
             event.event_type != EventType.UPSERT_CONTEXT.value
             or event.uri != node.uri
             or event.status != "PENDING"
         ):
-            raise ValueError("invalid code RESOURCE UPSERT event")
+            raise ValueError("invalid pending node UPSERT event")
         event_records = self._canonical_index_records(event.payload.get("records"))
         node_records = self._canonical_node_index_records(node)
         if event_records != node_records:
-            raise ValueError("UPSERT event records do not match the code RESOURCE node")
+            raise ValueError("UPSERT event records do not match the node")
         return event_records
 
     @staticmethod
@@ -2047,7 +2061,6 @@ class AGFSContextFS:
                     node,
                     ctx,
                     event,
-                    event_records,
                     expected_version,
                     lease,
                 )
@@ -2160,7 +2173,6 @@ class AGFSContextFS:
         node: ContextNode,
         ctx: RequestContext,
         event: OutboxEvent,
-        event_records: str,
         expected_version: int,
         lease: _ResourceMutationLease,
     ) -> None:
@@ -2182,17 +2194,18 @@ class AGFSContextFS:
             self._mkdir_p(staging_node_path)
             self._write_node_files(staging_node_path, node, expected_version)
             self._mkdir_p(staging_outbox_path)
-            self._client.write(staging_event_path, serialize_outbox_event(event))
+            raw = serialize_outbox_event(event)
+            self._client.write(staging_event_path, raw)
             lease.ensure_owned()
             try:
                 self._client.mv(staging_path, final_node_path.rstrip("/"))
             except Exception as exc:
                 try:
-                    outcome = self._inspect_new_code_resource_publish(
+                    outcome = self._inspect_new_node_publish(
                         node,
                         ctx,
                         event,
-                        event_records,
+                        raw,
                     )
                 except Exception as inspect_exc:
                     raise RuntimeError(
@@ -2209,16 +2222,14 @@ class AGFSContextFS:
         finally:
             self._remove_tree_if_present(staging_path)
 
-    def _inspect_new_code_resource_publish(
+    def _inspect_new_node_publish(
         self,
         node: ContextNode,
         ctx: RequestContext,
         event: OutboxEvent,
-        event_records: str,
+        expected_raw: bytes,
     ) -> str:
         """Classify an ambiguous final directory move without guessing."""
-
-        from commit.outbox_store import serialize_outbox_event
 
         final_node_path = self._uri_to_agfs_path(node.uri)
         meta_raw = self._read_optional_raw(final_node_path + self.FILE_META)
@@ -2229,13 +2240,13 @@ class AGFSContextFS:
             return "ABSENT"
         if meta_raw is None or event_raw is None:
             return "UNKNOWN"
-        if event_raw != serialize_outbox_event(event):
+        if event_raw != expected_raw:
             return "UNKNOWN"
         try:
             committed = self.read_node(node.uri, ctx)
         except Exception:
             return "UNKNOWN"
-        if self._canonical_node_index_records(committed) != event_records:
+        if self._canonical_node_index_records(committed) != self._canonical_index_records(event.payload["records"]):
             return "UNKNOWN"
         return "COMMITTED"
 
@@ -2320,7 +2331,7 @@ class AGFSContextFS:
         try:
             raw = self._client.read(path)
         except Exception as exc:
-            if self._is_not_found_error(exc):
+            if is_agfs_path_missing(exc):
                 return None
             raise
         if isinstance(raw, bytes):
@@ -2331,14 +2342,34 @@ class AGFSContextFS:
             return raw.encode("utf-8")
         raise RuntimeError(f"invalid AGFS file payload: {path}")
 
-    def write_node(self, node: ContextNode, ctx: RequestContext) -> None:
-        """Write a node to AGFS with atomic 4-step write order.
+    def create_memory_with_outbox(
+        self, node: ContextNode, ctx: RequestContext, publication: MemoryCreatePublication,
+    ) -> None:
+        """Only a new memory can publish all node files and a pending event by directory move."""
+        event = publication.event
+        if (node.context_type != "MEMORY" or node.metadata.get("_expected_version") != 0
+                or str(uuid.UUID(event.event_id)) != event.event_id):
+            raise ValueError("expected a new memory and its pending UPSERT")
+        self._validate_node_write_event(node, event)
+        self._write_node(node, ctx, publication=publication)
 
-        Write order (strictly enforced, Repair Job depends on this):
+    def write_node(self, node: ContextNode, ctx: RequestContext) -> None:
+        self._write_node(node, ctx)
+
+    def _write_node(
+        self, node: ContextNode, ctx: RequestContext, *, publication: MemoryCreatePublication | None = None,
+    ) -> None:
+        """Write AGFS node files in the order required by RepairJob.
+
         ① content.md (largest file, write first)
         ② .relations.json
         ③ .abstract.md, .overview.md (parallel safe)
-        ④ .meta.json (commit point: status=ACTIVE)
+        ④ .meta.json (status=ACTIVE)
+
+        A create with expected version 0 commits on the final directory move.
+        With a memory publication, that move publishes the node and its Outbox event
+        together. A versioned merge commits by replacing .meta.json before
+        the caller registers the event.
 
         Args:
             node: ContextNode to write
@@ -2378,35 +2409,64 @@ class AGFSContextFS:
             final_path = PurePosixPath(final_node_path.rstrip("/"))
             parent_path = str(final_path.parent) + "/"
             self._mkdir_p(parent_path)
-            staging_path = (
-                f"{parent_path}.{final_path.name}.create-{uuid.uuid4().hex}/"
-            )
+            if publication is not None:
+                parent_path = publication.lease.outbox_directory + "/"
+            staging_path = f"{parent_path}.{final_path.name}.create-{uuid.uuid4().hex}/"
             node_path = staging_path
         else:
             node_path = final_node_path
 
         try:
-            self._mkdir_p(node_path)
+            if publication is not None:
+                publication.lease.ensure_owned()
+                self._client.mkdir(node_path.rstrip("/"))
+            else:
+                self._mkdir_p(node_path)
             if recovery is not None and node.uri == recovery[0].uri and expected_version is None:
                 with self.session_recovery_lock(node.uri, ctx) as lease:
                     self._write_node_files(node_path, node, expected_version, mutation_lease=lease)
             else:
-                self._write_node_files(node_path, node, expected_version)
+                staged_meta = self._write_node_files(
+                    node_path, node, expected_version,
+                    create_event_id=publication.event.event_id if publication else None,
+                )
             if create_only:
+                if publication is not None:
+                    from commit.outbox_store import serialize_outbox_event
+
+                    staged = replace(node, metadata=self._context_metadata(staged_meta))
+                    event = publication.staged_event(staged)
+                    raw = serialize_outbox_event(event)
+                    directory = node_path + self.DIR_OUTBOX
+                    self._client.mkdir(directory)
+                    self._client.write(f"{directory}/{event.event_id}.json", raw)
+                    publication.track(event.event_id, raw)
+                    publication.lease.ensure_owned()
                 try:
                     self._client.mv(
                         node_path.rstrip("/"), final_node_path.rstrip("/")
                     )
-                except AGFSClientError as exc:
-                    if rejection_status(exc) != 409:
+                except Exception as exc:
+                    if rejection_status(exc) == 409:
+                        try:
+                            existing = json.loads(self._read_file(final_node_path + self.FILE_META))
+                        except (NodeNotFoundError, json.JSONDecodeError):
+                            raise exc
+                        raise _settled_agfs_rejection(
+                            ConcurrentModificationError(node.uri, 0, existing.get("version", 1))
+                        ) from exc
+                    if publication is None:
                         raise
                     try:
-                        existing = json.loads(
-                            self._read_file(final_node_path + self.FILE_META)
+                        outcome = self._inspect_new_node_publish(
+                            node, ctx, event, raw,
                         )
-                    except (NodeNotFoundError, json.JSONDecodeError):
-                        raise exc
-                    raise _settled_agfs_rejection(ConcurrentModificationError(node.uri, 0, existing.get("version", 1))) from exc
+                    except Exception as inspect_exc:
+                        raise AGFSWriteCompletionUnconfirmedError("memory publication unconfirmed") from inspect_exc
+                    if outcome == "ABSENT":
+                        raise
+                    if outcome != "COMMITTED":
+                        raise AGFSWriteCompletionUnconfirmedError("memory publication unconfirmed") from exc
         except BaseException as exc:
             body_error = exc
             raise
@@ -2607,10 +2667,9 @@ class AGFSContextFS:
         return renewed_at if renewed_at.tzinfo is not None else None
 
     def _read_existing_meta(self, node_path: str) -> dict:
-        try:
-            return json.loads(self._read_file(node_path + self.FILE_META))
-        except NodeNotFoundError:
-            return {}
+        """Only confirmed absence allows a write to proceed without prior metadata."""
+        raw = self._read_optional_raw(node_path + self.FILE_META)
+        return {} if raw is None else json.loads(raw.decode("utf-8-sig"))
 
     def _read_node_version(self, node_path: str) -> int:
         return self._read_existing_meta(node_path).get("version", 0)
@@ -2724,8 +2783,9 @@ class AGFSContextFS:
         meta_path: str | None = None,
         existing_meta: dict | None = None,
         mutation_lease: _ResourceMutationLease | None = None,
-    ) -> None:
-        """Write a complete node into an already-created directory."""
+        create_event_id: str | None = None,
+    ) -> dict:
+        """Write a complete node and return the metadata written to disk."""
 
         def write_file(path: str, content: str) -> None:
             if mutation_lease is None:
@@ -2757,10 +2817,16 @@ class AGFSContextFS:
         reuse_static = False
         stored_meta = existing_meta
         is_session_state = _SESSION_STATE_PATTERN.fullmatch(node.uri)
-        if existing_meta is None and (is_session_state or (self.dreaming_enabled and expected_version != 0)):
+        memory_rewrite = node.context_type == "MEMORY" and expected_version is None
+        if existing_meta is None and (
+            memory_rewrite or is_session_state or (self.dreaming_enabled and expected_version != 0)
+        ):
             try:
                 stored_meta = self._read_existing_meta(node_path)
             except json.JSONDecodeError:
+                if memory_rewrite:
+                    # A rewrite cannot discard the original creation event ID.
+                    raise
                 stored_meta = {}
         if is_session_state:
             reuse_static = (layout is not None and mutation_lease is not None
@@ -2787,11 +2853,13 @@ class AGFSContextFS:
         # temporary path and publish it with one atomic file rename.
         meta = self._build_node_metadata(
             node, expected_version, existing_meta=stored_meta if isinstance(stored_meta, dict) else None,
+            create_event_id=create_event_id,
         )
         if layout is not None:
             meta["session_state_layout"] = layout
         meta_json = json.dumps(meta, ensure_ascii=False, indent=2)
         write_file(meta_path, meta_json)
+        return meta
 
     @staticmethod
     def _session_state_layout(node: ContextNode, relations_json: str) -> dict | None:
@@ -2817,6 +2885,7 @@ class AGFSContextFS:
         created_at: object = None,
         version: object = None,
         existing_meta: dict | None = None,
+        create_event_id: str | None = None,
     ) -> dict:
         """Build the committed metadata document for a node write."""
 
@@ -2847,6 +2916,12 @@ class AGFSContextFS:
         elif existing_meta and existing_meta.get("status") == NodeStatus.ACTIVE.value:
             if existing_meta.get("_storage_created_at"):
                 meta["_storage_created_at"] = existing_meta["_storage_created_at"]
+
+        key = MemoryCreatePublication.NODE_EVENT_ID
+        if create_event_id is not None:
+            meta[key] = create_event_id
+        elif expected_version != 0 and existing_meta and key in existing_meta:
+            meta[key] = existing_meta[key]
 
         # Add any additional metadata (excluding internal _relations)
         extra_meta = {

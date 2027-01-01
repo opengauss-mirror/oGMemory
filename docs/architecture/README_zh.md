@@ -15,7 +15,7 @@
 | [仓库目录结构与模块边界](repository-layout.md) | 全仓 30+ 源码与配置目录职责划分及模块依赖边界 |
 | [记忆写入与异步索引设计](memory-pipeline.md) | 实体/偏好卡片格式、两阶段节点处理、写回执、Outbox 异步投影与 `DirectorySummarizer` 摘要流 |
 | [Dreaming 后台整理与召回快照复用设计](dreaming.md) | 证据置信度与价值评分、等价/互补合并、时态压制与历史读取、冷热退役恢复与 `ContextReader` 批读复用 |
-| [存储抽象、缓存运行时与离线迁移设计](storage-and-cache.md) | `ContextFS` 双存储、AGFS 目录规范 v1（4 步原子写序与 `RepairJob`）、`cache_runtime`/CacheFS 与离线迁移协调/恢复 |
+| [存储抽象、缓存运行时与离线迁移设计](storage-and-cache.md) | `ContextFS` 双存储、AGFS 目录规范 v1（节点写序、提交点与 `RepairJob`）、`cache_runtime`/CacheFS 与离线迁移协调/恢复 |
 | [数据库租户隔离](tenant-isolation.md) | 数据库角色与行级安全策略、租户索引、后台任务和账户生命周期 |
 | [检索、上下文编排与技能沉淀设计](context-and-skills.md) | L0/L1/L2 分层与原生 BM25 混合检索、8 槽位预算与两阶段压缩、工具结果外置化 v2、技能沉淀（Worked Examples IR）与 Agent 经验记忆 |
 | [记忆关系图与场景运行时设计](graph-and-scene.md) | SQL 语义关系图（`SemanticContextGraph`）、异构图（`MemoryGraph` + 增量 PageRank）与场景记忆运行时（`Scene Runtime`） |
@@ -241,23 +241,23 @@ Dreaming（`commit/dreaming.py`、`commit/dreaming_policy.py`、`commit/dreaming
 | 维度 | `SQLContextFS`（openGauss / PostgreSQL） | `AGFSContextFS`（HTTP / Native AGFS） |
 | --- | --- | --- |
 | **节点布局** | 关系表 `context_nodes`（按 `account_id` + `uri` 索引，支持 JSONB 元数据与版本列） | 每节点一个目录：`content.md`、`.relations.json`、`.abstract.md`、`.overview.md`、`.meta.json` |
-| **并发与原子性** | 数据库事务 + 行级锁/Advisory Lock + 乐观版本号校验 + RLS 强制租户隔离 | 严格 **4 步原子写入顺序**（见下） + 节点更新锁/资源变更锁 + `_read_node_snapshot` 快照复核 |
+| **并发与原子性** | 数据库事务 + 行级锁/Advisory Lock + 乐观版本号校验 + RLS 强制租户隔离 | 按顺序写入节点文件（提交点见下） + 节点更新锁/资源变更锁 + `_read_node_snapshot` 快照复核 |
 | **异步通知** | 事务内写入 SQL Outbox 表 + `LISTEN/NOTIFY` 实时唤醒（PG 支持 `FOR UPDATE SKIP LOCKED`，openGauss 按方言能力无缝适配） | `.outbox/{event_id}.json` 持久化 + `.processing` 300s 软锁 + `OutboxScheduler` 定期扫描 |
 | **故障修复** | 数据库 ACID 保证原子提交；死信队列与租约超时回收 | `RepairJob` 扫描 `/accounts/**/` 修复孤立 `content.md`、激活完整 `PENDING` 节点或标记 `BROKEN` |
 
-**AGFS 4 步原子写入顺序（不可变更）：**
+**AGFS 节点文件写入顺序**
 
 ```text
 ① 写 content.md（最大载荷先行）
    ↓
 ② 写 .relations.json（出边关系）
    ↓
-③ 并行写 .abstract.md（L0）与 .overview.md（L1）
+③ 写 .abstract.md（L0）与 .overview.md（L1）
    ↓
-④ 写 .meta.json（status=ACTIVE）   ★ 唯一提交点（PENDING 对上层完全不可见）
-   ↓
-⑤ 注册 .outbox/{event_id}.json
+④ 写 .meta.json（status=ACTIVE）
 ```
+
+普通 AGFS 记忆新建时，以上四步在暂存目录内完成。写入索引事件后，**将暂存目录移动到正式路径**才会同时发布节点和事件。合并已有记忆时，先替换正式路径的 `.meta.json` 提交新版本，再登记事件。详见[存储与缓存设计](storage-and-cache.md)。
 
 ### 4.2 自底向上 DAG 目录摘要
 

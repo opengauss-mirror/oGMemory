@@ -481,6 +481,11 @@ class ContextWriter:
                     register_once = self._get_real_method(self._outbox_store, "register_once")
                     event = (build_write_event(node) if build_write_event is not None
                              and persist_action in ("create", "merge") else None)
+                    ordinary_memory = (node.context_type == "MEMORY" and event is not None
+                                       and not candidate.write_operation_id and not self._require_index_event)
+                    register_merge = self._get_real_method(self._outbox_store, "register_memory_merge")
+                    create_memory = self._get_real_method(self._fs, "create_memory_with_outbox")
+                    publish_create = self._get_real_method(self._outbox_store, "publish_memory_create")
                     if candidate.write_operation_id and event is not None and (atomic_write_allowed or register_once):
                         from commit.write_receipts import PROJECTION_RECEIPTS_KEY
                         node.metadata.setdefault(PROJECTION_RECEIPTS_KEY, {})[candidate.write_operation_id] = {
@@ -502,6 +507,11 @@ class ContextWriter:
                         use_atomic = True
                         persist = atomic_write
                         write_args: tuple[object, ...] = (node, ctx, event)
+                    elif (ordinary_memory and persist_action == "create" and node.metadata.get("_expected_version") == 0
+                          and create_memory is not None and publish_create is not None):
+                        use_atomic = True
+                        persist = publish_create
+                        write_args = (node, ctx, event, create_memory)
                     else:
                         use_atomic = False
                         persist = self._fs.write_node
@@ -542,6 +552,8 @@ class ContextWriter:
                         try:
                             if candidate.write_operation_id and event is not None and register_once is not None:
                                 register_once(event, ctx)
+                            elif ordinary_memory and persist_action == "merge" and register_merge is not None:
+                                register_merge(event, ctx)
                             else:
                                 self._outbox_store.register_write(node, ctx)
                         except Exception as e:

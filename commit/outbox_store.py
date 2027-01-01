@@ -33,9 +33,11 @@ from commit.outbox_scope import record_persisted_event, remember_persisted_event
 from core.enums import EventType
 from core.errors import ConcurrentModificationError, OutboxPublishOutcomeUnknownError
 from core.interfaces import ContextFS
-from core.lexical import lexical_scopes_from_index_records
+from core.lexical import lexical_scopes_from_index_records, normalize_creation_time
 from core.logging_config import get_logger
 from core.models import ContextNode, IndexRecord, OutboxEvent, RequestContext
+from core.operation_deadline import check_deadline, operation_deadline_expired, remaining_seconds
+from fs.agfs_adapter.client import is_agfs_path_missing, is_transient_agfs_error
 
 logger = get_logger(__name__)
 _AGENT_PROCESSING_LEASE = ContextVar("agent_processing_lease", default=None)
@@ -77,7 +79,7 @@ class OutboxStore:
         'mark_done', 'mark_processing', 'move_to_dlq', 'persist_event',
         'prepare_lexical_projection', 'processing_lock', 'projection_is_quiescent',
         'register_archive', 'register_delete', 'register_directory', 'register_once',
-        'register_relation', 'register_write', 'release', 'save_payload', 'try_acquire'
+        'register_memory_merge', 'register_relation', 'register_write', 'release', 'save_payload', 'try_acquire'
     })
 
     migration_read_methods = frozenset({
@@ -129,7 +131,7 @@ class OutboxStore:
             return {entry["name"] for entry in self._client.ls(self._lexical_queue(account_id))
                     if re.fullmatch(r"[a-f0-9-]+\.json", entry["name"])}
         except Exception as exc:
-            if self._is_not_found_error(exc):
+            if is_agfs_path_missing(exc):
                 return set()
             raise
 
@@ -155,7 +157,7 @@ class OutboxStore:
             try:
                 raw = self._client.read(path)
             except Exception as exc:
-                if self._is_not_found_error(exc):
+                if is_agfs_path_missing(exc):
                     continue
                 raise
             data = self._load_event_json(raw)
@@ -177,9 +179,45 @@ class OutboxStore:
                 try:
                     with self.processing_lock(uri):
                         if self.get_event_status(uri, event_id) is None:
+                            if self._unpublished_memory_create(uri, data):
+                                self._rm_if_present(path)
+                                continue
                             self._publish_event_file(self._uri_to_agfs_path(uri) + ".outbox", event_id, raw)
                 except (ConcurrentModificationError, TimeoutError):
                     continue
+
+    def _unpublished_memory_create(self, uri: str, data: dict) -> bool:
+        """Under the URI lease, reject a lexical entry left by an interrupted create."""
+        from fs.agfs_adapter.agfs_context_fs import MemoryCreatePublication
+
+        payload = data["payload"]
+        staged = payload.get(MemoryCreatePublication.STAGED)
+        legacy_time = payload.get("staged_memory_created_at")
+        if not staged and legacy_time is None:
+            # Legacy entries identified creates only through the first index record.
+            records = payload.get("records", [])
+            if not records or records[0]["filters"].get("context_type") != "MEMORY":
+                return False
+            identity = records[0]["metadata"]
+            if identity.get("canonical_revision") != 1:
+                return False
+        try:
+            meta = json.loads(self._client.read(self._uri_to_agfs_path(uri) + ".meta.json"))
+        except Exception as exc:
+            if is_agfs_path_missing(exc):
+                return True
+            raise
+        published_id = meta.get(MemoryCreatePublication.NODE_EVENT_ID)
+        if staged or (legacy_time is not None and published_id is not None):
+            return data["event_id"] != published_id
+        if legacy_time is not None:
+            return legacy_time != normalize_creation_time(meta.get("_storage_created_at") or meta.get("created_at"))
+        created = identity.get("node_created_at")
+        # Older events used the logical creation time even for dreaming nodes.
+        return bool(created and created not in (
+            normalize_creation_time(meta.get("_storage_created_at")),
+            normalize_creation_time(meta.get("created_at")),
+        ))
 
     def _finish_lexical_pending(self, node_uri: str, event_id: str) -> None:
         if self._invalidate_lexical_scopes is not None:
@@ -318,6 +356,18 @@ class OutboxStore:
         self._rm_if_present(completed)
         return True
 
+    def publish_memory_create(self, node: ContextNode, ctx: RequestContext, event: OutboxEvent, create) -> None:
+        """Fence lexical readiness before publishing the node and its live event together."""
+        from fs.agfs_adapter.agfs_context_fs import MemoryCreatePublication
+
+        def track(event_id: str, raw: bytes) -> None:
+            if self._invalidate_lexical_scopes is not None:
+                self._publish_event_file(self._lexical_queue(ctx.account_id), event_id, raw)
+
+        self._check_agent_lease()
+        with self.processing_lock(node.uri, timeout_seconds=5) as lease:
+            create(node, ctx, MemoryCreatePublication(event, lease, track))
+
     def register_write(
         self,
         node: ContextNode,
@@ -338,6 +388,19 @@ class OutboxStore:
         event = self.build_write_event(node)
         self.persist_event(event, node.uri)
         return event
+
+    def register_memory_merge(self, event: OutboxEvent, ctx: RequestContext) -> None:
+        """After an ordinary memory merge, retry only the same event, at most once."""
+        self._check_agent_lease()
+        try:
+            self.persist_event(event)
+        except AGFSClientError as exc:
+            if operation_deadline_expired() or not is_transient_agfs_error(exc):
+                raise
+            self._check_agent_lease()
+            self._register_node_event_once(event, retry_budget=remaining_seconds())
+            # A previous attempt may already have published the event.
+            record_persisted_event(event.uri, event.event_id)
 
     def build_write_event(self, node: ContextNode) -> OutboxEvent:
         """Build a self-contained UPSERT event without persisting it."""
@@ -376,11 +439,19 @@ class OutboxStore:
         self._write_event(event, node_uri or event.uri)
         return event
 
+    def _register_node_event_once(self, event: OutboxEvent, *, retry_budget: float | None = None) -> None:
+        timeout = 5 if retry_budget is None else min(5, retry_budget)
+        with self.processing_lock(event.uri, timeout_seconds=timeout):
+            if self.get_event_status(event.uri, event.event_id) is not None:
+                return
+            # Confirming a completed write may outlive the request. Starting a retry may not.
+            if retry_budget is not None:
+                check_deadline()
+            self.persist_event(event)
+
     def register_once(self, event: OutboxEvent, ctx: RequestContext) -> None:
         if event.event_type != EventType.EXTRACT_AGENT_MEMORY.value:
-            with self.processing_lock(event.uri, timeout_seconds=5):
-                if self.get_event_status(event.uri, event.event_id) is None:
-                    self.persist_event(event)
+            self._register_node_event_once(event)
             return
         with self._agent_event_lock(event):
             node_path = self._uri_to_agfs_path(event.uri)
@@ -742,37 +813,25 @@ class OutboxStore:
             try:
                 final_raw = self._client.read(event_path)
             except Exception as inspect_exc:
-                if self._is_not_found_error(inspect_exc):
-                    try:
-                        self._client.rm(temp_path)
-                    except Exception:
-                        pass
-                    raise exc
-                try:
-                    self._client.rm(temp_path)
-                except Exception:
-                    pass
+                if not is_agfs_path_missing(inspect_exc):
+                    raise OutboxPublishOutcomeUnknownError(
+                        "AGFS Outbox publish outcome cannot be proven"
+                    ) from inspect_exc
+            else:
+                if isinstance(final_raw, str):
+                    final_raw = final_raw.encode("utf-8")
+                if final_raw == event_bytes:
+                    return
                 raise OutboxPublishOutcomeUnknownError(
                     "AGFS Outbox publish outcome cannot be proven"
-                ) from inspect_exc
-
-            if isinstance(final_raw, bytearray):
-                final_raw = bytes(final_raw)
-            elif isinstance(final_raw, str):
-                final_raw = final_raw.encode("utf-8")
-            if final_raw == event_bytes:
+                ) from exc
+            finally:
                 try:
                     self._client.rm(temp_path)
                 except Exception:
                     pass
-                return
-            try:
-                self._client.rm(temp_path)
-            except Exception:
-                pass
-            raise OutboxPublishOutcomeUnknownError(
-                "AGFS Outbox publish outcome cannot be proven"
-            ) from exc
+            # Re-raise outside the readback handler to retain the move's transport cause.
+            raise
 
     @staticmethod
     def _is_not_found_error(exc: Exception) -> bool:
@@ -941,7 +1000,7 @@ class OutboxStore:
             try:
                 data = self._load_event_json(self._client.read(path))
             except Exception as exc:
-                if self._is_not_found_error(exc):
+                if is_agfs_path_missing(exc):
                     continue
                 raise
             if data.get("event_id") != event_id or data.get("uri") != node_uri:
