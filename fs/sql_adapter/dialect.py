@@ -77,6 +77,17 @@ def supports_namespace_probe(driver: SQLDriver) -> bool:
     return driver.name == "psycopg2"
 
 
+def grant_dialect_schema_access(
+    dialect: SQLDialect | str | None, cursor: Any, schema: str, identities: Any,
+) -> None:
+    """Preserve exact dialect names for injected strategies and legacy string callers."""
+    name = dialect.name if isinstance(dialect, SQLDialect) else dialect
+    if name == OPENGAUSS:
+        from fs.sql_adapter.opengauss_dialect import grant_outbox_sequence_usage
+
+        grant_outbox_sequence_usage(cursor, schema, identities)
+
+
 class SQLDialect(ABC):
     """Own database-specific SQL syntax, locking, schema, and DML strategies."""
 

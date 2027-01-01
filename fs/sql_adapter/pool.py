@@ -33,8 +33,8 @@ from concurrent.futures import Future
 from contextlib import contextmanager, suppress
 
 from fs.sql_adapter.dialect import (
-    OPENGAUSS,
     SQLDialect,
+    grant_dialect_schema_access,
     infer_sql_driver_for_dialect_or_dsn,
     normalize_sql_dialect,
     resolve_sql_dialect,
@@ -218,10 +218,7 @@ def grant_schema_access(conn, roles, *, expected_schema=None, dialect=None):
             relations = [sql.Identifier(schema, name) for (name,) in cur.fetchall()]
             if relations:
                 cur.execute(sql.SQL(statement).format(sql.SQL(", ").join(relations), identities))
-        if dialect == OPENGAUSS:
-            from fs.sql_adapter.opengauss_dialect import grant_outbox_sequence_usage
-
-            grant_outbox_sequence_usage(cur, schema, identities)
+        grant_dialect_schema_access(dialect, cur, schema, identities)
     conn.commit()
 
 
@@ -686,7 +683,7 @@ class SharedConnectionPool:
                 yield conn
                 if grant_runtime_access:
                     grant_schema_access(
-                        conn, roles, expected_schema=self._owner_namespace, dialect=self._dialect.name,
+                        conn, roles, expected_schema=self._owner_namespace, dialect=self._dialect,
                     )
                 else:
                     conn.commit()

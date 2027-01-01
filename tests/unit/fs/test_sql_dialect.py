@@ -461,6 +461,31 @@ def test_vector_upgrade_is_dialect_owned_and_validates_before_ddl():
     assert all(column in upgrade for column in columns)
 
 
+def test_outbox_grants_follow_exact_dialect_name(monkeypatch):
+    from unittest.mock import Mock
+
+    from fs.sql_adapter import opengauss_dialect
+
+    class NoProbe(PostgreSQLDialect):
+        name = "opengauss"
+
+    class Compatible(OpenGaussDialect):
+        name = "custom_gauss"
+
+    grant = Mock()
+    monkeypatch.setattr(opengauss_dialect, "grant_outbox_sequence_usage", grant)
+    for dialect, expected in (
+        (NoProbe(), 1), (OpenGaussDialect(), 1), ("opengauss", 1),
+        (Compatible(), 0), (PostgreSQLDialect(), 0), ("auto", 0), (None, 0),
+    ):
+        conn = _Connection()
+        monkeypatch.setattr(conn.cursor_instance, "fetchall", lambda: [])
+        pool_module.grant_schema_access(conn, ("app",), dialect=dialect)
+        assert conn.committed
+        assert grant.call_count == expected
+        grant.reset_mock()
+
+
 def test_pool_uses_namespace_probe_capability_instead_of_dialect_name(monkeypatch):
     from unittest.mock import MagicMock
     from psycopg2.extensions import parse_dsn
