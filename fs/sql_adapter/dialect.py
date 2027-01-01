@@ -77,6 +77,23 @@ def supports_namespace_probe(driver: SQLDriver) -> bool:
     return driver.name == "psycopg2"
 
 
+def grant_dialect_schema_access(
+    dialect: SQLDialect | str | None, cursor: Any, schema: str, identities: Any,
+) -> None:
+    if isinstance(dialect, SQLDialect):
+        dialect.grant_schema_extras(cursor, schema, identities)
+    else:
+        _grant_legacy_schema_extras(dialect, cursor, schema, identities)
+
+
+def _grant_legacy_schema_extras(name: str | None, cursor: Any, schema: str, identities: Any) -> None:
+    """Only legacy strings and injected dialects without their own policy use this path."""
+    if name == OPENGAUSS:
+        from fs.sql_adapter.opengauss_dialect import OpenGaussDialect
+
+        OpenGaussDialect().grant_schema_extras(cursor, schema, identities)
+
+
 class SQLDialect(ABC):
     """Own database-specific SQL syntax, locking, schema, and DML strategies."""
 
@@ -102,6 +119,10 @@ class SQLDialect(ABC):
 
     def prepare_namespace(self, cursor: Any) -> None:
         return None
+
+    def grant_schema_extras(self, cursor: Any, schema: str, identities: Any) -> None:
+        """Keep pre-hook grants for injected strategies that only declare a name."""
+        _grant_legacy_schema_extras(self.name, cursor, schema, identities)
 
     def upgrade_vector_table(self, cursor: Any, table: str, uri_columns: tuple[str, ...]) -> None:
         """Upgrade an existing vector table before reinstalling its policy."""

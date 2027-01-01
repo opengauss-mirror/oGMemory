@@ -194,6 +194,46 @@ def test_configured_projection_initializes_with_schema_owner(tenant_database, st
             service._sql_pool.close_all()
 
 
+def test_runtime_reopens_existing_outbox_and_drains_events(tenant_database):
+    from commit.sql_outbox_store import SQLOutboxStore
+
+    pool, _, ctx = tenant_database
+    role = parse_dsn(pool.connection_string)["user"]
+    uri = f"ctx://{ctx.account_id}/users/alice/memories/event/reopen"
+    queue = SQLOutboxStore(pool=pool)
+    first = queue.register_delete(uri, ctx)
+
+    # Model an existing installation missing the runtime sequence grant.
+    with closing(psycopg2.connect(pool._schema_connection_string)) as conn, conn, conn.cursor() as cur:
+        cur.execute("SELECT current_schema()")
+        schema, = cur.fetchone()
+        cur.execute(sql.SQL("REVOKE ALL ON SEQUENCE {} FROM {}").format(
+            sql.Identifier(schema, "outbox_events_seq_seq"), sql.Identifier(role),
+        ))
+        cur.execute("SELECT relkind FROM pg_class WHERE oid = 'outbox_events_seq_seq'::regclass")
+        large_sequence = cur.fetchone() == ("z",)
+        if large_sequence:
+            cur.execute("CREATE TABLE unrelated_counter (id BIGSERIAL)")
+            cur.execute(sql.SQL("REVOKE ALL ON SEQUENCE {} FROM {}").format(
+                sql.Identifier(schema, "unrelated_counter_id_seq"), sql.Identifier(role),
+            ))
+
+    reopened = SQLOutboxStore(pool=pool)
+    second = reopened.register_delete(uri + "-new", ctx)
+    pending = reopened.list_pending(ctx.account_id)
+    assert [event.event_id for _, event in pending] == [first.event_id, second.event_id]
+    for path, event in pending:
+        reopened.mark_done(event, path)
+    assert reopened.list_pending(ctx.account_id) == []
+
+    if large_sequence:
+        with closing(psycopg2.connect(pool.connection_string)) as conn, conn, conn.cursor() as cur:
+            cur.execute("""SELECT has_sequence_privilege('outbox_events_seq_seq', 'SELECT'),
+                                  has_sequence_privilege('outbox_events_seq_seq', 'UPDATE'),
+                                  has_sequence_privilege('unrelated_counter_id_seq', 'USAGE')""")
+            assert cur.fetchone() == (False, False, False)
+
+
 def test_schema_grants_follow_libpq_runtime_identity(tenant_database, monkeypatch):
     original_pool, _, ctx = tenant_database
     schema_name = "implicit_" + uuid4().hex[:10]

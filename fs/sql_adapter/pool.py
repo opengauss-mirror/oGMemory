@@ -34,6 +34,7 @@ from contextlib import contextmanager, suppress
 
 from fs.sql_adapter.dialect import (
     SQLDialect,
+    grant_dialect_schema_access,
     infer_sql_driver_for_dialect_or_dsn,
     normalize_sql_dialect,
     resolve_sql_dialect,
@@ -184,7 +185,7 @@ def _schema_lease(conn, driver, release, discard):
         (release if reusable else discard)(conn)
 
 
-def grant_schema_access(conn, roles, *, expected_schema=None):
+def grant_schema_access(conn, roles, *, expected_schema=None, dialect=None):
     """Grant initialized tables and sequences to the configured runtime roles."""
     if not roles:
         return
@@ -217,6 +218,7 @@ def grant_schema_access(conn, roles, *, expected_schema=None):
             relations = [sql.Identifier(schema, name) for (name,) in cur.fetchall()]
             if relations:
                 cur.execute(sql.SQL(statement).format(sql.SQL(", ").join(relations), identities))
+        grant_dialect_schema_access(dialect, cur, schema, identities)
     conn.commit()
 
 
@@ -680,7 +682,9 @@ class SharedConnectionPool:
             try:
                 yield conn
                 if grant_runtime_access:
-                    grant_schema_access(conn, roles, expected_schema=self._owner_namespace)
+                    grant_schema_access(
+                        conn, roles, expected_schema=self._owner_namespace, dialect=self._dialect,
+                    )
                 else:
                     conn.commit()
             finally:
