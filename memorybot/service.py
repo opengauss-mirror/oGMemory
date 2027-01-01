@@ -9,7 +9,11 @@ from urllib.parse import urlsplit
 
 from psycopg2 import sql
 
-from memorybot.authorization import generation, request_authorization, validate_task_authorization
+from memorybot.authorization import (
+    request_authorization,
+    same_generation,
+    validate_task_authorization,
+)
 from memorybot.files import parsed_mime_type
 from memorybot.knowledge_sources import read_template_source
 from memorybot.models import TERMINAL, BotError, ChatInput, Scope, digest, jsonable, new_id, public
@@ -124,7 +128,7 @@ class BotService:
             return None
         binding = self.require(tx, "bot_identity", {"binding_id": session["binding_id"]})
         expected = (request_authorization.get() or {}).get("target_user_created_at")
-        if expected and generation(binding["user_created_at"]) != expected:
+        if expected and not same_generation(binding["user_created_at"], expected):
             raise BotError("PERMISSION_DENIED", "专用身份的用户归属已变化", 403)
         if binding["state"] != "ready" or binding["agent_id"] != session["agent_id"]:
             raise BotError("IDENTITY_SETUP_REQUIRED", "请先完成专用身份配置", 409)
