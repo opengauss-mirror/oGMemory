@@ -260,6 +260,11 @@ class OpenGaussDialect(PostgreSQLDialect):
             END $$;
         """)
 
+    def grant_schema_extras(self, cursor: Any, schema: str, identities: Any) -> None:
+        # A renamed subclass must explicitly opt in to openGauss grants.
+        if self.name == OPENGAUSS:
+            grant_outbox_sequence_usage(cursor, schema, identities)
+
     def upgrade_vector_table(self, cursor: Any, table: str, uri_columns: tuple[str, ...]) -> None:
         super().upgrade_vector_table(cursor, table, uri_columns)
         # A stores an empty L0 summary as NULL. Preserve the same
