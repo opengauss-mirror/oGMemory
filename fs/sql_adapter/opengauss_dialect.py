@@ -196,6 +196,28 @@ ALTER TABLE {table_name}
     )
 
 
+def grant_outbox_sequence_usage(cur: Any, schema: str, identities: Any) -> None:
+    """Grant nextval access only to the owned Outbox counter on builds using relkind z."""
+    from psycopg2 import sql
+
+    cur.execute("""
+        SELECT s.relname FROM pg_catalog.pg_class s
+        JOIN pg_catalog.pg_namespace n ON n.oid = s.relnamespace
+        JOIN pg_catalog.pg_depend d ON d.objid = s.oid
+        JOIN pg_catalog.pg_class t ON t.oid = d.refobjid
+        JOIN pg_catalog.pg_attribute a ON a.attrelid = t.oid AND a.attnum = d.refobjsubid
+        WHERE n.nspname = %s AND s.relkind = 'z' AND s.relname = 'outbox_events_seq_seq'
+          AND s.relowner = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = current_user)
+          AND d.classid = 'pg_catalog.pg_class'::regclass AND d.refclassid = d.classid
+          AND d.deptype = 'a' AND t.relnamespace = s.relnamespace AND t.relowner = s.relowner
+          AND t.relname = 'outbox_events' AND a.attname = 'seq'
+    """, (schema,))
+    for (name,) in cur.fetchall():
+        cur.execute(sql.SQL("GRANT USAGE ON SEQUENCE {} TO {}").format(
+            sql.Identifier(schema, name), identities,
+        ))
+
+
 class OpenGaussDialect(PostgreSQLDialect):
     migration_admin_query = "SELECT rolsuper OR rolsystemadmin FROM pg_roles WHERE rolname = current_user"
     name = OPENGAUSS
