@@ -460,12 +460,13 @@ def test_merge_preserves_storage_created_at_across_dreaming_toggle(dreaming_stor
     assert stored != current.metadata["created_at"]
 
     fs.dreaming_enabled = False
-    with patch.object(fs, "_read_file", wraps=fs._read_file) as read_file:
+    reads = []
+    with patch.object(fs._client, "before_read", reads.append):
         fs.write_node(replace(current, content="Merged", metadata={
             "created_at": created_at, "_expected_version": current.metadata["version"],
         }), ctx)
     meta_path = fs._uri_to_agfs_path(uri) + fs.FILE_META
-    assert sum(call.args[0] == meta_path for call in read_file.call_args_list) == 1
+    assert reads.count(meta_path) == 1
     fs.dreaming_enabled = True
     merged = fs.read_node(uri, ctx)
     assert merged.content == "Merged"

@@ -923,14 +923,11 @@ class AGFSContextFS:
         """
         self._client.write(path, content.encode('utf-8'))
 
-    def _read_file(
-        self, path: str, *, is_missing: Callable[[Exception], bool] = _is_not_found_error,
-    ) -> str:
+    def _read_file(self, path: str) -> str:
         """Read content from a file.
 
         Args:
             path: File path to read
-            is_missing: Classify missing paths before translating client errors.
 
         Returns:
             File content as string
@@ -942,7 +939,7 @@ class AGFSContextFS:
             content = self._client.read(path)
             return content.decode('utf-8')
         except AGFSClientError as e:
-            if is_missing(e):
+            if _is_not_found_error(e):
                 raise NodeNotFoundError(path)
             raise
 
@@ -2671,11 +2668,8 @@ class AGFSContextFS:
 
     def _read_existing_meta(self, node_path: str) -> dict:
         """Only confirmed absence allows a write to proceed without prior metadata."""
-        try:
-            raw = self._read_file(node_path + self.FILE_META, is_missing=is_agfs_path_missing)
-        except (NodeNotFoundError, FileNotFoundError):
-            return {}
-        return json.loads(raw.removeprefix("\ufeff"))
+        raw = self._read_optional_raw(node_path + self.FILE_META)
+        return {} if raw is None else json.loads(raw.decode("utf-8-sig"))
 
     def _read_node_version(self, node_path: str) -> int:
         return self._read_existing_meta(node_path).get("version", 0)
